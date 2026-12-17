@@ -1,0 +1,208 @@
+"""ROS 2 transport for one attended B601-RS action. No SDK or CAN ownership."""
+from dataclasses import asdict
+import math
+import os
+import time
+import uuid
+
+from .rs import JOINTS, MOTORS, State, require
+
+DRIVER = "reBotArmController"
+PREFIX = "/rebotarm/"
+TOPICS = {name: PREFIX + (f"joints/{name}" if name != "gripper" else name) + "/state"
+          for name in MOTORS}
+STATUS = PREFIX + "arm_status"
+MAX_AGE = 0.30
+
+
+def snapshot(status, motors, now):
+    # ArmStatus is transient-local and event-driven in the pinned driver.
+    # Require recent sensor samples independently, including the gripper.
+    require(tuple(status.joint_names) == JOINTS, "ArmStatus 关节顺序不符")
+    samples = [motors[name] for name in MOTORS]
+    for name, msg in zip(MOTORS, samples):
+        stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        require(msg.joint_name == name and -0.02 <= now - stamp <= MAX_AGE,
+                f"{name} 反馈过期、时钟异常或关节名不符")
+        require(math.isfinite(msg.position) and math.isfinite(msg.velocity), "电机反馈不是有限数值")
+    return State(tuple(m.position for m in samples), tuple(m.velocity for m in samples),
+                 tuple(m.status_code for m in samples), status.enabled, status.control_loop_active,
+                 status.mode, status.state_machine, tuple(status.error_codes))
+
+
+def build_goal(motion):
+    from control_msgs.action import FollowJointTrajectory, GripperCommand
+    from trajectory_msgs.msg import JointTrajectoryPoint
+    if motion.gripper:
+        goal = GripperCommand.Goal()
+        goal.command.position = motion.end[6]
+        # Upstream uses max_effort only for reporting stalls, not torque limiting.
+        goal.command.max_effort = 1.0
+        return GripperCommand, PREFIX + "gripper/command", goal
+    goal = FollowJointTrajectory.Goal()
+    goal.trajectory.joint_names = list(JOINTS)
+    point = JointTrajectoryPoint()
+    point.positions = list(motion.end[:6])
+    point.time_from_start.sec = motion.seconds
+    goal.trajectory.points = [point]
+    return FollowJointTrajectory, PREFIX + "follow_joint_trajectory", goal
+
+
+def verify_result(motion, reply):
+    # ROS STATUS_SUCCEEDED = 4. A canceled upstream trajectory may also have error_code 0.
+    require(reply.status == 4, f"Action 未成功结束，状态 {reply.status}")
+    result = reply.result
+    if motion.gripper:
+        require(result.reached_goal and not result.stalled and abs(result.position - motion.end[6]) <= 0.08,
+                "夹爪未到达目标或发生堵转")
+    else:
+        require(result.error_code == 0, f"轨迹错误 {result.error_code} {result.error_string}")
+
+
+class Driver:
+    def __init__(self):
+        import rclpy
+        from rclpy.signals import SignalHandlerOptions
+        self.ros = rclpy
+        self.signals = SignalHandlerOptions
+        self.motors = {}
+        self.status = None
+        self.node = None
+
+    def __enter__(self):
+        from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy
+        from rebotarm_msgs.msg import ArmStatus, JointMotorState
+        self.ros.init(args=[], signal_handler_options=self.signals.NO)
+        try:
+            self.node = self.ros.create_node(f"bayhack_rs_{os.getpid()}", use_global_arguments=False)
+            events = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                                reliability=ReliabilityPolicy.RELIABLE)
+            sensor = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
+            self.node.create_subscription(ArmStatus, STATUS, self._status, events)
+            for name, topic in TOPICS.items():
+                self.node.create_subscription(JointMotorState, topic,
+                                              lambda msg, n=name: self.motors.update({n: msg}), sensor)
+            self.wait(lambda: self.status is not None and len(self.motors) == 7, 5, "未收到 RS 七路电机及状态反馈")
+            return self
+        except BaseException:
+            self.__exit__()
+            raise
+
+    def __exit__(self, *_):
+        if self.node is not None:
+            self.node.destroy_node()
+        self.ros.try_shutdown()
+
+    def _status(self, msg):
+        self.status = msg
+
+    def wait(self, ready, seconds, failure, monitor=None):
+        deadline = time.monotonic() + seconds
+        while not ready():
+            require(time.monotonic() < deadline, failure)
+            self.ros.spin_once(self.node, timeout_sec=0.025)
+            if monitor is not None:
+                monitor()
+
+    def state(self):
+        return snapshot(self.status, self.motors, self.node.get_clock().now().nanoseconds / 1e9)
+
+    def identity(self):
+        from rcl_interfaces.srv import GetParameters
+        require(self.node.get_node_names_and_namespaces().count((DRIVER, "/")) == 1,
+                "需要唯一的官方 /reBotArmController 节点")
+        client = self.node.create_client(GetParameters, f"/{DRIVER}/get_parameters")
+        self.wait(client.service_is_ready, 2, "控制器参数服务不可用")
+        req = GetParameters.Request()
+        req.names = ["model", "channel", "arm_namespace"]
+        future = client.call_async(req)
+        self.wait(future.done, 2, "读取控制器配置超时")
+        model, channel, namespace = [v.string_value for v in future.result().values]
+        require(model == "rs" and namespace == "rebotarm", "请现场核对 model:=rs 和 arm_namespace:=rebotarm")
+        for topic in [STATUS, *TOPICS.values()]:
+            self.single_source(topic)
+        return channel
+
+    def single_source(self, topic):
+        sources = self.node.get_publishers_info_by_topic(topic)
+        require(len(sources) == 1 and sources[0].node_name == DRIVER and sources[0].node_namespace == "/",
+                f"反馈或 Action 来源不唯一或非官方节点 {topic}")
+
+    def describe(self):
+        return {"model": "rs", "channel": self.identity(), "motor_order": MOTORS,
+                "units": "rad, rad/s", **asdict(self.state())}
+
+    def fresh_settled(self, codes, target, timeout, monitor=None):
+        consecutive = 0
+        def stamps():
+            return tuple((self.motors[k].header.stamp.sec, self.motors[k].header.stamp.nanosec)
+                         for k in MOTORS)
+
+        last = stamps()
+        previous = last
+
+        def ready():
+            nonlocal consecutive, last, previous
+            # Inspect every callback, including updates from just one motor.
+            if monitor is not None:
+                monitor()
+            state = self.state()
+            state.check(codes, moving=monitor is not None)
+            current = stamps()
+            require(all(a >= b for a, b in zip(current, previous)), "反馈时间戳倒退")
+            previous = current
+            if state.state != "IDLE" or not state.settled(target):
+                consecutive = 0
+                last = current
+                return False
+            if any(a <= b for a, b in zip(current, last)):
+                return False
+            last = current
+            consecutive += 1
+            return consecutive >= 3
+
+        self.wait(ready, timeout, "未收到连续三组静止且到位的反馈")
+        return self.state()
+
+    def execute(self, channel, codes, motion):
+        from rclpy.action import ActionClient
+        from action_msgs.srv import CancelGoal
+        from unique_identifier_msgs.msg import UUID
+        require(self.identity() == channel, "控制器 CAN 通道与工位配置不符")
+        kind, endpoint, goal = build_goal(motion)
+        client = ActionClient(self.node, kind, endpoint)
+        cancel = self.node.create_client(CancelGoal, endpoint + "/_action/cancel_goal")
+        self.wait(lambda: client.server_is_ready() and cancel.service_is_ready(), 3, "动作服务器未就绪")
+        self.single_source(endpoint + "/_action/status")
+        self.state().check_start(motion, codes)
+        self.fresh_settled(codes, motion.start, 1).check_start(motion, codes)
+        goal_id = UUID(uuid=list(uuid.uuid4().bytes))
+        result = None
+
+        def watch():
+            state = self.state()
+            state.check(codes, moving=not motion.gripper)
+            for q, a, b, tol in zip(state.positions, motion.start, motion.end,
+                                    (0.05,) * 6 + (0.12,)):
+                require(min(a, b) - tol <= q <= max(a, b) + tol, "反馈偏离示教区间")
+
+        handle = None
+        try:
+            pending = client.send_goal_async(goal, goal_uuid=goal_id)
+            self.wait(pending.done, 2, "接收目标超时，执行状态未知", watch)
+            handle = pending.result()
+            require(handle.accepted, "驱动拒绝执行")
+            result = handle.get_result_async()
+            self.wait(result.done, (motion.seconds or 5) + 2, "动作结果超时", watch)
+            verify_result(motion, result.result())
+            final = self.fresh_settled(codes, motion.end, 2, watch)
+            return {"skill": motion.name, "verified": True, "final_rad": final.positions}
+        except BaseException:
+            if (handle is None or handle.accepted) and (result is None or not result.done()):
+                # Even if the goal acknowledgement was lost, never cancel other clients' goals.
+                request = CancelGoal.Request()
+                request.goal_info.goal_id = goal_id
+                stopping = cancel.call_async(request)
+                self.wait(stopping.done, 1, "取消请求未获响应，运动状态未知")
+                require(stopping.result().return_code == 0, "无法确认取消，需现场检查")
+            raise

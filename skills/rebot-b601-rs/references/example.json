@@ -1,0 +1,17 @@
+{
+  "model": "B601-RS",
+  "channel": "can0",
+  "commissioned": false,
+  "healthy_codes": [0, 0, 0, 0, 0, 0, 0],
+  "poses": {
+    "start": [0, 1.0, 1.2, 0, 0, 0, 2.1],
+    "inspect": [0.05, 1.0, 1.2, 0, 0, 0, 2.1],
+    "wider": [0.05, 1.0, 1.2, 0, 0, 0, 2.3]
+  },
+  "skills": {
+    "inspect_pose": {"from": "start", "to": "inspect", "seconds": 4},
+    "open_gripper": {"from": "inspect", "to": "wider"},
+    "close_gripper": {"from": "wider", "to": "inspect"},
+    "retreat": {"from": "inspect", "to": "start", "seconds": 4}
+  }
+}

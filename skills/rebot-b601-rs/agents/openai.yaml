@@ -1,0 +1,4 @@
+interface:
+  display_name: "reBot B601-RS 控制"
+  short_description: "检查 Seeed B601-RS 状态、预览示教动作并指导现场单步执行"
+  default_prompt: "使用 $rebot-b601-rs 核对 B601-RS 配置并预览动作，不启动硬件。"

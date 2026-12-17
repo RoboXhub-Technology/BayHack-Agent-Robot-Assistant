@@ -1,0 +1,181 @@
+"""B601-RS operator CLI. Model replies and image coordinates never enter the driver."""
+import argparse
+from dataclasses import dataclass
+import json
+import math
+from pathlib import Path
+import re
+import secrets
+import sys
+import time
+
+from .planning import STEPS, unique_object
+
+JOINTS = tuple(f"joint{i}" for i in range(1, 7))
+MOTORS = JOINTS + ("gripper",)
+# Six RS URDF joints followed by the independent gripper MOTOR (not finger travel).
+LIMITS = ((-2.8, 2.8), (0, 3.14), (0, 3.14), (-1.57, 1.57),
+          (-1.57, 1.57), (-3.14, 3.14), (0, 5))
+SITE = Path.home() / ".config" / "bayhack" / "b601-rs.json"
+EXAMPLE = Path(__file__).resolve().parents[1] / "skills/rebot-b601-rs/references/example.json"
+TOLERANCE = (0.025,) * 6 + (0.08,)
+AVAILABLE = STEPS + ("inspect_pose", "retreat")
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def pose(values):
+    require(isinstance(values, list) and len(values) == 7, "需要六轴和夹爪电机共七个 rad 值")
+    for name, value, (low, high) in zip(MOTORS, values, LIMITS):
+        require(type(value) in (float, int) and low <= value <= high,
+                f"{name} 超出范围 [{low}, {high}] 或数值非法")
+    return tuple(float(x) for x in values)
+
+
+@dataclass(frozen=True)
+class Motion:
+    name: str
+    start: tuple
+    end: tuple
+    seconds: int | None
+
+    @property
+    def gripper(self):
+        return self.seconds is None
+
+    def summary(self):
+        return {"skill": self.name, "action": "gripper/command" if self.gripper else "follow_joint_trajectory",
+                "start_rad": self.start, "end_rad": self.end, "arm_seconds": self.seconds}
+
+
+def parse_site(raw, *, example=False):
+    data = json.loads(raw, object_pairs_hook=unique_object)
+    required = {"model", "channel", "commissioned", "healthy_codes", "poses", "skills"}
+    require(isinstance(data, dict) and data.keys() == required, "工位字段不符合规范")
+    require(data["model"] == "B601-RS" and data["commissioned"] is (not example),
+            "仅接受现场验收的 B601-RS 工位，示例只能预览")
+    channel, codes = data["channel"], data["healthy_codes"]
+    require(isinstance(channel, str) and re.fullmatch(r"can[0-9]+", channel), "需要实际 SocketCAN 名称")
+    require(isinstance(codes, list) and len(codes) == 7 and all(
+        type(c) is int and 0 <= c <= 255 for c in codes), "需要七个经现场确认的健康状态码")
+    require(isinstance(data["poses"], dict) and isinstance(data["skills"], dict)
+            and data["skills"], "需要 poses 和非空 skills")
+    poses = {name: pose(q) for name, q in data["poses"].items()}
+    motions = {}
+    for name, spec in data["skills"].items():
+        grip = name in ("open_gripper", "close_gripper")
+        keys = {"from", "to"} if grip else {"from", "to", "seconds"}
+        require(name in AVAILABLE and isinstance(spec, dict) and spec.keys() == keys,
+                f"动作未许可或字段错误 {name}")
+        require(all(isinstance(spec[k], str) and spec[k] in poses for k in ("from", "to")),
+                f"{name} 引用了未知点位")
+        a, b = poses[spec["from"]], poses[spec["to"]]
+        seconds = spec.get("seconds")
+        if grip:
+            distance = (b[6] - a[6]) * (1 if name == "open_gripper" else -1)
+            require(a[:6] == b[:6] and 0 < distance <= 0.5,
+                    "夹爪方向、幅度或六轴姿态不符合约束")
+        else:
+            require(type(seconds) is int and 2 <= seconds <= 30, "手臂时长须为 2 至 30 整秒")
+            delta = max(abs(x - y) for x, y in zip(a[:6], b[:6]))
+            require(a[6] == b[6] and 0 < delta <= 0.30 and delta / seconds <= 0.10,
+                    "单段六轴位移或平均速度超限，或试图同时改变夹爪")
+        motions[name] = Motion(name, a, b, seconds)
+    return channel, tuple(codes), motions
+
+
+@dataclass(frozen=True)
+class State:
+    positions: tuple
+    velocities: tuple
+    codes: tuple
+    enabled: bool
+    active: bool
+    mode: str
+    state: str
+    errors: tuple
+
+    def check(self, codes, *, moving=False):
+        require(self.enabled and self.active and not self.errors, "驱动未就绪或报告故障")
+        require(self.state == "IDLE" or (moving and self.state == "TRAJ_RUNNING"),
+                f"控制器状态不允许执行 {self.state}")
+        require(self.codes == codes, f"实时电机状态码与工位不一致 {self.codes}")
+        pose(list(self.positions))
+        require(len(self.velocities) == 7 and all(math.isfinite(v) for v in self.velocities),
+                "速度反馈异常")
+
+    def settled(self, target):
+        return (all(abs(v) <= 0.05 for v in self.velocities)
+                and all(abs(x - y) <= margin for x, y, margin in zip(self.positions, target, TOLERANCE)))
+
+    def check_start(self, motion, codes):
+        self.check(codes)
+        require(self.settled(motion.start), "机械臂未静止或偏离示教起点")
+        if motion.gripper:
+            d = motion.end[6] - self.positions[6]
+            require(0 < (d if motion.name == "open_gripper" else -d) <= 0.5,
+                    "实测夹爪位移方向或幅度异常")
+        else:
+            delta = max(abs(x - y) for x, y in zip(self.positions[:6], motion.end[:6]))
+            require(delta <= 0.30 and delta / motion.seconds <= 0.10, "按实测起点计算的位移或速度超限")
+
+
+def confirm(motion, channel):
+    require(sys.stdin.isatty() and sys.stderr.isatty(), "真机执行需要操作员在交互终端确认")
+    token = f"RS-{secrets.token_hex(3)}"
+    print(json.dumps({"channel": channel, **motion.summary()}, indent=2), file=sys.stderr)
+    print("仅限空载调试。确认工位、路径、限位、人员隔离、急停均已核验。"
+          f"15 秒内手输 {token} 才发送本次动作，其他输入退出。", file=sys.stderr)
+    started = time.monotonic()
+    answer = input()
+    require(answer == token and time.monotonic() - started <= 15, "未确认或确认已过期")
+
+
+def dispatch(args):
+    if args.command == "status":
+        from .rs_ros import Driver
+        with Driver() as driver:
+            return driver.describe()
+    example = getattr(args, "example", False)
+    path = EXAMPLE if example else SITE
+    with path.open(encoding="utf-8") as file:
+        if args.command == "execute":
+            import fcntl
+            # One operator CLI at a time for this local station.
+            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        channel, codes, motions = parse_site(file.read(), example=example)
+        if args.command == "preview":
+            return {"mode": "offline", "example": example, "channel": channel,
+                    "motions": [m.summary() for m in motions.values()]}
+        require(not example and args.skill in motions, "动作未在本机工位登记")
+        motion = motions[args.skill]
+        confirm(motion, channel)
+        from .rs_ros import Driver
+        with Driver() as driver:
+            return driver.execute(channel, codes, motion)
+
+
+def main(argv=None):
+    cli = argparse.ArgumentParser(prog="python3 -m bayhack.rs", allow_abbrev=False)
+    sub = cli.add_subparsers(dest="command", required=True)
+    sub.add_parser("status", help="只读已有 ROS 驱动的状态")
+    preview = sub.add_parser("preview", help="离线检查示教动作")
+    preview.add_argument("--example", action="store_true", help="仅检查内置示例")
+    run = sub.add_parser("execute", help="操作员确认后执行单个本地示教动作")
+    run.add_argument("skill", choices=AVAILABLE)
+    args = cli.parse_args(argv)
+    try:
+        print(json.dumps(dispatch(args), ensure_ascii=False, indent=2, allow_nan=False))
+        return 0
+    except (Exception, KeyboardInterrupt) as exc:
+        print(f"操作中止，{type(exc).__name__} {exc}", file=sys.stderr)
+        if args.command == "execute":
+            print("请现场确认运动与夹爪状态。结果不明时按现场急停流程处理，勿自动重试。", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

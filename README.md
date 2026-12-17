@@ -2,8 +2,9 @@
 
 在 **Jetson AGX Orin 64GB + 256GB SSD** 上，用中文询问图片内容、定位桌面物品、预览取放步骤，再让模拟机械臂执行。默认使用 **Qwen3-VL-8B-Instruct Q4_K_M + F16 mmproj**，两文件合计 6.19 GB。普通 Qwen3-8B 只接收文本。
 
-项目目前仅模拟抓取和放到托盘的状态变化。没有电机、CAN、ROS 运动指令或真机开关。相机使用 USB UVC 彩色单帧，图片和模型请求留在本机。首次安装依赖、源码和模型需要联网。
+视觉入口 `python3 -m bayhack plan` 始终只预览或模拟。另有独立的 **Seeed reBot Arm B601-RS 控制 Skill**，通过官方 ROS 2 驱动支持现场空载单步调试。相机使用 USB UVC 彩色单帧，图片和模型请求留在本机。首次安装依赖、源码和模型需要联网。
 
+- [B601-RS 控制 Skill](skills/rebot-b601-rs/SKILL.md) · [Jetson 现场接入与动作约定](skills/rebot-b601-rs/references/operator.md)
 - [模型选择、官方基准、内存和 SSD 预算](docs/models.md)
 - [板端排障、离线搬运、跑分方法和真机接入条件](docs/debug.md)
 - [权重版本和 SHA-256](bayhack/models.lock.json)
@@ -88,6 +89,24 @@ python3 -m bayhack bench --sample --target "红色方块" --runs 20 > runs/8b-q4
 ```
 
 另一个终端运行 `sudo tegrastats --interval 1000` 观察内存、GR3D 和温度。`bench` 先预热一次，再对同一 JPEG 发指定次数的请求，报告请求 P50、P95、服务端解码速度（若服务返回）和被接受的次数。相机采集、JPEG 编码和服务启动时间单独计算。接受次数不代表识别准确率。
+
+## 6. Seeed Studio reBot Arm B601-RS
+
+使用 [Seeed 官方 RS 机械模型](https://github.com/Seeed-Projects/reBot-DevArm)和[官方 ROS 2 控制器](https://github.com/Seeed-Projects/reBotArmController_ROS2)。适用 **RobStride 六轴、原装电动夹爪、SocketCAN**。以下命令无须启动 ROS 或接入机械臂。
+
+```bash
+python3 -m bayhack.rs preview --example
+python3 -m unittest discover -s tests -p 'test_rs*.py' -v
+```
+
+| 操作 | 入口与边界 |
+| --- | --- |
+| 智能体使用 | 指定 [skills/rebot-b601-rs/SKILL.md](skills/rebot-b601-rs/SKILL.md)。支持 Skill 的客户端可按其加载方式引入。Qwen 推理服务不会自动加载文档或获得 ROS 权限 |
+| 看已有驱动状态 | `python3 -m bayhack.rs status` 仅查询，不启动或关闭驱动 |
+| 看本机示教动作 | `python3 -m bayhack.rs preview` 读取 `~/.config/bayhack/b601-rs.json`，缺少工位时拒绝 |
+| 单步控制 | 由现场操作员确认后发送一次六轴轨迹或一次夹爪动作。模型输出和模拟计划不能直接执行 |
+
+**真机使用前阅读[现场手册](skills/rebot-b601-rs/references/operator.md)**。上游驱动启动会使能，退出可能自动回位。参考配置仅供离线预览，现场须独立示教并确认限位、路径、工区、急停和夹爪。当前仅做过离线测试，未验收真实硬件。
 
 ## 开发和回归
 

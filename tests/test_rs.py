@@ -1,0 +1,229 @@
+import contextlib
+import copy
+import io
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from types import SimpleNamespace as NS
+from unittest.mock import Mock, patch
+
+from bayhack import rs
+from bayhack.rs_ros import Driver, build_goal, snapshot, verify_result
+
+
+def fixture():
+    data = json.loads(rs.EXAMPLE.read_text(encoding="utf-8"))
+    data["commissioned"] = True
+    return data
+
+
+def state(q, **changes):
+    values = dict(positions=q, velocities=(0.0,) * 7, codes=(0,) * 7,
+                  enabled=True, active=True, mode="mit", state="IDLE", errors=())
+    return rs.State(**{**values, **changes})
+
+
+class ConfigTests(unittest.TestCase):
+    def test_examples_are_not_live_sites(self):
+        raw = rs.EXAMPLE.read_text(encoding="utf-8")
+        with self.assertRaises(ValueError):
+            rs.parse_site(raw)
+        with patch("bayhack.rs_ros.Driver", side_effect=AssertionError), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(rs.main(["preview", "--example"]), 0)
+
+    def test_invalid_site(self):
+        for key, value in [("model", "B601-DM"), ("commissioned", 1), ("channel", "ttyACM0"),
+                           ("healthy_codes", [0] * 6), ("healthy_codes", [False] * 7),
+                           ("pixel_box", [1, 2, 3, 4]), ("skills", {"enable": {}})]:
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                rs.parse_site(json.dumps({**fixture(), key: value}))
+        with self.assertRaises(ValueError):
+            rs.parse_site('{"model":"B601-RS",' + json.dumps(fixture())[1:])
+
+    def test_limits_and_direction(self):
+        for index, value in [(0, 0.4), (0, 0.26), (1, -0.5), (2, 3.2), (3, float("nan")),
+                             (4, True), (5, float("inf")), (6, 2.2)]:
+            data = fixture()
+            data["skills"] = {"inspect_pose": {"from": "start", "to": "inspect", "seconds": 2}}
+            data["poses"]["inspect"][index] = value
+            with self.subTest(index=index, value=value), self.assertRaises(ValueError):
+                rs.parse_site(json.dumps(data))
+        for value in (1.7, 3.0, 5.1):
+            data = fixture()
+            data["poses"]["wider"][6] = value
+            with self.assertRaises(ValueError):
+                rs.parse_site(json.dumps(data))
+
+    def test_no_terminal_no_motion(self):
+        with patch.object(sys.stdin, "isatty", return_value=False), self.assertRaises(ValueError):
+            rs.confirm(None, "can0")
+
+    def test_expired_confirmation(self):
+        motion = rs.parse_site(json.dumps(fixture()))[2]["inspect_pose"]
+        with patch.object(sys.stdin, "isatty", return_value=True), patch.object(sys.stderr, "isatty", return_value=True), \
+                patch("bayhack.rs.secrets.token_hex", return_value="abc"), patch("builtins.input", return_value="RS-abc"), \
+                patch("bayhack.rs.time.monotonic", side_effect=[0, 16]), patch("builtins.print"), self.assertRaises(ValueError):
+            rs.confirm(motion, "can0")
+
+    def test_only_local_config(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(rs, "SITE", Path(tmp) / "missing.json"), \
+                patch("bayhack.rs_ros.Driver") as driver, contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(rs.main(["execute", "inspect_pose"]), 1)
+            driver.assert_not_called()
+
+
+class FeedbackTests(unittest.TestCase):
+    def setUp(self):
+        _, self.codes, self.motions = rs.parse_site(json.dumps(fixture()))
+        self.move = self.motions["inspect_pose"]
+
+    def test_no_motion_on_fault(self):
+        q = self.move.start
+        state(q).check_start(self.move, self.codes)
+        for changes in (dict(enabled=False), dict(active=False), dict(state="TRAJ_RUNNING"),
+                        dict(state="GRAVITY_COMP"), dict(state="SAFE_HOMING"), dict(errors=("fault",)),
+                        dict(codes=(2,) * 7), dict(velocities=(0.1,) * 7), dict(positions=self.move.end)):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                state(q, **changes).check_start(self.move, self.codes)
+
+    def test_freshness_names_and_missing_feedback(self):
+        status = NS(joint_names=rs.JOINTS, enabled=True, control_loop_active=True, state_machine="IDLE",
+                    mode="mit", error_codes=[])
+        msgs = {n: NS(joint_name=n, header=NS(stamp=NS(sec=10, nanosec=0)),
+                      position=q, velocity=0.0, status_code=0) for n, q in zip(rs.MOTORS, self.move.start)}
+        self.assertEqual(snapshot(status, msgs, 10.1).positions, self.move.start)
+        for now in (10.4, 9.0):
+            with self.assertRaises(ValueError):
+                snapshot(status, msgs, now)
+        msgs["gripper"].joint_name = "joint6"
+        with self.assertRaises(ValueError):
+            snapshot(status, msgs, 10.1)
+        status.joint_names = list(reversed(rs.JOINTS))
+        with self.assertRaises(ValueError):
+            snapshot(status, msgs, 10.1)
+
+    def test_action_success_is_not_arrival(self):
+        with self.assertRaises(ValueError):
+            verify_result(self.move, NS(status=5, result=NS(error_code=0)))
+        with self.assertRaises(ValueError):
+            verify_result(self.move, NS(status=4, result=NS(error_code=1, error_string="bad")))
+        for reached, stalled, pos in [(False, False, 2.3), (True, True, 2.3), (True, False, 2.1)]:
+            with self.assertRaises(ValueError):
+                verify_result(self.motions["open_gripper"], NS(status=4, result=NS(
+                    reached_goal=reached, stalled=stalled, position=pos)))
+
+    @staticmethod
+    def samples(tick):
+        return {k: NS(header=NS(stamp=NS(sec=10, nanosec=tick))) for k in rs.MOTORS}
+
+    def test_repeated_frame_cannot_count_as_arrival(self):
+        driver = Driver.__new__(Driver)
+        driver.motors = self.samples(0)
+        driver.state = lambda: state(self.move.end)
+        def advance(ready, *_):
+            for tick in (1, 2, 2, 2):
+                driver.motors = self.samples(tick)
+                self.assertFalse(ready())
+            self.assertFalse(ready())
+            driver.motors = self.samples(3)
+            self.assertTrue(ready())
+        driver.wait = advance
+        driver.fresh_settled(self.codes, self.move.end, 1)
+
+    def test_fault_before_next_complete_sample(self):
+        driver = Driver.__new__(Driver)
+        driver.motors = self.samples(10)
+        def advance(ready, *_):
+            driver.motors["joint1"] = self.samples(11)["joint1"]
+            ready()
+        driver.wait = advance
+        for bad in [dict(errors=("transient",)), dict(codes=(1,) + (0,) * 6)]:
+            driver.state = Mock(return_value=state(self.move.end, **bad))
+            with self.assertRaises(ValueError):
+                driver.fresh_settled(self.codes, self.move.end, 1)
+
+
+def completed(value):
+    return NS(done=lambda: True, result=lambda: value)
+
+
+class TransportTests(unittest.TestCase):
+    """Run the actual ROS dispatch against in-memory action clients and messages."""
+    def setUp(self):
+        self.channel, self.codes, self.moves = rs.parse_site(json.dumps(fixture()))
+        self.action = Mock()
+        self.cancel = Mock()
+        self.cancel.call_async.return_value = completed(NS(return_code=0))
+        self.handle = Mock(accepted=True)
+        self.action.send_goal_async.return_value = completed(self.handle)
+        msgs = {
+            "control_msgs.action": NS(
+                FollowJointTrajectory=NS(Goal=lambda: NS(trajectory=NS())),
+                GripperCommand=NS(Goal=lambda: NS(command=NS()))),
+            "trajectory_msgs.msg": NS(JointTrajectoryPoint=lambda: NS(time_from_start=NS())),
+            "unique_identifier_msgs.msg": NS(UUID=NS),
+            "action_msgs.srv": NS(CancelGoal=NS(Request=lambda: NS(goal_info=NS()))),
+            "rclpy.action": NS(ActionClient=Mock(return_value=self.action)),
+        }
+        modules = patch.dict(sys.modules, msgs)
+        modules.start()
+        self.addCleanup(modules.stop)
+        self.driver = Driver.__new__(Driver)
+        self.driver.node = Mock()
+        self.driver.node.create_client.return_value = self.cancel
+        self.driver.identity = Mock(return_value=self.channel)
+        self.driver.single_source = Mock()
+        self.driver.fresh_settled = Mock(side_effect=lambda _, q, *args: state(q))
+
+    def test_trajectory(self):
+        move = self.moves["inspect_pose"]
+        self.driver.state = lambda: state(move.start)
+        result = NS(status=4, result=NS(error_code=0, error_string=""))
+        self.handle.get_result_async.return_value = completed(result)
+        report = self.driver.execute(self.channel, self.codes, move)
+        self.assertTrue(report["verified"])
+        self.assertEqual(self.driver.fresh_settled.call_count, 2)
+        traj = self.action.send_goal_async.call_args.args[0].trajectory
+        self.assertEqual(traj.joint_names, list(rs.JOINTS))
+        self.assertEqual(traj.points[0].positions, list(move.end[:6]))
+        self.assertEqual(traj.points[0].time_from_start.sec, 4)
+        self.cancel.call_async.assert_not_called()
+
+    def test_gripper_units(self):
+        motion = self.moves["open_gripper"]
+        _, endpoint, goal = build_goal(motion)
+        self.assertEqual(endpoint, "/rebotarm/gripper/command")
+        self.assertEqual(goal.command.position, 2.3)
+
+    def test_wrong_channel_or_duplicate_source(self):
+        with self.assertRaises(ValueError):
+            self.driver.execute("can1", self.codes, self.moves["inspect_pose"])
+        self.action.send_goal_async.assert_not_called()
+        source = NS(node_name="reBotArmController", node_namespace="/")
+        self.driver.node.get_publishers_info_by_topic.return_value = [source, copy.copy(source)]
+        with self.assertRaises(ValueError):
+            Driver.single_source(self.driver, "/rebotarm/arm_status")
+
+    def test_interrupted_result_cancels_only_own_goal(self):
+        move = self.moves["inspect_pose"]
+        self.driver.state = lambda: state(move.start)
+        self.handle.get_result_async.return_value = NS(done=lambda: False)
+        self.driver.ros = Mock()
+        self.driver.ros.spin_once.side_effect = KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            self.driver.execute(self.channel, self.codes, move)
+        self.action.send_goal_async.assert_called_once()
+        self.cancel.call_async.assert_called_once()
+        self.assertIs(self.cancel.call_async.call_args.args[0].goal_info.goal_id,
+                      self.action.send_goal_async.call_args.kwargs["goal_uuid"])
+
+    def test_fault_during_acceptance_cancels_pending_goal(self):
+        move = self.moves["inspect_pose"]
+        self.driver.state = Mock(side_effect=[state(move.start), state(move.start, active=False)])
+        self.driver.ros = Mock()
+        self.action.send_goal_async.return_value = NS(done=lambda: False)
+        with self.assertRaisesRegex(ValueError, "驱动未就绪"):
+            self.driver.execute(self.channel, self.codes, move)
+        self.cancel.call_async.assert_called_once()
