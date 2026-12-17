@@ -74,7 +74,47 @@ id
 python3 -m bayhack capture --camera 0 --out runs/cam0.jpg
 ```
 
-选择有 MJPG、YUYV 等彩色格式的节点，跳过深度、红外和元数据节点。检查其他应用是否占用设备。若设备归 `video` 组且当前用户没有权限，可运行 `sudo usermod -aG video "$USER"` 并重新登录。不要全局放开设备文件权限。仅提供厂家 SDK 的相机可先导出一张 RGB 图片，用 `--image` 接入。
+`--camera N` 在 Jetson 上打开 `/dev/videoN`。用 `v4l2-ctl --list-devices` 找相机实际对应的编号，再检查候选节点是否提供 MJPG、YUYV 等彩色格式。跳过深度、红外和元数据节点。检查其他应用是否占用设备。若设备归 `video` 组且当前用户没有权限，可运行 `sudo usermod -aG video "$USER"` 并重新登录。已能从 Viewer 导出 RGB 图片时，可以用 `--image` 先测试识别。
+
+### Orbbec Gemini 336L
+
+`lsusb -d 2bc5:0807` 显示相机时，说明 USB 已枚举。`lsusb -t` 可以核对实际链路速率。遇到 `can't open camera by index` 时，可以直接用 `--orbbec`，在 Linux 上通过 Orbbec SDK v2 的 LibUVC 后端读取彩色流。测试前关闭 Orbbec Viewer、其他相机节点以及正在取流的颠球程序。尽量用 USB 3 数据线直连 Jetson，以排除扩展坞或线材问题。
+
+如果同一台 Jetson 上已装过 Gemini 颠球项目，可以在 BayHack 仓库根目录直接复用其环境。下例使用复现文档里的安装路径。
+
+```bash
+source ~/ws/reBot-Arm-pingpong-gemini336l/.venv-gemini/bin/activate
+python -c 'import cv2, pyorbbecsdk as ob; print(cv2.__version__, ob.__version__)'
+```
+
+首次安装可在 Ubuntu 22.04、Python 3.10 上为相机单建环境。安装包叫 `pyorbbecsdk2`，模块名为 `pyorbbecsdk`。以下版本与 Gemini 复现环境一致。[Orbbec SDK 2.1.3](https://pypi.org/project/pyorbbecsdk2/2.1.3/)
+
+```bash
+sudo apt-get install -y python3-venv libgl1 libglib2.0-0
+python3 -m venv .runtime/orbbec-venv
+source .runtime/orbbec-venv/bin/activate
+python -m pip install "numpy==1.26.4" "opencv-python==4.11.0.86" "pyorbbecsdk2==2.1.3"
+python -m pip check
+```
+
+一次连接一台 Orbbec 相机。`capture` 单独验证设备和 RGB 输出。后续可以对同一帧问答，或直接用 `ask --orbbec` 取一张新图。
+
+```bash
+frame="runs/gemini-$(date +%Y%m%d-%H%M%S).jpg"
+python -m bayhack capture --orbbec --out "$frame" &&
+  python -m bayhack ask --image "$frame" --question "桌面上有哪些物品？"
+```
+
+若 USB 已枚举但 SDK 仍找不到相机，先检查 SDK 自带的 udev 配置。只有缺规则时才执行安装，再拔插相机并用普通用户重试。[Orbbec Linux 安装说明](https://github.com/orbbec/pyorbbecsdk/tree/v2-main#getting-started)
+
+```bash
+orbbec_setup="$(python -c 'from importlib.util import find_spec; from pathlib import Path; print(Path(find_spec("pyorbbecsdk").origin).parent / "shared/setup_env.py")')"
+python "$orbbec_setup" --check
+# 如果检查显示规则缺失，运行厂商配置程序
+python "$orbbec_setup"
+```
+
+若仍失败，保留 `capture` 的完整报错，并记录 `lsusb -t`、`v4l2-ctl --list-devices` 和 SDK 版本。若能打开设备但彩色帧超时，用 Orbbec Viewer 单开 Color 流检查出图，再关闭 Viewer 重试。
 
 ## 可重复的时延与质量对比
 

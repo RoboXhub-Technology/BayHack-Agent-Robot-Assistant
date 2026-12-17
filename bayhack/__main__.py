@@ -26,7 +26,8 @@ def arguments(argv):
         cmd = sub.add_parser(name, help=help_text)
         source = cmd.add_mutually_exclusive_group(required=True)
         source.add_argument("--image", type=Path, help="本地图片")
-        source.add_argument("--camera", type=int, help="彩色相机编号，例如 0")
+        source.add_argument("--camera", type=int, help="OpenCV 相机编号，Linux 对应 /dev/videoN")
+        source.add_argument("--orbbec", action="store_true", help="用 Orbbec SDK v2 读取彩色帧")
         source.add_argument("--sample", action="store_true", help="使用内置几何图案")
         cmd.add_argument("--max-side", type=int, default=960, help="等比缩放长边，默认 960")
         if name == "ask":

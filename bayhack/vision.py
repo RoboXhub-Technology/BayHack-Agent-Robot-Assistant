@@ -21,7 +21,10 @@ def camera_frame(index):
     device = cv2.VideoCapture(index, backend)
     try:
         if not device.isOpened():
-            raise ValueError(f"无法打开相机 {index}，请检查权限、占用和设备编号。")
+            hint = ""
+            if backend == cv2.CAP_V4L2:
+                hint = "用 v4l2-ctl --list-devices 核对彩色节点。Gemini 336L 可用 --orbbec。"
+            raise ValueError(f"无法打开相机 {index}，请检查权限、占用和设备编号。{hint}")
         device.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
         device.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
         for _ in range(5):  # Discard initial auto-exposure frames.
@@ -39,6 +42,10 @@ def read_frame(args):
         frame = cv2.imdecode(data, cv2.IMREAD_COLOR) if data.size else None
         if frame is None:
             raise ValueError(f"无法解码图片 {args.image}")
+    elif getattr(args, "orbbec", False):
+        from .orbbec import orbbec_frame
+
+        frame = orbbec_frame()
     elif args.camera is not None:
         if args.camera < 0:
             raise ValueError("相机编号必须为非负整数")

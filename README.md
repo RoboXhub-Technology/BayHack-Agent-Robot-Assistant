@@ -2,7 +2,7 @@
 
 在 **Jetson AGX Orin 64GB + 256GB SSD** 上，用中文询问图片内容、定位桌面物品、预览取放步骤，再让模拟机械臂执行。默认使用 **Qwen3-VL-8B-Instruct Q4_K_M + F16 mmproj**，两文件合计 6.19 GB。普通 Qwen3-8B 只接收文本。
 
-视觉入口 `python3 -m bayhack plan` 始终只预览或模拟。另有独立的 **Seeed reBot Arm B601-RS 控制 Skill**，通过官方 ROS 2 驱动支持现场空载单步调试。相机使用 USB UVC 彩色单帧，图片和模型请求留在本机。首次安装依赖、源码和模型需要联网。
+视觉入口 `python3 -m bayhack plan` 始终只预览或模拟。另有独立的 **Seeed reBot Arm B601-RS 控制 Skill**，通过官方 ROS 2 驱动支持现场空载单步调试。彩色取帧支持普通 USB 相机和 Orbbec Gemini 336L。图片和模型请求留在本机。首次安装依赖、源码和模型需要联网。
 
 - [B601-RS 控制 Skill](skills/rebot-b601-rs/SKILL.md) · [Jetson 现场接入与动作约定](skills/rebot-b601-rs/references/operator.md)
 - [模型选择、官方基准、内存和 SSD 预算](docs/models.md)
@@ -70,7 +70,14 @@ python3 -m bayhack plan --image runs/table.jpg --target "蓝色杯子" --simulat
 python3 -m bayhack ask --camera 0 --question "桌面左侧是什么？"
 ```
 
-把 `0` 换成彩色节点编号，把物品名换成画面中的实际目标。`--image` 可指向任意本地可解码的 JPG 或 PNG。`--image`、`--camera`、`--sample` 三选一。每次相机调用只取一帧，会先丢弃预热帧。要比较同一画面，先 `capture` 再反复用 `--image`。`--out` 拒绝覆盖已有文件，重跑时换文件名。
+把 `0` 换成彩色节点编号，把物品名换成画面中的实际目标。`--image` 可指向本地 JPG 或 PNG。输入来源从 `--image`、`--camera`、`--orbbec`、`--sample` 中选一项。每次相机调用只取一帧，会先丢弃预热帧。要比较同一画面，先 `capture` 再反复用 `--image`。`--out` 拒绝覆盖已有文件，重跑时换文件名。
+
+**Gemini 336L** 可以用 Orbbec SDK v2 读取彩色流。在装好 SDK 的 Python 环境中先单独取帧，再对保存的图做识别。参见 [Gemini 336L 安装与排障](docs/debug.md#orbbec-gemini-336l)。
+
+```bash
+python3 -m bayhack capture --orbbec --out runs/gemini-rgb.jpg
+python3 -m bayhack ask --image runs/gemini-rgb.jpg --question "桌面上有哪些物品？"
+```
 
 默认等比缩小到长边最多 960 像素，`--max-side 1280` 适合小目标。`frame_wh` 和 `bbox_pixels` 都基于处理后的图片。`bbox_2d` 是相对宽高分别归一化的 0 至 1000 坐标，顺序为左、上、右、下。框中心只用于检查图像。
 
