@@ -1,0 +1,98 @@
+# 分段调试与排障
+
+以下命令默认在仓库根目录执行。按“环境 → 图片 → 模型 → 定位 → 模拟 → 测时”的顺序检查，可以把输入问题和推理问题分开。
+
+## Jetson 环境
+
+```bash
+bash scripts/jetson.sh doctor
+sudo nvpmodel -q
+findmnt -T "$PWD"
+df -h .
+/usr/local/cuda/bin/nvcc --version
+```
+
+- **磁盘**　如果 `findmnt` 显示 `mmcblk`，通常还在 eMMC。用 `lsblk -o NAME,SIZE,MODEL,MOUNTPOINTS` 确认 SSD 的实际挂载点，再把仓库放到那个盘。示例脚本没有分区、格式化、刷机、提频或修改功耗操作。
+- **缺 nvcc**　确认板卡、载板 BSP 和 NVIDIA 软件源配套。若已有别处的编译器，先 `export CUDACXX=/实际路径/bin/nvcc`。否则用 SDK Manager 补装对应版本的 CUDA Toolkit。官方 JetPack 环境可用 `apt-cache policy nvidia-jetpack` 检查匹配的候选版本，再按需 `sudo apt-get install nvidia-jetpack`。第三方载板遵循厂商 BSP 说明。
+- **OpenCV 无法导入**　退出 Conda 或 venv，检查 `which python3` 和 `/usr/bin/python3 -c 'import cv2,numpy'`。脚本用 APT 安装系统 Python 依赖。不要在 Jetson 上使用 Windows 的 requirements 文件。
+- **编译中断或内存紧张**　用 `JOBS=2 bash scripts/jetson.sh build` 重试。只编译和下载的一次性入口是 `setup`，单独 `build` 需要已装好编译依赖。源码锁在 `.runtime/llama.cpp-b8157` 的 `2943210c1eaa3fc9cc4f0ac6f0ae5f2ce2350f98`。遇到版本不符，先检查本地修改和未完成的 clone。
+- **CUDA 是否生效**　运行 `.runtime/build-b8157/bin/llama-server --list-devices`，检查启动日志是否卸载到 GPU。若仅有 CPU，核对 CMake 输出中的 `GGML_CUDA`、`87`、`nvcc` 和运行时 CUDA 库。用 `tegrastats` 复核推理期间的 GR3D 负载。
+
+## 权重和服务
+
+```bash
+bash scripts/jetson.sh list
+bash scripts/jetson.sh pull 8b-q4
+bash scripts/jetson.sh verify 8b-q4
+bash scripts/jetson.sh serve 8b-q4
+```
+
+每次 `serve` 会重算 SHA-256。模型文件保存在 `.runtime/models/`。`.part` 长度小于目标大小时继续传输。完整文件校验失败时，检查网络、固定版本与磁盘，把出错的文件移到别处，单独重跑 `pull`。不要同时对同一个目录运行多个下载进程。
+
+### Jetson 访问 Hugging Face 较慢
+
+在能连接 Hugging Face 的 Windows 电脑上，从仓库根目录运行以下命令。仅使用 Python 标准库和系统 `curl.exe`。这一步不需要 OpenCV。
+
+```powershell
+python -m bayhack.weights pull 8b-q4
+python -m bayhack.weights verify 8b-q4
+```
+
+用移动盘或 SCP 把下列文件原样拷到 Jetson 仓库的 `.runtime/models/`。该目录不存在时先执行 `mkdir -p .runtime/models`。
+
+- `Qwen3VL-8B-Instruct-Q4_K_M.gguf`
+- `mmproj-Qwen3VL-8B-Instruct-F16.gguf`
+
+Jetson 运行 `bash scripts/jetson.sh verify 8b-q4`。如果还没有构建环境，执行 `setup 8b-q4` 会校验和复用已有文件。APT 和首次获取 llama.cpp 源码仍需要网络。模型服务本身使用本地 GGUF。
+
+### 服务状态
+
+在另一终端执行以下命令。
+
+```bash
+python3 -m bayhack health
+curl -fsS http://127.0.0.1:8080/health
+curl -fsS http://127.0.0.1:8080/v1/models
+python3 -m bayhack smoke
+```
+
+| 现象 | 检查方法 |
+| --- | --- |
+| 连接被拒绝 | 确认终端 A 仍在运行。初始校验与加载需时间。端口占用可在两个终端分别执行 `export BAYHACK_PORT=18080` 后重启服务，手工 curl 也改端口 |
+| HTTP 503 | 等模型加载完成。持续失败时查看终端 A 的 CUDA 和内存日志 |
+| 视觉能力缺失 | 确认服务端启动时传了配套的 `--mmproj`。`health` 会检查 `/props` 的 `modalities.vision` |
+| HTTP 400、超时或被截断 | 先跑 `ask --sample`，再用 `--max-side 640` 尝试较小输入。检查模型、服务版本和上下文。不要把截断输出补全后执行 |
+| `smoke` 返回 3 | 对比红色方块框与 `[125,333,325,667]`，检查是否把不存在的黄色五角星误报成目标。分别用 `plan --sample --target "红色方块" --out runs/check.png` 和 `plan --sample --target "黄色五角星"` 复核，命令前加 `python3 -m bayhack` |
+
+## USB 彩色相机
+
+```bash
+v4l2-ctl --list-devices
+v4l2-ctl -d /dev/video0 --list-formats-ext
+ls -l /dev/video*
+id
+python3 -m bayhack capture --camera 0 --out runs/cam0.jpg
+```
+
+选择有 MJPG、YUYV 等彩色格式的节点，跳过深度、红外和元数据节点。检查其他应用是否占用设备。若设备归 `video` 组且当前用户没有权限，可运行 `sudo usermod -aG video "$USER"` 并重新登录。不要全局放开设备文件权限。仅提供厂家 SDK 的相机可先导出一张 RGB 图片，用 `--image` 接入。
+
+## 可重复的时延与质量对比
+
+1. 固定一张照片、目标、输入长边、功耗模式和散热条件，记录 `git rev-parse HEAD`、`bash scripts/jetson.sh doctor` 与 `python3 -m bayhack health`。记录空载状态和模型加载后内存。
+2. 终端 C 执行 `mkdir -p runs` 和 `sudo tegrastats --interval 1000 | tee runs/tegrastats-8b.log`。测完按 Ctrl+C。关注 RAM、SWAP、GR3D_FREQ、EMC、温度和降频。
+3. 终端 B 运行下列命令。`bench` 每次发送相同的图像和任务，关闭提示缓存请求，预热一轮不计入 P50 和 P95。有服务失败或非法响应时整组返回错误，避免只统计成功请求。
+
+```bash
+mkdir -p runs
+python3 -m bayhack bench --sample --target "红色方块" --runs 20 > runs/bench-8b.json
+python3 -m bayhack bench --image runs/table.jpg --target "蓝色杯子" --runs 20 > runs/table-8b.json
+```
+
+4. 终端 A 停服后执行 `bash scripts/jetson.sh pull 4b-q4` 和 `bash scripts/jetson.sh serve 4b-q4`。在终端 B 用同样参数复测，更换报告文件名。对比 `request_p50_ms`、`request_p95_ms`、`median_decode_tok_s` 和每轮目标框。P95 用升序第 `ceil(0.95 × N)` 项，样本太少时波动会很大。
+5. 用不同画面做独立验收。把误报空桌、同物多件选错、遮挡仍接受等错误单独计数。`smoke` 只检查两个简单案例，`bench` 的重复成功次数无法替代多场景准确率。
+
+## 模拟臂的边界
+
+`bayhack/planning.py` 从可信的固定步骤生成离散状态。模型返回的 `reason` 只是展示文字，永远不解析为命令。模拟通过不表示实物可抓取。相机可能漏检人手，且推理返回时场景可能已经改变。
+
+准备接真机时，先确认机械臂、末端、控制器和相机具体型号。另建受控的执行层，优先使用人工示教与审核过的固定点位。自由抓取还需深度或其他定位手段、相机内参、手眼外参、工具中心点、抓取姿态与误差验证。独立检查工作区、限位、碰撞、速度、最新一帧与反馈时效、物理急停和人工确认。先在断驱或仿真状态验证拒绝条件，再由现场人员进行空载低速验收。禁止把归一化框、像素或模型文字直接交给电机。
