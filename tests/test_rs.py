@@ -77,6 +77,7 @@ class ConfigTests(unittest.TestCase):
 
     def test_only_local_config(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(rs, "SITE", Path(tmp) / "missing.json"), \
+                patch("bayhack.rs.operator_lock", return_value=contextlib.nullcontext()), \
                 patch("bayhack.rs_ros.Driver") as driver, contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(rs.main(["execute", "inspect_pose"]), 1)
             driver.assert_not_called()

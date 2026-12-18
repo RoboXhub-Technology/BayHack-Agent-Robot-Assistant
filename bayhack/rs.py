@@ -1,5 +1,6 @@
 """B601-RS operator CLI. Model replies and image coordinates never enter the driver."""
 import argparse
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 import json
 import math
@@ -134,19 +135,34 @@ def confirm(motion, channel):
     require(answer == token and time.monotonic() - started <= 15, "未确认或确认已过期")
 
 
+@contextmanager
+def operator_lock():
+    """Share one execution lock between taught moves and built-in demos."""
+    import fcntl
+
+    lock_path = SITE.with_suffix(".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a", encoding="utf-8") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ValueError("另一条 BayHack 动作命令正在运行") from exc
+        yield
+
+
 def dispatch(args):
     if args.command == "status":
         from .rs_ros import Driver
         with Driver() as driver:
             return driver.describe(check_actions=args.check_actions)
+    if args.command == "demo":
+        from .rs_demo import run_demo
+        return run_demo(args.demo, args.channel, execute=args.execute)
+
     example = getattr(args, "example", False)
     path = EXAMPLE if example else SITE
-    with path.open(encoding="utf-8") as file:
-        if args.command == "execute":
-            import fcntl
-            # One operator CLI at a time for this local station.
-            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        channel, codes, motions = parse_site(file.read(), example=example)
+    with operator_lock() if args.command == "execute" else nullcontext():
+        channel, codes, motions = parse_site(path.read_text(encoding="utf-8"), example=example)
         if args.command == "preview":
             selected = motions.values()
             if args.skill:
@@ -173,13 +189,17 @@ def main(argv=None):
     run = sub.add_parser("execute", help="操作员确认后执行单个本地示教动作")
     run.add_argument("skill", choices=AVAILABLE)
     run.add_argument("--verify-motion", action="store_true", help="测试时要求至少一个目标轴的起点在到位容差外")
+    demo = sub.add_parser("demo", help="预览或执行一个内置空载演示")
+    demo.add_argument("demo", choices=("wrist", "gripper"))
+    demo.add_argument("--channel", default="can2", help="官方驱动使用的 SocketCAN 通道，默认 can2")
+    demo.add_argument("--execute", action="store_true", help="现场手输确认后执行，默认只读预览")
     args = cli.parse_args(argv)
     try:
         print(json.dumps(dispatch(args), ensure_ascii=False, indent=2, allow_nan=False))
         return 0
     except (Exception, KeyboardInterrupt) as exc:
         print(f"操作中止，{type(exc).__name__} {exc}", file=sys.stderr)
-        if args.command == "execute":
+        if args.command == "execute" or (args.command == "demo" and args.execute):
             print("请现场确认运动与夹爪状态。结果不明时按现场急停流程处理，勿自动重试。", file=sys.stderr)
         return 1
 

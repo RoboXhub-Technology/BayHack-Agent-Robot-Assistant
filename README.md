@@ -116,6 +116,17 @@ python3 -m unittest discover -s tests -p 'test_rs*.py' -v
 
 上游驱动启动会使能，退出可能自动回位。参考配置仅供离线预览，现场须独立示教并确认限位、路径、工区、急停和夹爪。按现场手册加载 ROS 2 环境并核对每段的起止状态。当前已完成离线测试，真机待现场验收。[B601-RS 现场手册](skills/rebot-b601-rs/references/operator.md#5-运行机械臂测试脚本)
 
+### 两个内置空载演示
+
+在已启动官方 B601-RS 控制器并加载同一套 ROS 2 环境的终端运行。默认通道为 `can2`。演示从实时关节角计算目标，可以直接预览和执行。
+
+```bash
+python3 -m bayhack.rs demo wrist
+python3 -m bayhack.rs demo gripper
+```
+
+前一条预览腕轴转动 `0.12 rad`，后一条预览夹爪电机调整 `0.30 rad`。执行时给所选命令加 `--execute`，现场核对净空与目标方向，再手输确认码。每次动作结束后保持该次目标姿态。[演示运行步骤](skills/rebot-b601-rs/references/operator.md#6-运行内置空载演示)
+
 ## 开发和回归
 
 ```bash

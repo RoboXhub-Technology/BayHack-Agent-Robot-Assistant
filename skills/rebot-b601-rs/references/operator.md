@@ -126,6 +126,19 @@ bash scripts/test_rs_arm.sh inspect_pose --preview
 - 若硬件无响应，即使 ROS 消息时间戳仍更新也要停止使用。上游 `arm_status` 在固定版本为事件型、保留最后值。七路电机消息是 ROS 层的反馈，无法独立证实底层 CAN 数据年龄。
 - 停机前确认夹爪和回位空间，按设备和工位验收的停止流程操作。
 
+## 6. 运行内置空载演示
+
+这两个动作直接从当前实测姿态计算目标。运行前使用第 3 节的官方驱动、原装电动夹爪与相同的 ROS 域。默认使用 `can2`，接口名变化时给命令加上 `--channel` 和实际名称。先用第 5 节的状态脚本检查连接，再任选一条预览命令。
+
+| 演示 | 动作 | 只读预览 | 执行 |
+| --- | --- | --- | --- |
+| 腕轴 | 仅改变 `joint6` 的目标角度，4 秒内转动 `0.12 rad` | `python3 -m bayhack.rs demo wrist` | `python3 -m bayhack.rs demo wrist --execute` |
+| 夹爪 | 仅发夹爪电机目标，调整 `0.30 rad` | `python3 -m bayhack.rs demo gripper` | `python3 -m bayhack.rs demo gripper --execute` |
+
+动作优先沿正方向。接近上限时沿负方向微调，夹爪这时会微闭。预览和执行确认都会显示方向、起点和终点。保持空载并清空运动范围，特别是指尖附近。每条命令独立确认，只发送一次 Action，到位后保持目标姿态。
+
+演示要求七路 RobStride 电机状态码为 `2`、控制器处于 `IDLE` 且反馈有效。操作员确认后，程序重新订阅反馈并核对刚才显示的起点。`verified: true` 和 `final_rad` 表示软件收到成功结果与到位反馈。RobStride 状态码描述电机模式，故障码由 MotorBridge 单独维护。[MotorBridge 状态与故障码映射](https://github.com/motorbridge/motorbridge/blob/v0.6.1/motor_abi/src/state_ffi.rs)
+
 ## 接口依据
 
 - [reBot-DevArm 的 RS 机械模型与关节范围](https://github.com/Seeed-Projects/reBot-DevArm/blob/2ee1ab7526ef9ca1efc143666f9bc5298108d0e0/Rebot_Arm_description/RS/urdf/ReBot_Arm_RS.urdf) 和 [RS SDK 配置](https://github.com/Seeed-Projects/reBotArm_control_py/blob/8e185f1225c3e7f2f95a74673aec2a4875088ad0/config/rebotarm_rs.yaml)
