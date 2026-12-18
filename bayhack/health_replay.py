@@ -86,6 +86,28 @@ def _metric(value):
     return f"{value:.5f}" if _number(value) else "—"
 
 
+def reversal_window(report):
+    """Only the frozen trigger frame identifies a reversal trip, not report order."""
+    trace = report.get("reversal_trace")
+    if report.get("fault") is None or not isinstance(trace, dict):
+        return None
+    name = trace.get("name")
+    rows = trace.get("samples")
+    if name not in MOTORS or not isinstance(rows, list) or not rows or not isinstance(rows[-1], list) or not rows[-1]:
+        return None
+    end = _ns(rows[-1][0])
+    for window in report["windows"].get(name, []):
+        if window.get("suspect") and _ns(window.get("end_s")) == end:
+            return window
+    return None
+
+
+def describe_trigger(data, window, result):
+    name = data["reversal_trace"]["name"]
+    return (f"首次阻断为 {name} 的原始速度换向保护，窗口结束于 {window['end_s']:.6f} 秒。"
+            f"位置差分滤波峰速 {_metric(result['encoder_peak_rad_s'])} rad/s，{result['reason']}。")
+
+
 def review(path: Path):
     """Return a read-only diagnostic. No replay into live monitors or commands."""
     require(path.is_file(), "请指定本地 health.json 文件")
@@ -110,9 +132,9 @@ def review(path: Path):
     lines = [f"离线复核（{source}）。不授权运动，不改变动作锁。"]
     if data.get("fault") is not None:
         lines.append("原报告有告警。本次复核不能排除故障。")
-    lines.append("超限正/负分别为原始速度超限的正向和负向帧数。峰速和转矩极差按原始/滤后显示。")
-    lines.append("电机      时段(s)         帧数  超限正/负  换向  位置极差(rad)  峰速(rad/s)        转矩极差(N·m)      判断")
-    reasons = {}
+    trigger = reversal_window(data)
+    lines.append("超限正/负为原始速度超限的正负帧数。峰速按状态帧原始值/100 ms 均值/位置差分低通值显示。")
+    lines.append("电机      时段(s)         帧数  超限正/负  换向  位置极差(rad)  峰速(rad/s)               转矩极差原始/滤后(N·m)  判断")
     missing, skipped = [], 0
     for name in MOTORS:
         if name not in traces:
@@ -124,15 +146,16 @@ def review(path: Path):
             missing.append(name)
         for w, result in results:
             label = _LABELS[result["status"]]
-            reasons[label, result["reason"]] = None
+            if w is trigger:
+                lines.insert(2, describe_trigger(data, w, result))
             period = f"{w['start_s']:.3f}–{w['end_s']:.3f}"
-            speed = f"{_metric(w['peak_rad_s'])}/{_metric(result['filtered_peak_rad_s'])}"
+            speed = (f"{_metric(w['peak_rad_s'])}/{_metric(result['filtered_peak_rad_s'])}/"
+                     f"{_metric(result['encoder_peak_rad_s'])}")
             torque = f"{_metric(result['torque_span_nm'])}/{_metric(result['torque_shift_nm'])}"
             lines.append(f"{name:<7} {period:>15}  {w['samples']:4d}  "
                          f"{w['fast_positive']:4d}/{w['fast_negative']:<4d}  {w['reversals']:4d}  "
-                         f"{w['span_rad']:12.6f}  {speed:>17}  {torque:>17}  {label}")
+                         f"{w['span_rad']:12.6f}  {speed:>25}  {torque:>17}  {label}  {result['reason']}")
     require(len(missing) < len(MOTORS), "没有完整逐帧窗口，证据不足，不能判断静止")
-    lines.extend(f"{label}  {reason}" for label, reason in reasons)
     if skipped:
         lines.append(f"逐帧记录未完整覆盖的 {skipped} 个窗口未判定。")
     if missing:

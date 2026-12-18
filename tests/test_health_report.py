@@ -1,8 +1,11 @@
 """Verify that rendering offline health reports never turns input into markup."""
 from base64 import b64encode
+from copy import deepcopy
 from hashlib import sha256
 import json
 import re
+import shutil
+import subprocess
 import unittest
 
 from bayhack.health_report import render_report
@@ -72,9 +75,51 @@ class HealthReportTests(unittest.TestCase):
         self.assertTrue(latest["suspect"])
         self.assertFalse(self.report["motion_authorized"])
         page = render_report(self.report)
-        for label in ("原始峰速", "滤波后峰速", "位置极差", "原始转矩极差", "滤波转矩极差", "判定依据",
+        for label in ("原始峰速", "滤波后峰速", "编码器峰速", "位置极差", "原始转矩极差", "滤波转矩极差", "判定依据",
+                      "微动不代表安全", "位置差和实际采样间隔",
                       "静止分析不授权运动，也不会解除动作锁"):
             self.assertIn(label, page)
+
+    @unittest.skipUnless(shutil.which("node"), "optional Node.js tests")
+    def test_only_the_frozen_trigger_frame_is_marked_and_missing_speeds_stay_blank(self):
+        self.report = demo("vibration")
+        trace = self.report["reversal_trace"]
+        rows = self.report["windows"]["joint3"]
+        first = next(w for w in rows if w["end_s"] == trace["samples"][-1][0])
+        first["stillness"]["encoder_peak_rad_s"] = .01234
+        self.assertGreater(rows[-1]["end_s"], first["end_s"])
+        # Another axis ends at the exact same time, with legacy speed metadata.
+        other = deepcopy(first)
+        del other["stillness"]["encoder_peak_rad_s"]
+        self.report["windows"]["joint2"] = [other]
+        script = self.check_page()
+        dom = """
+        const assert = require("node:assert/strict");
+        class Element {
+            children = [];
+            classList = {toggle(){}};
+            append(child) {this.children.push(child); this.lastChild=child}
+            replaceChildren() {this.children=[]}
+            addEventListener() {}
+            setAttribute() {}
+            style = {setProperty(){}};
+            clientWidth = 0;
+        }
+        const nodes = {}, window = new Element();
+        const document = {getElementById:id=>nodes[id]??=new Element(), createElement:()=>new Element()};
+        document.getElementById("record").textContent=JSON.stringify(%s);
+        """ % json.dumps(self.report)
+        checks = """
+        const marked=id=>nodes[id].children.filter(row=>row.className==="trigger");
+        assert.match(nodes.state.textContent, /J3/);
+        assert.equal(marked("windows").length, 1);
+        assert.equal(marked("stillWindows").length, 1);
+        assert.equal(marked("stillWindows")[0].children[4].textContent, "0.0123");
+        select(1);
+        assert.equal(marked("windows").length + marked("stillWindows").length, 0);
+        assert.equal(nodes.stillWindows.children[0].children[4].textContent, "—");
+        """
+        subprocess.run(["node", "-"], input=dom+script+checks, encoding="utf-8", check=True, timeout=10)
 
     def test_nonfinite_data_is_rejected(self):
         self.report["motors"][0]["max_c"] = float("nan")

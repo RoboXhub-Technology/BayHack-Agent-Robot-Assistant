@@ -57,6 +57,7 @@ td.warn{font-weight:bold;color:#a43417}
 #stillPanel tr>*:last-child{text-align:left;white-space:normal;min-width:14em;overflow-wrap:anywhere}
 #criteria{margin:0 0 10px}
 #windows tr.suspect,#windows tr.suspect th{background:#fff5e0}
+#stillWindows tr.trigger,#stillWindows tr.trigger th,#windows tr.trigger,#windows tr.trigger th{background:#ffebe8;color:#8f2019}
 footer{margin-top:12px}footer p{margin:6px 0}
 @media(max-width:820px){main{padding:14px}#tabs{grid-template-columns:repeat(4,1fr)}button{padding:7px 9px}button b{font-size:15px}}
 @media(max-width:660px){#plots{grid-template-columns:minmax(0,1fr)}.keys{gap:8px}#review label{display:none}figure{padding:10px}}
@@ -78,11 +79,12 @@ footer{margin-top:12px}footer p{margin:6px 0}
 <div class="row"><h2 id="stillTitle"></h2><small>仅分析该轴在各时段内的反馈。静止分析不授权运动，也不会解除动作锁。</small></div>
 <div class="table"><table>
 <thead><tr>
-<th>时段 s</th><th>判定</th><th>原始峰速 rad/s</th><th>滤波后峰速 rad/s</th><th>位置极差 rad</th>
-<th>原始转矩极差 N·m</th><th>滤波转矩极差 N·m</th><th>判定依据</th>
+<th>时段 s</th><th>判定</th><th>原始峰速<br>rad/s</th><th>滤波后峰速<br>rad/s</th><th>编码器峰速<br>rad/s</th>
+<th>位置极差<br>rad</th><th>原始转矩极差<br>N·m</th><th>滤波转矩极差<br>N·m</th><th>判定依据</th>
 </tr></thead><tbody id="stillWindows"></tbody>
 </table></div>
-<p class="muted">滤波转矩极差取 100 毫秒滑动平均值的最大值与最小值之差。即使速度、位置和转矩综合判定为稳定，原始速度换向仍可触发阻断。</p>
+<p class="muted">原始峰速取自状态帧。滤波后峰速取该速度的 100 毫秒滑动平均值的绝对峰值。编码器峰速由位置差和实际采样间隔估算，再经低通滤波后取绝对峰值。缺少记录时显示“—”。</p>
+<p class="muted">滤波转矩极差取 100 毫秒滑动平均值的最大值与最小值之差。微动不代表安全。即使综合判定为稳定，原始速度换向仍可触发阻断。</p>
 </section>
 <div class="row"><h2 id="windowTitle"></h2><small id="windowNote"></small></div>
 <p class="muted" id="criteria"></p>
@@ -111,12 +113,19 @@ _SCRIPT = r"""
 "use strict";
 const $ = id => document.getElementById(id);
 const {motors, series, fault, stop_c, synthetic, channel, started_utc, duration_s,
-       windows, last_hold, window_criteria:rules} = JSON.parse($("record").textContent);
+       windows, last_hold, reversal_trace, window_criteria:rules} = JSON.parse($("record").textContent);
 const num = (v, digits=1) => Number.isFinite(v) ? v.toFixed(digits) : "—";
 const nameOf = m => m.name === "gripper" ? "夹爪" : m.name.replace("joint","J");
 const byTime = i => series[i].t;
 const first = series.length ? byTime(0) : 0;
 const eventAt = fault?.at_s;
+// The fault time is when software processed the frame. Only the frozen
+// trace identifies the exact CAN frame, even when other axes follow shortly.
+const frozen = reversal_trace?.samples;
+const traceEnd = frozen?.[frozen.length-1]?.[0];
+const traceAxis = fault && motors.find(m=>m.name===reversal_trace?.name);
+const trigger = traceAxis && Number.isFinite(traceEnd) && windows?.[traceAxis.name]?.find(w=>
+    w.suspect && Number.isFinite(w.end_s) && Math.round(w.end_s*1e9)===Math.round(traceEnd*1e9));
 const leftTime = Math.min(first, eventAt ?? first);
 const rightTime = Math.max(leftTime+.1, duration_s ?? 0, eventAt ?? 0, series[series.length-1]?.t ?? 0);
 const fraction = t => (t-leftTime)/(rightTime-leftTime);
@@ -131,7 +140,7 @@ $("source").classList.toggle("sim", synthetic);
 $("meta").textContent = [channel, started_utc, "时长 "+num(duration_s,2)+" s"].join("   ·   ");
 const deniedHold=motors.find(m=>last_hold?.[m.name]?.stillness && last_hold[m.name].stillness.status!=="stable");
 $("status").classList.toggle("alert", !!fault || !!deniedHold);
-$("state").textContent = fault ? "首次触发阻断条件 · "+num(eventAt,3)+" s" :
+$("state").textContent = fault ? "首次触发阻断条件 · "+(trigger ? nameOf(traceAxis)+" · " : "")+num(eventAt,3)+" s" :
     deniedHold ? nameOf(deniedHold)+" 未确认静止" :
     series.length ? "本次未记录阻断事件" : "没有曲线数据";
 $("reason").textContent = fault?.reason ?? (deniedHold ? last_hold[deniedHold.name].stillness.reason :
@@ -153,7 +162,8 @@ const tabs = motors.map((m,i)=>{
 const suspects = motors.filter(m=>m.vibration_windows);
 if(suspects.length){
     $("hint").hidden = false;
-    $("hint").textContent = suspects.map(nameOf).join("、")+" 在低位移窗口内原始速度频繁换向。请结合静止分析与现场情况复核。";
+    $("hint").textContent = suspects.map(nameOf).join("、")+" 均记录到低位移时原始速度频繁换向。"+
+        (trigger ? "首次阻断由 "+nameOf(traceAxis)+" 触发。其余窗口仅供对照。" : "请结合静止分析与现场情况复核。");
 }
 
 // Show the recorded classification. Never infer it from decimated data or rounded display values.
@@ -171,10 +181,12 @@ function showStillness(axis, rows){
     for(const w of rows){
         const s=w.stillness;
         const row=add($("stillWindows"),"tr");
-        add(row,"th",(w===hold ? "最近复检 " : "")+num(w.start_s,3)+" – "+num(w.end_s,3));
+        if(w===trigger) row.className="trigger";
+        add(row,"th",(w===hold ? "最近复检 " : w===trigger ? "首次阻断 " : "")+num(w.start_s,3)+" – "+num(w.end_s,3));
         const label=add(row,"td",s ? stillLabels.get(s.status) ?? "未知" : "未记录");
         if(s && s.status!=="stable") label.className="warn";
-        [num(w.peak_rad_s,4), num(s?.filtered_peak_rad_s,4), num(s?.span_rad,6), num(s?.torque_span_nm,3),
+        [num(w.peak_rad_s,4), num(s?.filtered_peak_rad_s,4), num(s?.encoder_peak_rad_s,4),
+         num(s?.span_rad,6), num(s?.torque_span_nm,3),
          num(s?.torque_shift_nm,3), s?.reason || "—"].forEach(value=>add(row,"td",value));
     }
 }
@@ -198,13 +210,13 @@ function showWindows(axis){
         " 次，标为频繁换向。连续 "+rules.consecutive_min+" 个这样的窗口触发项目阻断。" : "";
     for(const w of rows){
         const row=add($("windows"),"tr");
-        add(row,"th",num(w.start_s,3)+" – "+num(w.end_s,3));
+        add(row,"th",(w===trigger ? "首次阻断 " : "")+num(w.start_s,3)+" – "+num(w.end_s,3));
         [w.samples, w.fast_positive+" / "+w.fast_negative, num(100*w.fast_fraction)+"%", w.reversals,
          num(w.span_rad,6), num(w.min_c)+" – "+num(w.max_c), num(w.peak_rad_s,4), num(w.peak_nm,3)]
             .forEach(value=>add(row,"td",value));
         const result=add(row,"td",w.suspect ? "频繁换向 · 连续 "+w.consecutive_vibration :
             w.still ? "未命中" : "位移较大");
-        if(w.suspect){row.className="suspect"; result.className="warn"}
+        if(w.suspect){row.className=w===trigger ? "trigger" : "suspect"; result.className="warn"}
     }
 }
 
@@ -333,5 +345,5 @@ window.addEventListener("resize",redraw);
 const flagged=motors.find((m,i)=>fault?.reason?.includes(m.name) ||
     fault?.reason?.includes("电机 "+(i+1)+" "));
 const hottest=motors.reduce((a,b)=>(b.max_c??-Infinity)>(a.max_c??-Infinity)?b:a);
-select(motors.indexOf(flagged || deniedHold || suspects[0] || hottest));
+select(motors.indexOf((trigger && traceAxis) || flagged || deniedHold || suspects[0] || hottest));
 """

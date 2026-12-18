@@ -39,6 +39,45 @@ class StillnessTests(unittest.TestCase):
         self.assertAlmostEqual(result["torque_shift_nm"], .9)
         self.assertEqual(result["status"], "torque_change")
 
+    def test_derivative_uses_elapsed_time_not_packet_count(self):
+        # A constant angular rate has an exact first-order step response.
+        times = sorted([i/100 for i in range(36)] + [.123 + i*1e-5 for i in range(120)])
+        rows = [(t, 1.-.09*t, 0., 0.) for t in times]
+        result = analyze_window(rows, "joint2")
+        self.assertAlmostEqual(result["encoder_peak_rad_s"], .09*(1-math.exp(-.35/.03)))
+        self.assertEqual(result["filtered_peak_rad_s"], 0.)
+        self.assertEqual(result["status"], "moving")
+        self.assertIn("位置差分", result["reason"])
+        self.assertIsNone(analyze_window(rows[::12], "joint2")["encoder_peak_rad_s"])
+
+    def test_adjacent_bins_alone_do_not_demonstrate_oscillation(self):
+        positions, velocities = Random(42), Random(0)
+        rows = signal(q=lambda _: POSITION_STEP_RAD*positions.randrange(2),
+                      v=lambda _: velocities.gauss(0., .068))
+        result = analyze_window(rows, "joint3")
+        self.assertGreater(result["position_changes"], len(rows)/4)
+        self.assertGreater(result["speed_reversals"], 50)
+        self.assertEqual(result["position_steps"], 1)
+        self.assertFalse(result["adjacent_runs_abnormal"])
+        self.assertEqual(result["status"], "micro_motion")
+        # Keep identical velocity, load and encoder span. Only the order changes.
+        for half_period in (1, 2, 3):
+            repeating = [(t, (i//half_period % 2)*POSITION_STEP_RAD, v, tau)
+                         for i, (t, _, v, tau) in enumerate(rows)]
+            periodic = analyze_window(repeating, "joint3")
+            self.assertTrue(periodic["adjacent_runs_abnormal"])
+            self.assertEqual(periodic["status"], "oscillation")
+        shocked = [(t, q, v, float(t == .5)) for t, q, v, _ in rows]
+        self.assertEqual(analyze_window(shocked, "joint3")["status"], "torque_change")
+
+    def test_short_torque_excursion_does_not_imply_sustained_load_change(self):
+        rows = signal(tau=lambda t: .1*((t == .5)-(t == .505)))
+        result = analyze_window(rows, "joint1")
+        self.assertEqual(result["status"], "torque_change")
+        self.assertTrue(result["torque_raw_excursion"])
+        self.assertFalse(result["torque_filtered_change"])
+        self.assertEqual(result["reason"], "原始转矩极差偏大")
+
     def test_slow_travel_and_sustained_speed_cannot_look_still(self):
         for samples in (signal(q=lambda t: t*.002), signal(v=lambda t: -.06),
                         signal(q=lambda t: .005*math.sin(math.tau*2*t))):

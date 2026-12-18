@@ -58,9 +58,22 @@ class HealthReplayTests(unittest.TestCase):
             self.assertEqual(samples, [tuple(row[:4]) for row in rows])
         self.assertIn("模拟数据", text)
         self.assertIn("原报告有告警", text)
+        self.assertIn("首次阻断为 joint1", text)
+        self.assertIn("位置差分滤波峰速", text)
         self.assertIn("1 个窗口未判定", text)
         self.assertIn("joint2", text)
         self.assertIn("不授权运动", text)
+
+    def test_trigger_follows_frozen_frame_not_axis_order_or_later_windows(self):
+        data = rs_health.demo("vibration")
+        data["windows"]["joint1"] = deepcopy(data["windows"]["joint3"])
+        data["motor_traces"]["joint1"] = {**data["motor_traces"]["joint3"], "name": "joint1"}
+        text = health_replay.review(self.save(data))
+        self.assertEqual(text.count("首次阻断"), 1)
+        self.assertIn("首次阻断为 joint3", text)
+        self.assertIn(f"窗口结束于 {data['reversal_trace']['samples'][-1][0]:.6f}", text)
+        data["reversal_trace"] = None
+        self.assertNotIn("首次阻断", health_replay.review(self.save(data)))
 
     def test_new_multi_axis_trace_discards_partial_windows_per_axis(self):
         data = self.report

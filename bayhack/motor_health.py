@@ -359,11 +359,11 @@ class HealthGuard:
                 save_report(report, path)
                 print(f"电机监测报告已保存到 {path}", file=sys.stderr, flush=True)
                 if r.fault:
-                    for name, rows in report["windows"].items():
-                        flagged = next((w for w in rows if w["consecutive_vibration"] >= MIN_CONSECUTIVE), None)
-                        if flagged and "stillness" in flagged:
-                            print(f"{name} 触发窗口联合分析，{flagged['stillness']['reason']}。",
-                                  file=sys.stderr, flush=True)
+                    from .health_replay import describe_trigger, reversal_window
+                    trigger = reversal_window(report)
+                    if trigger and "stillness" in trigger:
+                        print(describe_trigger(report, trigger, trigger["stillness"]),
+                              file=sys.stderr, flush=True)
             except Exception as exc:
                 if not r.fault:
                     raise

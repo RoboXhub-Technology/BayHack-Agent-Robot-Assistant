@@ -3,7 +3,7 @@
 The classification cannot authorize an action. Raw device faults, speed
 checks and the independent reversal interlock remain in effect.
 """
-from math import isfinite
+from math import expm1, isfinite
 from statistics import median
 
 from .health_stats import FAST_DENOMINATOR, MIN_REVERSALS
@@ -16,6 +16,20 @@ FILTER_NS = 100_000_000
 MIN_SPAN_NS = STILL_DURATION_NS
 MAX_SAMPLE_GAP_NS = FILTER_NS // 4
 MAX_SAMPLES = 2048
+# Seeed reBotArm_control_py@8e185f1, example/10_gravity_compensation_lock.py
+# and config/rebotarm_rs.yaml. Use the estimator, not the example's controls.
+ENCODER_FILTER_S = .03
+
+
+def _encoder_peak(times, positions):
+    """Peak of low-pass filtered dq/dt, with actual CAN arrival intervals."""
+    filtered = peak = 0.
+    for i in range(1, len(times)):
+        dt = (times[i]-times[i-1])/_NS
+        alpha = -expm1(-dt/ENCODER_FILTER_S)
+        filtered += alpha*((positions[i]-positions[i-1])/dt-filtered)
+        peak = max(peak, abs(filtered))
+    return peak
 
 
 def _means(times, values):
@@ -58,9 +72,18 @@ def _regular(signs, changes):
     return (changes-expected)**2 > 9*variance
 
 
+def _ordered_bins(bins, transitions):
+    states = [x == bins[0] for x in bins]
+    if _regular(states, transitions):
+        return True
+    # A,A,B,B repeated has a deceptively ordinary total switch count.
+    # Both interleaved sequences must corroborate this second-lag pattern.
+    return all(_regular(part, _changes(part)) for part in (states[::2], states[1::2]))
+
+
 def insufficient(reason):
     return dict(status="insufficient", reason=reason, filtered_peak_rad_s=None,
-                span_rad=None, torque_span_nm=None, torque_shift_nm=None)
+                encoder_peak_rad_s=None, span_rad=None, torque_span_nm=None, torque_shift_nm=None)
 
 
 def analyze_window(samples, name):
@@ -79,6 +102,7 @@ def analyze_window(samples, name):
         return insufficient("反馈时间不递增或间隔大于 25 ms")
 
     filtered_peak = max(abs(x) for x in _means(times, v))
+    encoder_peak = _encoder_peak(times, q)
     tau_shift = _span(tuple(_means(times, tau)))
     tau_span = _span(tau)
     # Estimate typical frame-to-frame scatter without learning a new zero
@@ -91,8 +115,10 @@ def analyze_window(samples, name):
     # while cancelling in every moving average. Check runs around the load.
     center = sum(tau)/len(tau)
     sides = [x > center for x in tau if abs(x-center) > floor]
-    periodic_load = tau_span > 8*floor and _regular(sides, _changes(sides))
-    load_change = periodic_load or tau_shift > 2*noise or tau_span > min(8*noise, .05*scale)
+    unusual_load_runs = tau_span > 8*floor and _regular(sides, _changes(sides))
+    filtered_load = tau_shift > 2*noise
+    raw_load = tau_span > min(8*noise, .05*scale)
+    load_change = unusual_load_runs or filtered_load or raw_load
     span = _span(q)
     # Convert the decoded f32 angles back to integer bins before counting
     # transitions. Differences of adjacent f32 readings vary slightly.
@@ -101,22 +127,52 @@ def analyze_window(samples, name):
     fast = [x > 0 for x in v if abs(x) > SETTLED_SPEED_RAD_S]
     flips = _changes(fast)
     reversing = flips >= MIN_REVERSALS
-    wide = _span(bins) > 2
+    steps = _span(bins)
+    wide = steps > 2
     sustained = filtered_peak > SETTLED_SPEED_RAD_S + 1e-12
+    encoder_motion = encoder_peak > SETTLED_SPEED_RAD_S
     regular = reversing and _regular(fast, flips)
-    if reversing and (wide or sustained or regular or transitions*4 >= len(samples)):
-        status, reason = "oscillation", "持续换向伴随位移、滤波速度或节律异常"
-        if load_change:
-            reason += "，同时有转矩变化"
+    # A stationary encoder close to one bin edge can toggle randomly on
+    # half the samples. Count alone says nothing about oscillation. Check
+    # the order against the observed occupancy of those two adjacent bins.
+    frequent_steps = reversing and transitions*4 >= len(samples)
+    ordered = frequent_steps and steps == 1 and _ordered_bins(bins, transitions)
+    motion = []
+    if wide:
+        motion.append("位置跨度超过两档")
+    if sustained:
+        motion.append("状态帧滤波速度超限")
+    if encoder_motion:
+        motion.append("位置差分滤波速度超限")
+    if regular:
+        motion.append("超限速度正负排列异常")
+    if ordered:
+        motion.append("相邻编码档位切换顺序异常")
+    elif frequent_steps and steps == 2:
+        motion.append("跨多个编码区间频繁跳档")
+    loads = []
+    if raw_load:
+        loads.append("原始转矩极差偏大")
+    if filtered_load:
+        loads.append("滤波转矩变化")
+    if unusual_load_runs:
+        loads.append("转矩读数排列异常")
+    if reversing and motion:
+        status, reason = "oscillation", "频繁换向，" + "、".join(motion+loads)
     elif load_change:
-        status, reason = "torque_change", "转矩突变或持续变化"
-    elif wide or sustained:
-        status, reason = "moving", "位置变化超过两档或滤波速度超限"
+        status, reason = "torque_change", "、".join(loads+motion)
+    elif motion:
+        status, reason = "moving", "、".join(motion)
+    elif frequent_steps:
+        status, reason = "micro_motion", f"频繁跳档但只跨 {steps} 档，无法确认持续振荡，微振待核实"
     elif len(fast)*FAST_DENOMINATOR >= len(samples):
         status, reason = "micro_motion", "位置变化小，原始速度波动，微振或估速噪声待核实"
     else:
         status, reason = "stable", "窗口内未见持续运动或明显转矩变化"
     return dict(status=status, reason=reason, filtered_peak_rad_s=filtered_peak,
-                span_rad=span, position_steps=_span(bins), position_changes=transitions,
+                encoder_peak_rad_s=encoder_peak, span_rad=span, position_steps=steps,
+                position_changes=transitions, adjacent_runs_abnormal=ordered,
                 torque_span_nm=tau_span, torque_shift_nm=tau_shift, torque_noise_nm=noise,
-                torque_change=load_change, torque_runs_abnormal=periodic_load, speed_reversals=flips)
+                torque_change=load_change, torque_runs_abnormal=unusual_load_runs,
+                torque_raw_excursion=raw_load, torque_filtered_change=filtered_load,
+                speed_reversals=flips)
