@@ -26,7 +26,8 @@ class AutoCaptureTests(unittest.TestCase):
         self.addCleanup(stack.close)
         self.use = stack.enter_context
         self.temp = Path(self.use(tempfile.TemporaryDirectory()))
-        self.site = self.temp / "local.json"
+        self.site = self.temp / "config" / "local.json"
+        self.site.parent.mkdir()
         self.out = self.temp / "samples.json"
         self.draft = self.temp / "candidate.json"
         self.use(patch.object(auto, "SITE_PLAN", self.site))
@@ -35,7 +36,7 @@ class AutoCaptureTests(unittest.TestCase):
         self.driver = self.use(patch.object(auto, "Driver", side_effect=AssertionError))
         self.camera = self.use(patch.object(auto, "RgbdCamera", side_effect=AssertionError))
         self.port = self.use(patch.object(auto, "ActionPort", side_effect=AssertionError))
-        self.use(redirect_stdout(StringIO()))
+        self.output = self.use(redirect_stdout(StringIO()))
         self.errors = self.use(redirect_stderr(StringIO()))
         self.args = ["run", "--channel", "can2", "--execute", "--out", str(self.out)]
 
@@ -155,6 +156,78 @@ class AutoCaptureTests(unittest.TestCase):
         auto.save_json(self.temp/"more-calibration.json", {})
         self.assertEqual(auto.main(self.args[:-1]+[str(self.temp/"more.json")]), 1)
         self.assertFalse(self.camera.called)
+
+    def observation_rig(self):
+        # A plain object can only be passed to the observer, never used to send
+        # a goal or call a service by the CLI itself.
+        self.driver.side_effect = None
+        self.reader = object()
+        self.driver.return_value.__enter__.return_value = self.reader
+        for name in ("operator_lock", "require_unlocked", "RobotTF", "SequenceArm", "LatestRgbdFrames", "Window"):
+            self.use(patch.object(auto, name, side_effect=AssertionError(name)))
+        self.observation = {"motion_authorized": False}
+        self.observe = self.use(patch.object(auto, "observe_fold", return_value=self.observation))
+        self.format_observation = self.use(patch.object(auto, "format_observation", return_value="只读观察结果"))
+
+    def test_observe_fold_without_site_or_output_reads_only_driver_and_defaults_to_five_seconds(self):
+        self.observation_rig()
+        self.assertEqual(auto.main(["observe-fold", "--channel", "can3"]), 0)
+        self.observe.assert_called_once_with(self.reader, "can3", 5, None)
+        self.driver.return_value.__exit__.assert_called_once()
+        self.format_observation.assert_called_once_with(self.observation)
+        self.assertIn("只读观察结果", self.output.getvalue())
+        self.camera.assert_not_called()
+        self.port.assert_not_called()
+        self.assertEqual(list(self.temp.iterdir()), [self.site.parent])
+        self.assertEqual(list(self.site.parent.iterdir()), [])
+
+    def test_observe_fold_compares_registered_route_and_only_writes_requested_report(self):
+        draft = auto.with_approach(self.draft_plan())
+        auto.save_json(self.site, {**draft, "commissioned": True, "accepted_sha256": auto.draft_digest(draft)})
+        original = self.site.read_bytes()
+        route = load_site(self.site, "can2")
+        self.observation_rig()
+        args = ["observe-fold", "--channel", "can2", "--seconds", "30", "--out", str(self.out)]
+        self.assertEqual(auto.main(args), 0)
+        self.observe.assert_called_once_with(self.reader, "can2", 30, route)
+        self.format_observation.assert_called_once_with(self.observation)
+        self.assertEqual(json.loads(self.out.read_text(encoding="utf-8")), self.observation)
+        self.assertEqual(self.site.read_bytes(), original)
+        self.camera.assert_not_called()
+        self.port.assert_not_called()
+
+    def test_observe_fold_rejects_execution_and_invalid_duration_before_driver(self):
+        args = ["observe-fold", "--channel", "can2"]
+        for extra in (["--execute"], ["--seconds", "0"], ["--seconds", "31"], ["--seconds", "1.5"]):
+            with self.subTest(extra=extra):
+                with self.assertRaises(SystemExit) as error:
+                    auto.main(args + extra)
+                self.assertEqual(error.exception.code, 2)
+        self.driver.assert_not_called()
+        self.observation_rig()
+        self.assertEqual(auto.main(args + ["--seconds", "1"]), 0)
+        self.observe.assert_called_once_with(self.reader, "can2", 1, None)
+
+    def test_observe_fold_does_not_overwrite_reports_or_create_a_site(self):
+        self.observation_rig()
+        self.out.write_bytes(b"existing report")
+        for path in (self.out, self.site, self.site.parent / "other.json"):
+            with self.subTest(path=path):
+                self.assertEqual(auto.main(["observe-fold", "--channel", "can2", "--out", str(path)]), 1)
+        self.assertEqual(self.out.read_bytes(), b"existing report")
+        self.assertEqual(list(self.site.parent.iterdir()), [])
+        self.driver.assert_not_called()
+        self.observe.assert_not_called()
+
+    def test_observe_fold_feedback_failure_closes_driver_without_saving_a_report(self):
+        self.observation_rig()
+        self.observe.side_effect = ValueError("joint2 反馈中断")
+        self.assertEqual(auto.main(["observe-fold", "--channel", "can2", "--out", str(self.out)]), 1)
+        self.assertIn("joint2 反馈中断", self.errors.getvalue())
+        self.driver.return_value.__exit__.assert_called_once()
+        self.format_observation.assert_not_called()
+        self.assertFalse(self.out.exists())
+        self.assertFalse(self.site.exists())
 
     def rig(self, from_fold=False):
         self.use(patch.object(auto.sys.stdin, "isatty", return_value=True))

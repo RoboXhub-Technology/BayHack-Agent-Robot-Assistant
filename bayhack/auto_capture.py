@@ -13,6 +13,7 @@ import numpy as np
 from .calibration_plan import fk
 from .calibration_session import load_plan, matches
 from .calibration_sim import Simulator
+from .fold_observation import format_observation, observe_fold
 from .handeye import save_json, solve
 from .rgbd import MAX_FRAME_AGE_S, Frame, LatestRgbdFrames, RgbdCamera
 from .robot_tf import RobotTF
@@ -289,6 +290,21 @@ def live(args):
     return seq
 
 
+def observe(args):
+    """Keep observation independent of camera, action clients and command locks."""
+    if args.out is not None:
+        require(not args.out.exists(), f"文件已存在，请另取文件名 {args.out}")
+        require(not args.out.resolve().is_relative_to(SITE_PLAN.parent.resolve()), "不能将观测报告写入工位配置目录")
+    route = load_site(SITE_PLAN, args.channel) if SITE_PLAN.exists() else None
+    print(f"只读观察 {args.seconds} 秒，期间请勿触碰机械臂和夹爪或发送运动指令。", flush=True)
+    with Driver() as driver:
+        report = observe_fold(driver, args.channel, args.seconds, route)
+    print(format_observation(report))
+    if args.out is not None:
+        save_json(args.out, report)
+        print(f"观测报告已保存到 {args.out}")
+
+
 def report(seq):
     print(f"已完成 {len(seq.samples)} 个样本及折叠复核，{seq.out}", flush=True)
     solution = solve(seq.data)
@@ -310,7 +326,7 @@ def report_path(out, simulated):
 def main(argv=None):
     cli = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     commands = cli.add_subparsers(dest="command", required=True)
-    for name in ("draft", "simulate", "add-approach", "register", "preflight", "run"):
+    for name in ("draft", "simulate", "add-approach", "register", "observe-fold", "preflight", "run"):
         op = commands.add_parser(name, allow_abbrev=False)
         if name in ("draft", "simulate"):
             op.add_argument("--plan", type=Path, required=True)
@@ -321,6 +337,9 @@ def main(argv=None):
         if name == "register":
             op.add_argument("--draft", type=Path, required=True)
             op.add_argument("--upgrade", action="store_true", help="仅允许为已有路径新增经过现场验收的展开段")
+        if name == "observe-fold":
+            op.add_argument("--seconds", type=int, choices=range(1, 31), default=5, metavar="1-30")
+            op.add_argument("--out", type=Path, help="可选，只保存统计报告，不更新工位文件")
         if name != "simulate":
             op.add_argument("--channel", required=True)
         if name == "draft":
@@ -347,6 +366,9 @@ def main(argv=None):
         if args.command == "register":
             register(args.draft, args.channel, upgrade=args.upgrade)
             return 0
+        if args.command == "observe-fold":
+            observe(args)
+            return 0
         if args.command == "preflight":
             live(args)
             return 0
@@ -359,6 +381,9 @@ def main(argv=None):
         return 130
     except Exception as error:
         print(f"无法继续，{type(error).__name__} {error}", file=sys.stderr)
+        if args.command == "preflight" and "展开前折叠位复检未通过" in str(error):
+            print(f"可单独只读观测，python -m bayhack.auto_capture observe-fold --channel {args.channel}",
+                  file=sys.stderr)
         return 1
 
 

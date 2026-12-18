@@ -91,6 +91,27 @@ python -m bayhack.auto_capture preflight --channel can2
 
 本入口要求同一台已登记的 USB Orbbec 相机。真实动作全程保留关节与夹爪反馈限位，J2、J3 和夹爪电机下限均为 0 rad。如零位附近出现负反馈，本轮可能被拒绝或中止。请复核现场零位和驱动状态，禁止强推关节或放宽保护。
 
+### 折叠位不符时，单独观察静止反馈
+
+仅在控制器已经正常在线、工位已隔离且机械臂处于 MIT / IDLE 时运行。已停机的设备无需为此上电。观测期间不要调整夹爪、触碰机械臂或发送动作。不同手动调整后的快照无法反映同一姿态下的波动。
+
+```bash
+python -m bayhack.auto_capture observe-fold --channel can2 --seconds 5
+```
+
+默认观察 5 秒，支持 1 至 30 整秒。默认不写文件。需要保留报告时追加 `--out runs/fold-observation-01.json`，请选择新文件名。这条命令读取官方节点参数及七路反馈，无需相机、TF 或已登记的路径，不请求运动，不修改动作锁和工位配置。若已有工位文件，会核对文件与通道。有展开路径时还会对照第一段目标检查起步方向。
+
+| 报告字段 | 读法 |
+|---|---|
+| 最小值、中位数、最大值、极差 | 保留正负原始反馈，逐轴按新时间戳计数。极差是整个观察期的最大值减最小值。 |
+| 末尾静止条件 | 至少 3 组新反馈，跨度至少 0.35 秒。窗口内六轴各自波动最多 0.008 rad，夹爪最多 0.01 rad。前面发生过变化而末尾已静止时，仍可能出现较大的全程极差。 |
+| 折叠位超差次数 | 比较每次读数与原始折叠位要求。若极差很小却持续超差，应核查实际姿态、控制器保持目标及机械零位。 |
+| 首段方向 | 实测已越过目标时，直接从该位置发往首段目标会反向。保持停用自动展开，现场复核零位和实际路径。 |
+
+[Seeed 六轴回零](https://github.com/Seeed-Projects/reBotArm_control_py/blob/8e185f1225c3e7f2f95a74673aec2a4875088ad0/reBotArm_control_py/controllers/rebotarm_endpose_controller.py#L235-L285)默认使用 0.01 rad 的停稳阈值。[Seeed 夹爪到位比较](https://github.com/Seeed-Projects/reBotArmController_ROS2/blob/4a2b31b569d7856ea310b90f24f7de82374dbc75/src/rebotarmcontroller/rebotarmcontroller/hardware_manager.py#L608-L612)使用与请求目标的绝对误差。报告以 0 rad 为参照，单独统计落在该版本 `(-0.12, 0.12) rad` 内的读数。控制器当前是否实际请求过闭爪，要另行核实。
+
+**命令成功只表示统计已完成。** 位置稳定与正确回零是两项独立检查。观测报告始终记录 `motion_authorized: false`，不应以统计中位数重设零位或根据报告自动启动。若有反馈中断、状态异常或错误码，停止排查并按现场安全流程处理。
+
 ## 4. 现场执行
 
 **以下入口会请求真实运动。** 请在 Jetson 桌面终端运行，操作员全程值守并能立即使用独立急停。
