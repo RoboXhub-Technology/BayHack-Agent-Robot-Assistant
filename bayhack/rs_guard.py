@@ -35,8 +35,9 @@ def latch(reason):
     try:
         with LATCH.open("x", encoding="utf-8") as file:
             json.dump({"time": time.time(), "reason": str(reason)}, file, ensure_ascii=False)
+        return True
     except FileExistsError:
-        pass  # Preserve the first failure, including a partially written marker.
+        return False  # Preserve the first failure, including a partially written marker.
 
 
 def check_channel(driver, channel):

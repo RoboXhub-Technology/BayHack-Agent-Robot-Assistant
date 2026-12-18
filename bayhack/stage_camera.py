@@ -29,7 +29,8 @@ def _landmarks(hands, camera, depth):
     return points, location(*palm, radius=4), location(*points[0], radius=3)
 
 
-def camera_packets(model: Path, stop: Event, *, serial=None, ip=None, color_only=False, desk=None, recording=None):
+def camera_packets(model: Path, stop: Event, *, serial=None, ip=None, color_only=False,
+                   desk=None, recording=None, local_view=False):
     """Yield fresh JPEGs with separately timestamped 2D/optical-Z measurements.
 
     Only one inference may be in flight. Its color, depth and timestamp always
@@ -99,12 +100,19 @@ def camera_packets(model: Path, stop: Event, *, serial=None, ip=None, color_only
                 view = cv2.resize(view, (width, height), interpolation=cv2.INTER_AREA)
             if job is None:
                 job = worker.submit(detect, view, frame, ms)
-            ok, jpeg = cv2.imencode(".jpg", view, [cv2.IMWRITE_JPEG_QUALITY, 82])
-            if not ok:
-                raise ValueError("比赛画面 JPEG 编码失败")
-            jpg = b64encode(jpeg).decode("ascii")
-            # Overlap JPEG and detection. Never stall video for a slow CPU pass.
-            if wait([job], timeout=.008).done:
+            if local_view:
+                # The desktop view can render BGR directly. Do not incur a
+                # JPEG round trip or start an HTTP server for local gestures.
+                picture = {"bgr": view}
+            else:
+                ok, jpeg = cv2.imencode(".jpg", view, [cv2.IMWRITE_JPEG_QUALITY, 82])
+                if not ok:
+                    raise ValueError("比赛画面 JPEG 编码失败")
+                picture = {"jpg": b64encode(jpeg).decode("ascii")}
+            # The web preview can display newer video with an older hand.
+            # The local cue consumes each inference with its own image so a
+            # new detection cannot replace an unconsumed multi-hand result.
+            if local_view or wait([job], timeout=.008).done:
                 observation, job = job.result(), None
             elapsed = time.monotonic() - frame.received_at
             if stop.is_set():
@@ -126,6 +134,6 @@ def camera_packets(model: Path, stop: Event, *, serial=None, ip=None, color_only
                         desk.observe(camera, capture.profile, source, stamp, hands, palm, wrist,
                                      active=recording(stamp))
             packet_id += 1
-            yield {"id": packet_id, "jpg": jpg, "width": width, "height": height, "ms": ms,
+            yield {"id": packet_id, **picture, "width": width, "height": height, "ms": ms,
                    "hand_ms": hand_ms, "points": points, "palm": palm, "wrist": wrist,
                    "delay": elapsed * 1000, **({"desk": desk.snapshot()} if desk is not None else {})}

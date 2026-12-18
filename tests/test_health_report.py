@@ -7,6 +7,7 @@ import unittest
 
 from bayhack.health_report import render_report
 from bayhack.rs import MOTORS
+from bayhack.rs_health import demo
 
 
 class HealthReportTests(unittest.TestCase):
@@ -38,6 +39,24 @@ class HealthReportTests(unittest.TestCase):
         self.report["fault"] = {"at_s": 0, "reason": reason}
         self.report["channel"] = "</script><script>alert(2)</script>"
         self.check_page()
+
+    def test_per_axis_windows_preserve_full_frame_evidence_and_legacy_reports(self):
+        self.report = demo("vibration")
+        script = self.check_page()
+        page = render_report(self.report)
+        self.assertIn("超限帧 + / −", page)
+        self.assertIn("换向次数", page)
+        self.assertIn("电机故障位由驱动上报", page)
+        self.assertIn("离线记录不授权运动", page)
+        suspect = self.report["windows"]["joint3"][-1]
+        self.assertTrue(suspect["suspect"])
+        self.assertFalse(self.report["windows"]["gripper"][-1]["suspect"])
+        self.assertGreater(suspect["samples"], sum(
+            suspect["start_s"] <= point["t"] <= suspect["end_s"] for point in self.report["series"]))
+        # Older files still have a 10 Hz curve but no raw-frame statistics.
+        del self.report["windows"], self.report["window_criteria"]
+        self.assertEqual(self.check_page(), script)
+        self.assertIn("仅凭抽样曲线无法还原换向次数", script)
 
     def test_nonfinite_data_is_rejected(self):
         self.report["motors"][0]["max_c"] = float("nan")

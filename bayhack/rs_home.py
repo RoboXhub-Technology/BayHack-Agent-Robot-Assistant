@@ -13,10 +13,10 @@ from .rs_ros import CONTROLLER_MISSING, DRIVER, PREFIX, Driver, has_unique_contr
 HOME = PREFIX + "safe_home"
 
 
-def can_sample(channel):
+def can_sample(channel, *, timeout=5):
     adapter = adapters(usb_devices()).get(channel)
     require(adapter is not None, f"未找到 {channel} 对应的 PCAN-USB")
-    link = read_link(adapter)
+    link = read_link(adapter, timeout=timeout)
     require(healthy_link(link) and link.lower_up and link.rx_berr == link.tx_berr == 0,
             "PCAN 速率、链路、总线状态或错误计数异常")
     return adapter, link

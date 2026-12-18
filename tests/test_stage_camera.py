@@ -111,6 +111,51 @@ class StageCameraTests(unittest.TestCase):
         self.assertEqual(packet["wrist"], [.25, .5, None])
         self.assertEqual(len(packet["points"]), 21)
 
+    def test_local_color_view_keeps_unmirrored_bgr_and_only_detector_gets_rgb(self):
+        self.queue = [replace(self.frame, depth_m=None)]
+        with patch.object(cv2, "imencode", side_effect=AssertionError("unexpected JPEG")), \
+                patch.object(stage_camera, "b64encode", side_effect=AssertionError("unexpected base64")):
+            packet, = self.packets(local_view=True, color_only=True, serial="CAM-02")
+        self.camera.assert_called_once_with(ip=None, serial="CAM-02", preview=True, color_only=True)
+        self.assertNotIn("jpg", packet)
+        self.assertNotIn("desk", packet)
+        self.assertEqual(packet["bgr"].shape, (450, 800, 3))
+        self.assertEqual((packet["width"], packet["height"]), (800, 450))
+        self.assertEqual(packet["bgr"][0, 0].tolist(), [0, 0, 255])
+        self.assertEqual(packet["bgr"][0, -1].tolist(), [255, 0, 0])
+        image, stamp = self.detect.call_args.args
+        np.testing.assert_array_equal(image.data, packet["bgr"][:, :, ::-1])
+        self.assertEqual((stamp, packet["hand_ms"]), (packet["ms"], packet["ms"]))
+        self.assertEqual(packet["palm"], [.5, .5, None])
+        self.assertEqual(packet["wrist"], [.25, .5, None])
+        self.assertEqual(self.order[-3:], ["-frames", "-camera", "-detector"])
+
+    def test_native_local_frames_keep_their_own_pixels_and_reject_two_hands(self):
+        self.source.camera = replace(self.source.camera, width=640, height=360)
+        self.queue = [replace(self.frame, device_us=i+1, received_at=12.+.01*i,
+                              bgr=np.full((360, 640, 3), 10+i, np.uint8), depth_m=None)
+                      for i in range(2)]
+        self.detect.side_effect = [SimpleNamespace(hand_landmarks=[self.hand] * n) for n in (1, 2)]
+        # A local packet must wait for its own detection even when the web
+        # display's short polling budget would have expired.
+        with patch.object(stage_camera, "wait", return_value=SimpleNamespace(done=set())):
+            first, second = stage_camera.camera_packets(MODEL, self.stop, local_view=True, color_only=True)
+        self.assertEqual(first["bgr"].shape, (360, 640, 3))
+        self.assertTrue(np.all(first["bgr"] == 10))
+        self.assertTrue(np.all(second["bgr"] == 11))
+        self.assertIsNotNone(first["palm"])
+        self.assertIsNone(second["palm"])
+        self.assertEqual([first["hand_ms"], second["hand_ms"]], [first["ms"], second["ms"]])
+
+    def test_expired_local_detection_never_produces_a_packet(self):
+        def delayed(*_):
+            self.now += .16
+            return SimpleNamespace(hand_landmarks=[self.hand])
+
+        self.detect.side_effect = delayed
+        self.assertEqual(self.packets(local_view=True, color_only=True), [])
+        self.assertEqual(self.order[-3:], ["-frames", "-camera", "-detector"])
+
     def test_desk_sees_actual_source_frame_and_hand_count_once_per_detection(self):
         self.source.profile = {"synthetic":True}
         self.queue = [replace(self.frame,device_us=i+1,received_at=11.94+i*.02) for i in range(3)]

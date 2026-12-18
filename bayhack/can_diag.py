@@ -73,8 +73,8 @@ def other_usb_drivers(devices):
                    if driver.is_symlink() and driver.resolve().name != "peak_usb"})
 
 
-def command(*args):
-    return subprocess.run(args, check=True, capture_output=True, text=True, timeout=5).stdout.strip()
+def command(*args, timeout=5):
+    return subprocess.run(args, check=True, capture_output=True, text=True, timeout=timeout).stdout.strip()
 
 
 def privileged(*args):
@@ -125,8 +125,9 @@ def load_peak(module):
     privileged("insmod", module)
 
 
-def read_link(adapter):
-    links = json.loads(command("ip", "-details", "-statistics", "-json", "link", "show", "dev", adapter.channel))
+def read_link(adapter, *, timeout=5):
+    links = json.loads(command("ip", "-details", "-statistics", "-json", "link", "show", "dev",
+                               adapter.channel, timeout=timeout))
     require(len(links) == 1 and links[0].get("ifindex") == adapter.ifindex,
             "接口在检查期间发生变化，请重新运行脚本")
     link = links[0]

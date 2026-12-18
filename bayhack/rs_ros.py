@@ -6,7 +6,8 @@ import sys
 import time
 import uuid
 
-from .rs import JOINTS, MOTORS, TOLERANCE, State, check_gripper_feedback, require
+from .rs import (JOINTS, MOTORS, SETTLED_SPEED_RAD_S, TOLERANCE, State,
+                 check_gripper_feedback, require)
 
 DRIVER = "reBotArmController"
 CONTROLLER_MISSING = (f"当前 ROS 域未发现 /{DRIVER}。请用 ros2 node list --no-daemon --spin-time 3 "
@@ -224,6 +225,7 @@ class Driver:
 
     def fresh_settled(self, codes, target, timeout, monitor=None, *, expected_state="IDLE"):
         consecutive = 0
+        peaks = [0.] * len(MOTORS)
         last = self.feedback_stamps()
         previous = last
 
@@ -238,6 +240,8 @@ class Driver:
             require(all(a >= b for a, b in zip(current, previous)), "反馈时间戳倒退")
             previous = current
             if state.state != expected_state or not state.settled(target):
+                for i, velocity in enumerate(state.velocities):
+                    peaks[i] = max(peaks[i], abs(velocity))
                 consecutive = 0
                 last = current
                 return False
@@ -247,7 +251,15 @@ class Driver:
             consecutive += 1
             return consecutive >= 3
 
-        self.wait(ready, timeout, "未收到连续三组静止且到位的反馈")
+        message = "未收到连续三组静止且到位的反馈"
+        try:
+            self.wait(ready, timeout, message)
+        except ValueError as exc:
+            high = [f"{name} {v:.6f}" for name, v in zip(MOTORS, peaks) if v > SETTLED_SPEED_RAD_S]
+            if str(exc) != message or not high:
+                raise
+            raise ValueError(f"{message}。等待期间速度绝对峰值超过 {SETTLED_SPEED_RAD_S:g} rad/s 的轴有 "
+                             + "、".join(high)) from exc
         return self.state()
 
     def execute(self, channel, codes, motion, *, verify_motion=False):

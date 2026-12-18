@@ -8,14 +8,15 @@ import sys
 import threading
 import time
 
-from .health_stats import MotorStats
+from .health_stats import MAX_GAP_NS, MIN_CONSECUTIVE, MotorStats, window_criteria
 from .rs import MOTORS, require
 from .rs_can_feedback import PassiveCAN
 
 
 # Project inhibition thresholds, independent of the drive's own thermal trips.
 STOP_C = 60.
-MAX_AGE = .100
+_NS = 1_000_000_000
+MAX_AGE = MAX_GAP_NS / _NS
 STARTUP_S = 1.
 WARMUP_S = 2.2
 POST_S = 2.
@@ -34,6 +35,10 @@ class Recorder:
         self.first = [None] * 7
         self.fault = None
         self.series = deque(maxlen=3100)  # 10 Hz, at most ~5 minutes, including post-trigger
+        # Keep a bounded pre-trigger history. Only export the affected axis
+        # after a reversal trip, never use recorded signals for live control.
+        self._recent = deque(maxlen=8192)
+        self._trigger_motor = None
         self.next_point = start
 
     def trip(self, now, reason):
@@ -42,7 +47,8 @@ class Recorder:
             self.record(now)
 
     def latest(self, now):
-        return [a.latest if a.latest and now-a.latest.at <= MAX_AGE else None for a in self.axes]
+        now_ns = round(now * _NS)
+        return [a.latest if a.latest and now_ns-a.latest_ns <= MAX_GAP_NS else None for a in self.axes]
 
     def record(self, now):
         def column(attr):
@@ -64,7 +70,9 @@ class Recorder:
             self.trip(now, "电机身份或反馈数值无效")
             return
         name, axis = MOTORS[i], self.axes[i]
-        if not self.start <= sample.at <= now+.001 or now-sample.at > MAX_AGE:
+        # Compare kernel timestamps at nanosecond precision, including exactly 100 ms.
+        sample_ns = round(sample.at * _NS)
+        if not self.start <= sample.at <= now+.001 or round(now * _NS)-sample_ns > MAX_GAP_NS:
             self.trip(now, f"{name} CAN 接收时间异常或已过期")
             return
         if axis.latest:
@@ -72,13 +80,15 @@ class Recorder:
             if gap <= 0:
                 self.trip(now, f"{name} CAN 时间未递增")
                 return
-            if round(gap, 9) > MAX_AGE:
+            if sample_ns-axis.latest_ns > MAX_GAP_NS:
                 self.trip(now, f"{name} 反馈中断 {gap:.3f} 秒")
         else:
             if sample.at-self.start > STARTUP_S:
                 self.trip(now, f"{name} 首帧超时")
             self.first[i] = sample.at
         axis.update(sample)
+        if self.fault is None:
+            self._recent.append(sample)
         if sample.faults:
             self.trip(now, f"{name} 电机故障位 {', '.join(sample.faults)}，{sample.temperature:.1f} °C")
         elif sample.mode != 2:
@@ -87,15 +97,20 @@ class Recorder:
             self.trip(now, f"{name} 温度 {sample.temperature:.1f} °C，请核实室内工位的温度反馈")
         elif sample.temperature >= STOP_C:
             self.trip(now, f"{name} 温度 {sample.temperature:.1f} °C，已达到项目阻断条件（≥ {STOP_C:g} °C）")
-        elif axis.consecutive_vibration >= 2:
-            self.trip(now, f"{name} 连续两个低位移窗口速度频繁换向，请核查振动和速度反馈")
+        elif self.fault is None and axis.consecutive_vibration >= MIN_CONSECUTIVE:
+            self._trigger_motor = sample.motor_id
+            w = axis.windows(self.start)[-1]
+            self.trip(now, f"{name} 连续两个低位移窗口速度频繁换向。末窗 {w['samples']} 帧，"
+                      f"超限 {w['fast_fraction']:.1%}，换向 {w['reversals']} 次，"
+                      f"位置极差 {w['span_rad']:.6f} rad。请核查振动和速度反馈")
 
     def tick(self, now):
+        now_ns = round(now * _NS)
         for name, axis in zip(MOTORS, self.axes):
             if axis.latest is None:
                 if now-self.start > STARTUP_S:
                     self.trip(now, f"缺少 {name} 的 RS 帧，请核对通道、主机 ID 和控制器状态")
-            elif now > axis.latest.at+MAX_AGE:
+            elif now_ns-axis.latest_ns > MAX_GAP_NS:
                 self.trip(now, f"{name} 反馈超过 {MAX_AGE*1000:g} ms 未更新")
         if now >= self.next_point and any(t is not None for t in self.first):
             self.record(now)
@@ -107,10 +122,19 @@ class Recorder:
 
     def report(self, now):
         self.record(now)
+        trigger = None
+        if self._trigger_motor is not None:
+            name = MOTORS[self._trigger_motor-1]
+            trigger = {"name": name, "columns": ["t_s", "q_rad", "v_rad_s", "tau_nm", "temp_c"],
+                       "samples": [[f.at-self.start, f.position, f.velocity, f.torque, f.temperature]
+                                   for f in self._recent if f.motor_id == self._trigger_motor]}
         return {"format": "bayhack.motor-health.v1", "channel": self.channel,
                 "started_utc": self.started_utc, "duration_s": round(now-self.start, 6),
                 "synthetic": self.synthetic, "motion_authorized": False, "stop_c": STOP_C,
                 "fault": self.fault, "motors": [a.summary() for a in self.axes],
+                "window_criteria": window_criteria(),
+                "windows": {a.name: a.windows(self.start) for a in self.axes},
+                "reversal_trace": trigger,
                 "series": list(self.series)}
 
 

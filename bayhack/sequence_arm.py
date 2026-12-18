@@ -39,7 +39,7 @@ class ActionPort:
         return all(client.server_is_ready() and cancel.service_is_ready()
                    for client, cancel in self.clients.values())
 
-    def send(self, motion):
+    def send(self, motion, *, before_send=None):
         from unique_identifier_msgs.msg import UUID
 
         require(self.current is None and self.available(), "已有在途动作或接口离线")
@@ -48,6 +48,8 @@ class ActionPort:
         client, cancel = self.clients[motion.gripper]
         uid = UUID(uuid=list(uuid.uuid4().bytes))
         self.driver.check_health()
+        if before_send is not None:
+            before_send()
         self.current = uid, cancel, motion
         self.sent = time.monotonic()
         self.result = None

@@ -54,6 +54,8 @@ tr>*:first-child{text-align:left;position:sticky;left:0;background:#fff}
 thead th{color:#526a78;font-weight:600}
 tr.selected,tr.selected th{background:#e1f3ef;color:#075a55}
 td.warn{font-weight:bold;color:#a43417}
+#criteria{margin:0 0 10px}
+#windows tr.suspect,#windows tr.suspect th{background:#fff5e0}
 footer{margin-top:12px}footer p{margin:6px 0}
 @media(max-width:820px){main{padding:14px}#tabs{grid-template-columns:repeat(4,1fr)}button{padding:7px 9px}button b{font-size:15px}}
 @media(max-width:660px){#plots{grid-template-columns:minmax(0,1fr)}.keys{gap:8px}#review label{display:none}figure{padding:10px}}
@@ -66,11 +68,20 @@ footer{margin-top:12px}footer p{margin:6px 0}
 <div id="status"><b id="state"></b><span id="reason"></span></div>
 <div id="tabs" role="group" aria-label="选择电机，数值为温度峰值"></div>
 <div class="row"><h2 id="selected"></h2>
-<div class="keys muted"><span class="limit" id="threshold"></span><span id="event">故障时刻</span></div></div>
+<div class="keys muted"><span class="limit" id="threshold"></span><span id="event">首次触发时刻</span></div></div>
 <div id="plots"></div>
 <div id="review"><label for="time">移动指针或拖动时间轴查看同一时刻的读数</label>
 <input type="range" min="0" step="1" id="time" aria-label="回放采样时间"><output id="clock" for="time"></output></div>
 <p id="hint" hidden></p>
+<div class="row"><h2 id="windowTitle"></h2><small id="windowNote"></small></div>
+<p class="muted" id="criteria"></p>
+<div class="table" id="windowTable" hidden><table>
+<thead><tr>
+<th>时段 s</th><th>帧数</th><th>超限帧 + / −</th><th>超限占比</th><th>换向次数</th>
+<th>位置极差 rad</th><th>温度 °C</th><th>峰速 rad/s</th><th>峰值转矩 N·m</th><th>窗口判断</th>
+</tr></thead><tbody id="windows"></tbody>
+</table></div>
+<p class="muted">疑似振荡是 BayHack 对反馈数据的判断。电机故障位由驱动上报。速度换向也可能受反馈噪声影响，需结合现场异响和温升核查。</p>
 <div class="row"><h2>七路全程统计</h2><small>电机选择栏显示峰温 · 表内转矩与速度为绝对峰值</small></div>
 <div class="table"><table><thead><tr>
 <th>电机</th><th>样本</th><th>末温 °C</th><th>峰温 °C</th><th>温升 °C</th><th>温度斜率 °C/min</th>
@@ -88,7 +99,8 @@ footer{margin-top:12px}footer p{margin:6px 0}
 _SCRIPT = r"""
 "use strict";
 const $ = id => document.getElementById(id);
-const {motors, series, fault, stop_c, synthetic, channel, started_utc, duration_s} = JSON.parse($("record").textContent);
+const {motors, series, fault, stop_c, synthetic, channel, started_utc, duration_s,
+       windows, window_criteria:rules} = JSON.parse($("record").textContent);
 const num = (v, digits=1) => Number.isFinite(v) ? v.toFixed(digits) : "—";
 const nameOf = m => m.name === "gripper" ? "夹爪" : m.name.replace("joint","J");
 const byTime = i => series[i].t;
@@ -107,8 +119,8 @@ $("source").textContent = synthetic ? "模拟演示 · 非实机数据" : "实�
 $("source").classList.toggle("sim", synthetic);
 $("meta").textContent = [channel, started_utc, "时长 "+num(duration_s,2)+" s"].join("   ·   ");
 $("status").classList.toggle("alert", !!fault);
-$("state").textContent = fault ? "故障记录 · "+num(eventAt,3)+" s" :
-    series.length ? "本次未记录故障" : "没有曲线数据";
+$("state").textContent = fault ? "首次触发阻断条件 · "+num(eventAt,3)+" s" :
+    series.length ? "本次未记录阻断事件" : "没有曲线数据";
 $("reason").textContent = fault?.reason ?? "仅供复核，不能排除未被记录的异常。";
 $("threshold").textContent = "软件阻断参考 "+num(stop_c)+" °C";
 $("event").hidden = !Number.isFinite(eventAt);
@@ -128,6 +140,35 @@ const suspects = motors.filter(m=>m.vibration_windows);
 if(suspects.length){
     $("hint").hidden = false;
     $("hint").textContent = suspects.map(nameOf).join("、")+" 在位置稳定期间有疑似振荡窗口。请核对速度、转矩与现场异响。";
+}
+
+// Never infer per-frame reversals from the decimated chart in older recordings.
+function showWindows(axis){
+    const rows=windows?.[axis.name] ?? [];
+    $("windowTitle").textContent=nameOf(axis)+" 逐帧统计";
+    $("windowNote").textContent=rows.length ? "最近 "+rows.length+" 个完整窗口 · 从新到旧" : "";
+    $("windows").replaceChildren();
+    $("windowTable").hidden=!rows.length;
+    if(!rows.length){
+        $("criteria").textContent=windows ? "该轴没有完整的统计窗口。" :
+            "此报告未保存逐帧统计。仅凭抽样曲线无法还原换向次数。";
+        return;
+    }
+    $("criteria").textContent=rules ?
+        "每个窗口至少 "+rules.min_duration_s+" s。绝对速度 > "+rules.speed_abs_gt_rad_s+" rad/s 的帧计为超限。"+
+        "位置极差 ≤ "+rules.span_limit_rad[axis.name]+" rad、超限占比 ≥ "+
+        num(100*rules.fast_fraction_min,0)+"% 且超限帧换向 ≥ "+rules.reversals_min+
+        " 次，标为疑似振荡。连续 "+rules.consecutive_min+" 个疑似窗口触发项目阻断。" : "";
+    for(const w of [...rows].reverse()){
+        const row=add($("windows"),"tr");
+        add(row,"th",num(w.start_s,3)+" – "+num(w.end_s,3));
+        [w.samples, w.fast_positive+" / "+w.fast_negative, num(100*w.fast_fraction)+"%", w.reversals,
+         num(w.span_rad,6), num(w.min_c)+" – "+num(w.max_c), num(w.peak_rad_s,4), num(w.peak_nm,3)]
+            .forEach(value=>add(row,"td",value));
+        const result=add(row,"td",w.suspect ? "疑似振荡 · 连续 "+w.consecutive_vibration :
+            w.still ? "未命中" : "位移较大");
+        if(w.suspect){row.className="suspect"; result.className="warn"}
+    }
 }
 
 // Each motor uses the same horizontal time scale. Repaint only on resize or motor change.
@@ -244,6 +285,7 @@ function select(i){
         row.classList.toggle("selected",i===j);
     });
     $("selected").textContent=nameOf(motors[i])+" 反馈曲线";
+    showWindows(motors[i]);
     redraw();
 }
 $("time").disabled=!series.length;
@@ -251,7 +293,8 @@ $("time").max=Math.max(0,series.length-1);
 $("time").value=$("time").max;
 $("time").addEventListener("input",e=>inspect(Number(e.target.value)));
 window.addEventListener("resize",redraw);
-const flagged=motors.find(m=>fault?.reason?.includes(m.name));
+const flagged=motors.find((m,i)=>fault?.reason?.includes(m.name) ||
+    fault?.reason?.includes("电机 "+(i+1)+" "));
 const hottest=motors.reduce((a,b)=>(b.max_c??-Infinity)>(a.max_c??-Infinity)?b:a);
 select(motors.indexOf(flagged || suspects[0] || hottest));
 """
