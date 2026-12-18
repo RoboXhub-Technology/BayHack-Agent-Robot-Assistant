@@ -96,9 +96,39 @@ python -m bayhack.handeye capture --orbbec-ip "$camera_ip" \
 
 模式切换会核对当前官方驱动、七路正常反馈和夹爪开度。手导采样接受夹爪反馈 `[-0.5, 5] rad`，本轮开度仍以启动时读数为基准。夹爪动作目标使用官方 RS 配置的 `[0, 5] rad`。
 
-按 G 或 H 时，程序用至少三组新鲜编码器位置验证机械臂连续停稳约 0.35 秒。等待 ROS 回复时，相机持续取帧，预览保留最新一对彩深帧。若 G 的「切换前」检查超时，控制器仍处于 `IDLE`，确认停稳后可再次按 G。若发出切换请求后状态未确认，采样暂停并提示现场核查。
+按 G 或 H 时，程序在切换前后分别检查至少三组新鲜的七路编码器读数，确认连续停稳至少 0.35 秒。等待 ROS 回复时，相机持续取帧，预览保留最新一对彩深帧。
 
-重力补偿运行在控制器里，采样进程异常退出后可能仍在运行。重新打开采样前，先从同一 ROS 域用 `python -m bayhack.rs status` 核对状态。若确认仍为 `GRAVITY_COMP`，由现场人员在机械臂停稳且手离开后，用 `ros2 service call /rebotarm/gravity_compensation/stop std_srvs/srv/Trigger '{}'` 恢复位置保持。Seeed 的独立 `GravityCompensation` 示例退出时会执行回位和失能，该示例用于独立操作。[官方退出行为](https://github.com/Seeed-Projects/reBotArmController_ROS2/blob/4a2b31b569d7856ea310b90f24f7de82374dbc75/src/rebotarmcontroller/rebotarmcontroller/examples/gravity_compensation.py)
+#### 按 G 后出现 joint2 越界怎么办
+
+`positions` 第 2 项是肩关节 `joint2`，第 7 项才是夹爪。按 [Seeed RS 关节模型](https://github.com/Seeed-Projects/reBotArmController_ROS2/blob/4a2b31b569d7856ea310b90f24f7de82374dbc75/src/rebotarm_bringup/description/RS/urdf/ReBot_Arm_RS.urdf)，`joint2` 的范围为 `[0, 3.14] rad`。[官方控制器启动补偿时会短暂失能再使能](https://github.com/Seeed-Projects/reBotArmController_ROS2/blob/4a2b31b569d7856ea310b90f24f7de82374dbc75/src/rebotarmcontroller/rebotarmcontroller/hardware_manager.py#L454-L502)。事后查到的角度可能与切换瞬间不同。
+
+| 终端或窗口显示 | 操作 |
+| --- | --- |
+| 切换前检查失败，未发送请求 | 本次按键没有发出切换请求。先核对状态、实际角度和零位。保持时不要用力掰动关节。 |
+| 已丢弃该读数 | 请保持净空，等待程序复核。只有看到“重力补偿已确认”后才可手导。 |
+| 切换后位置复核失败、请求超时或 `G/H locked` | 立即停止手导和采样。控制器可能仍在补偿。按下方流程核查，不要反复按键。 |
+
+仅在 G 收到 `GRAVITY_COMP` 后的首个 0.35 秒内，若只有 `joint2` 短暂落在 `[-0.008, 0) rad`，且相对切换前的位移、开度和健康检查均合格，程序丢弃该读数。这里沿用本项目的静止判断阈值。七路数据全部更新并重新在限位内停稳至少 0.35 秒后才可通过。持续越界、更大的负值、超上限或其他关节越界都会中止复核。H、示教目标和运动限位保持原样。
+
+#### 采样退出后核对位置保持
+
+重力补偿在控制器里运行。关闭窗口只会退出采样。保持控制器终端运行，在同一 ROS 域执行只读检查。
+
+```bash
+python -m bayhack.rs status
+```
+
+- 看 `state` 判断是否还在补偿。两种状态下 `mode` 都可能是 `mit`。若已是 `IDLE`，无需再发停止请求。
+- 若仍为 `GRAVITY_COMP`，核对是同一工位、`enabled` 和 `active` 均为 `true`、七路状态码均为 2、`errors` 为空且关节处于限位内。单次读数不能证明已停稳。仅在现场确认完全停稳、人员离开、工作区净空和急停可用后，由操作员执行下方停止服务一次。该服务会按最后读取的姿态恢复位置保持。
+- 若仍越界、状态未知、出现漂移或故障，按现场安全流程处理。不要靠重启控制器或反复调用服务恢复。
+
+```bash
+# 仅在上面的 GRAVITY_COMP 条件全部满足时使用
+ros2 service call /rebotarm/gravity_compensation/stop std_srvs/srv/Trigger '{}'
+python -m bayhack.rs status
+```
+
+确认服务返回 `success=True`、状态变为 `IDLE`、无故障且实际保持稳定，再使用新的 `--out` 文件名重新采样。若服务超时或失败，停止操作并现场核查。退出时程序会显示已保存的样本数。若显示 0 个样本，该文件不能用于求解。Seeed 的独立 [GravityCompensation 示例](https://github.com/Seeed-Projects/reBotArmController_ROS2/blob/4a2b31b569d7856ea310b90f24f7de82374dbc75/src/rebotarmcontroller/rebotarmcontroller/examples/gravity_compensation.py) 退出时会回位和失能，恢复位置保持时请勿启动该示例。
 
 ### 路演前快速复验
 

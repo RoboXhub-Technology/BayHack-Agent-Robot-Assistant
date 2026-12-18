@@ -53,6 +53,117 @@ class GravityAssistTests(unittest.TestCase):
         self.publish_state(target)
         return SimpleNamespace(done=lambda: True, result=lambda: SimpleNamespace(success=True))
 
+    def joint2_on_start(self, *readings, initial=.004218, joint3=.015, **changes):
+        self.publish_state(HOLDING)
+        self.driver.state.side_effect = lambda: self.feedback
+        self.feedback = replace(self.feedback, positions=(0., initial, .015, 0., 0., 0., 0.))
+
+        def start(_):
+            self.start_stamp = self.stamp
+            seq = iter(readings)
+
+            def feedback():
+                q = list(self.feedback.positions)
+                q[1:3] = next(seq, readings[-1]), joint3
+                return replace(self.feedback, positions=tuple(q), **changes)
+
+            self.driver.state.side_effect = feedback
+            return self.reply(GUIDING)
+
+        self.clients[START].call_async.side_effect = start
+        return GravityAssist(self.driver, "can2")
+
+    def test_start_rebuilds_full_window_after_brief_joint2_undershoot(self):
+        session = self.joint2_on_start(.004218, .004218, -.003, .004218)
+        with redirect_stderr(StringIO()) as notice:
+            session.start()
+        self.assertIn("joint2 = -0.003000 rad", notice.getvalue())
+        # Dip at +0.2 s, fresh stable window from +0.3 s.
+        self.assertGreaterEqual(self.stamp - self.start_stamp, 700_000_000)
+        self.assertEqual(session.mode, GUIDING)
+        self.assertFalse(session.ready_to_sample())
+        self.clients[START].call_async.assert_called_once()
+        self.clients[STOP].call_async.assert_not_called()
+        session.hold()
+        self.assertTrue(session.ready_to_sample())
+
+    def test_in_range_readings_near_joint2_zero_need_no_special_handling(self):
+        session = self.joint2_on_start(.017257, initial=.016107, joint3=.035283)
+        with redirect_stderr(StringIO()) as notice:
+            session.start()
+            session.hold()
+        self.assertEqual(notice.getvalue(), "")
+        self.assertTrue(session.ready_to_sample())
+
+    def test_persistent_joint2_undershoot_locks_without_automatic_service_calls(self):
+        session = self.joint2_on_start(-.003)
+        with redirect_stderr(StringIO()), self.assertRaisesRegex(
+                ValueError, r"切换后.*GRAVITY_COMP.*joint2 = -0.003000 rad.*G/H.*bayhack.rs status"):
+            session.start()
+        self.assertIsNone(session.mode)
+        self.assertFalse(session.ready_to_sample())
+        for request in (session.start, session.hold):
+            with self.assertRaisesRegex(ValueError, "已锁定"):
+                request()
+        self.clients[START].call_async.assert_called_once()
+        self.clients[STOP].call_async.assert_not_called()
+
+    def test_no_grace_for_large_late_upper_or_displaced_joint2_reading(self):
+        for initial, readings in ((.004, [-.009, .004]), (.004, [.004] * 4 + [-.001, .004]),
+                                  (3.139, [3.141, 3.139]), (.024, [-.003, .024])):
+            with self.subTest(initial=initial, readings=readings):
+                session = self.joint2_on_start(*readings, initial=initial)
+                with self.assertRaisesRegex(ValueError, "切换后.*joint2"):
+                    session.start()
+                self.assertIsNone(session.mode)
+
+    def test_joint2_dip_does_not_hide_fault_or_another_limit_violation(self):
+        for changes, text in ((dict(errors=("fault",)), "故障"),
+                              (dict(joint3=-.001), "joint2.*joint3"),
+                              (dict(velocities=(float("nan"),) * 7), "速度反馈异常")):
+            with self.subTest(changes=changes):
+                session = self.joint2_on_start(-.001, .004, **changes)
+                with self.assertRaisesRegex(ValueError, text):
+                    session.start()
+
+    def test_no_joint2_grace_after_stop(self):
+        session = self.joint2_on_start(.004)
+        session.start()
+
+        def stop(_):
+            readings = iter([-.001, .004])
+            self.driver.state.side_effect = lambda: replace(
+                self.feedback, positions=(0., next(readings, .004), *self.feedback.positions[2:]))
+            return self.reply(HOLDING)
+
+        self.clients[STOP].call_async.side_effect = stop
+        with self.assertRaisesRegex(ValueError, "切换后.*IDLE.*joint2"):
+            session.hold()
+        self.assertIsNone(session.mode)
+        self.assertFalse(session.ready_to_sample())
+
+    def test_joint2_below_zero_is_rejected_before_both_services(self):
+        session = GravityAssist(self.driver, "can2")
+        initial = self.feedback.positions
+        invalid = (0., -.000384, *initial[2:])
+        self.feedback = replace(self.feedback, positions=invalid)
+        self.assertFalse(session.ready_to_sample())
+        with self.assertRaisesRegex(ValueError, "切换前.*未发送.*joint2 = -0.000384 rad"):
+            session.start()
+        self.clients[START].call_async.assert_not_called()
+        self.feedback = replace(self.feedback, positions=initial)
+        session.start()
+        self.feedback = replace(self.feedback, positions=invalid)
+        with self.assertRaisesRegex(ValueError, "切换前.*joint2"):
+            session.hold()
+        self.clients[STOP].call_async.assert_not_called()
+
+    def test_existing_gravity_mode_needs_local_check_before_capture(self):
+        self.publish_state(GUIDING)
+        with self.assertRaisesRegex(ValueError, "仍在 GRAVITY_COMP.*bayhack.rs status"):
+            GravityAssist(self.driver, "can2")
+        self.driver.node.create_client.assert_not_called()
+
     def test_operator_can_guide_and_hold_without_other_service_requests(self):
         self.feedback = replace(self.feedback, velocities=(0.2,) + (0.,) * 6)
         session = GravityAssist(self.driver, "can2")
@@ -156,6 +267,20 @@ class GravityAssistTests(unittest.TestCase):
 
 
 class StationaryPositionsTests(unittest.TestCase):
+    def test_all_seven_must_refresh_after_transition_and_discard(self):
+        positions = (0., .017, .035, 0., 0., 0., 0.)
+        window = StationaryPositions((1,) * 7)
+        self.assertFalse(window.update(positions, (2,) * 6 + (1,)))
+        self.assertIsNone(window.started)
+        self.assertFalse(window.update(positions, (2,) * 7))
+        self.assertFalse(window.update(None, (3,) * 7))
+        self.assertFalse(window.update(positions, (3,) * 6 + (4,)))
+        self.assertIsNone(window.started)
+        self.assertFalse(window.update(positions, (4,) * 7))
+        self.assertEqual(window.started, (4,) * 7)
+        with self.assertRaisesRegex(ValueError, "时间戳倒退"):
+            window.update(None, (4,) * 6 + (2,))
+
     def test_every_encoder_must_produce_fresh_samples_across_the_window(self):
         window = StationaryPositions()
         positions = (0., 1., 1.2, 0., 0., 0., -.473)

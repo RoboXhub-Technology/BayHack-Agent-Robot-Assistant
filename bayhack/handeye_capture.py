@@ -174,6 +174,8 @@ def capture_session(path, base_frame, tool_frame, *, ip=None, serial=None, gravi
                     prompt = "Click both tips" if len(tips) != 2 else "Need valid TF and both depths"
                     if observation:
                         prompt = "Hold still" if candidate is None else "Stable - change pose for next sample"
+                    elif not can_sample and assist.mode is None:
+                        prompt = "STOP - check controller state"
                     elif not can_sample:
                         prompt = "Release arm and press H" if assist.mode == GUIDING else "Check RS hold and feedback"
                     cv2.putText(view, f"{split}  samples {len(data['samples'])}  {prompt}",
@@ -181,8 +183,10 @@ def capture_session(path, base_frame, tool_frame, *, ip=None, serial=None, gravi
                     cv2.putText(view, "T fit | V validation | R reselect | Q quit", (12, 62),
                                 cv2.FONT_HERSHEY_SIMPLEX, .6, (40, 220, 245), 1)
                     if assist is not None:
-                        cv2.putText(view, "G gravity assist | H position hold", (12, 91),
-                                    cv2.FONT_HERSHEY_SIMPLEX, .6, (40, 220, 245), 1)
+                        locked = assist.mode is None
+                        hint = "G/H locked | python -m bayhack.rs status" if locked else "G gravity assist | H position hold"
+                        cv2.putText(view, hint, (12, 91), cv2.FONT_HERSHEY_SIMPLEX, .6,
+                                    (0, 40, 255) if locked else (40, 220, 245), 1)
                     cv2.imshow(WINDOW, view)
                 else:
                     stable.update(None)
@@ -195,6 +199,8 @@ def capture_session(path, base_frame, tool_frame, *, ip=None, serial=None, gravi
                         continue
                     break
                 if assist is not None and key in (ord("g"), ord("h")):
+                    if assist.mode is None:
+                        continue
                     stable.update(None)
                     try:
                         if key == ord("g"):
@@ -215,4 +221,4 @@ def capture_session(path, base_frame, tool_frame, *, ip=None, serial=None, gravi
                     stable.window.clear()
         finally:
             cv2.destroyWindow(WINDOW)
-    print(f"采样保存到 {path}")
+    print(f"采样保存到 {path}，共 {len(data['samples'])} 个样本")

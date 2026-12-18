@@ -30,14 +30,25 @@ def require(ok, message):
         raise ValueError(message)
 
 
+class PositionLimitError(ValueError):
+    """Identify out-of-range axes without parsing diagnostic text."""
+    def __init__(self, violations):
+        self.axes = tuple(name for name, *_ in violations)
+        super().__init__("，".join(f"{name} = {value:.6f} rad 超出范围 [{low}, {high}]"
+                                 for name, value, low, high in violations))
+
+
 def pose(values, *, gripper_feedback_only=False):
     require(isinstance(values, list) and len(values) == 7, "需要六轴和夹爪电机共七个 rad 值")
+    violations = []
     for name, value, (low, high) in zip(MOTORS, values, LIMITS):
+        require(type(value) in (float, int) and math.isfinite(value), f"{name} 数值非法")
         if name == "gripper" and gripper_feedback_only:
-            require(type(value) in (float, int) and math.isfinite(value), "夹爪反馈无效")
             continue
-        require(type(value) in (float, int) and low <= value <= high,
-                f"{name} 超出范围 [{low}, {high}] 或数值非法")
+        if not low <= value <= high:
+            violations.append((name, value, low, high))
+    if violations:
+        raise PositionLimitError(violations)
     return tuple(float(x) for x in values)
 
 
@@ -115,10 +126,10 @@ class State:
         require(self.state == expected_state or (moving and self.state == "TRAJ_RUNNING"),
                 f"控制器状态不允许执行 {self.state}")
         require(self.codes == codes, f"实时电机状态码与工位不一致 {self.codes}")
-        # A six-axis trajectory uses the gripper only as observed feedback.
-        pose(list(self.positions), gripper_feedback_only=True)
         require(len(self.velocities) == 7 and all(math.isfinite(v) for v in self.velocities),
                 "速度反馈异常")
+        # A six-axis trajectory uses the gripper only as observed feedback.
+        pose(list(self.positions), gripper_feedback_only=True)
 
     def settled(self, target):
         return (all(abs(v) <= 0.05 for v in self.velocities)
