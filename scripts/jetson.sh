@@ -48,6 +48,40 @@ deps() {
         libssl-dev python3 python3-numpy python3-opencv v4l-utils
 }
 
+hand_setup() {
+    local venv="$runtime/hand-venv"
+    local python="$venv/bin/python"
+    local model="$runtime/hand-models/hand_landmarker.task"
+    local model_url=https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task
+    local model_sha=fbc2a30080c3c557093b5ddfc334698132eb341044ccee322ccf8bcf3607cde1
+    local setup_lock
+
+    command -v curl >/dev/null || fail "请先安装 curl。"
+    mkdir -p "$runtime"
+    exec {setup_lock}>"$runtime/hand-setup.lock"
+    flock -n "$setup_lock" || fail "手部环境正在安装，请等当前安装结束后再试。"
+    if [[ ! -r "$venv/bin/activate" || ! -x "$python" ]]; then
+        /usr/bin/python3 -m venv --system-site-packages "$venv" ||
+            fail "创建虚拟环境失败。若缺少 ensurepip，请安装 python3-venv 后重试。"
+    fi
+    "$python" -m pip install "numpy==1.26.4" "opencv-python==4.11.0.86" "pyorbbecsdk2==2.1.3" \
+        "absl-py~=2.3" certifi "flatbuffers~=25.9" "sounddevice~=0.5" matplotlib
+    # pyorbbecsdk2 needs opencv-python. Keep one provider of the cv2 module.
+    "$python" -m pip install --only-binary=:all: --no-deps "mediapipe==1.4.0"
+    "$python" -c 'import cv2, pyorbbecsdk; from mediapipe.tasks.python import vision; print("OpenCV", cv2.__version__, "and MediaPipe ready")'
+
+    mkdir -p "${model%/*}"
+    if [[ ! -e "$model" ]]; then
+        curl -fL --retry 2 "$model_url" -o "$model.part"
+        printf '%s  %s\n' "$model_sha" "$model.part" | sha256sum --check
+        mv -- "$model.part" "$model"
+    else
+        printf '%s  %s\n' "$model_sha" "$model" | sha256sum --check ||
+            fail "现有模型校验失败。请将 $model 移出后重试。"
+    fi
+    echo "手部环境已准备好。在当前终端运行 source .runtime/hand-venv/bin/activate"
+}
+
 build_server() {
     mkdir -p "$runtime"
     if [[ ! -d "$src" ]]; then
@@ -73,12 +107,14 @@ case "$action" in
         build_server
         python3 -m bayhack.weights pull "$profile"
         ;;
+    hand-setup) hand_setup ;;
     build) platform_check; build_server ;;
     list) python3 -m bayhack.weights list ;;
     pull|verify) python3 -m bayhack.weights "$action" "$profile" ;;
     serve) exec python3 -m bayhack.weights serve "$profile" --server "$build/bin/llama-server" ;;
     help|-h|--help)
         echo "bash scripts/jetson.sh {doctor|setup|build|list|pull|verify|serve} [8b-q4]"
+        echo "bash scripts/jetson.sh hand-setup"
         ;;
     *) fail "命令无效。用 bash scripts/jetson.sh help 查看。" ;;
 esac

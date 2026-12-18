@@ -20,34 +20,33 @@
 
 ## 1. Jetson 环境
 
-先用现有 Gemini 环境。标定采样还需要在同一 Python ABI 下导入 ROS 2 的 `rclpy` 和 `tf2_ros`。建议使用基于系统 Python 3.10 的专用环境，方便同时使用 APT ROS 包与 SDK。已有满足这些条件的环境可以直接使用。
+首次在 Jetson 上使用时先安装系统依赖，再运行 `hand-setup`。脚本用系统 Python 3.10 创建 `.runtime/hand-venv`、安装视觉依赖并校验手部模型。`.runtime/` 是板端本地目录，每个新克隆都需要执行这一步。安装中断后可以重跑同一条命令。
 
 ```bash
 cd ~/ws/BayHack-Agent-Robot-Assistant
+sudo apt-get update
+sudo apt-get install -y --no-install-recommends python3-venv curl ca-certificates \
+  libgl1 libglib2.0-0 libportaudio2
+bash scripts/jetson.sh hand-setup
+```
+
+安装完成后，在每个用于标定的终端加载 ROS 2 工作区并激活环境。
+
+```bash
 source /opt/ros/humble/setup.bash
 source ~/rebotarm_ros2/install/setup.bash
-/usr/bin/python3 -m venv --system-site-packages .runtime/hand-venv
+export ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID=42
 source .runtime/hand-venv/bin/activate
-python -m pip install "numpy==1.26.4" "opencv-python==4.11.0.86" "pyorbbecsdk2==2.1.3"
-python -c 'import cv2, pyorbbecsdk, rclpy, tf2_ros; print(cv2.__version__)'
+python -c 'import cv2, pyorbbecsdk, rclpy, tf2_ros; print("Gemini and ROS OK")'
 ```
 
 在 Jetson 桌面终端打开标定窗口。若已有 Viewer 或颠球视觉进程在读相机，先释放相机。默认 USB 单相机，彩色与深度用 SDK 同步并软件对齐到原彩色分辨率。设备权限和驱动按之前的配置处理。[Gemini 相机排障](debug.md#orbbec-gemini-336l) · [Orbbec 软件 D2C 示例](https://orbbec.github.io/pyorbbecsdk/en/source/3_QuickStarts/QuickStart.html)
 
 若 Python 找不到 `tf2_ros`，可通过 APT 补上 `ros-humble-tf2-ros-py`。标定需要 Seeed 控制器通过 `robot_state_publisher` 发布 TF。沿用已经调通的 `model:=rs channel:=can2`，控制器终端和标定终端都设置 `ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID=42`。若窗口显示 TF 无效，在同一 ROS 域运行 `ros2 run tf2_ros tf2_echo base_link gripper_end` 检查位姿发布，并核对工具坐标系。[Seeed 工位接线和启动](../skills/rebot-b601-rs/references/operator.md)
 
-MediaPipe 只在手部预览时安装。官方索引有与 Python 3.10、Linux aarch64 兼容的 1.4.0。当前预览使用标准 OpenCV 接口。下面保留 Gemini 已使用的 `opencv-python`，并单独安装 MediaPipe 需要的其它包。MediaPipe 元数据中的 `opencv-contrib-python` 会让 `pip check` 报缺项，两种 OpenCV 发行包会写入同一个 `cv2` 目录。
+仅采样时，也可用已有能同时导入 `pyorbbecsdk`、`cv2`、`rclpy` 和 `tf2_ros` 的 Gemini 环境。`hand-setup` 为手部预览安装支持 Python 3.10 和 Linux aarch64 的 MediaPipe 1.4.0，保留 Gemini 使用的 `opencv-python` 作为 `cv2` 的唯一来源。MediaPipe 包元数据中的 `opencv-contrib-python` 依赖会让此环境的 `pip check` 报缺项。
 
-```bash
-python -m pip install "numpy==1.26.4" "absl-py~=2.3" certifi "flatbuffers~=25.9" "sounddevice~=0.5" matplotlib
-python -m pip install --only-binary=:all: --no-deps "mediapipe==1.4.0"
-python -c 'from mediapipe.tasks.python import vision; print(vision.HandLandmarker)'
-mkdir -p .runtime/hand-models
-curl -fL https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task \
-  -o .runtime/hand-models/hand_landmarker.task
-```
-
-缺系统音频共享库时，Ubuntu 包名为 `libportaudio2`。手部使用 MediaPipe Hand Landmarker，深度使用 Gemini。先测手部 CPU 延迟，再分别加入 Face Landmarker 的 blendshape 系数和 Pose Landmarker 的人体关键点。若需要表情类别，可按展示场景在 blendshape 上做分类。YOLO-Pose 适合有标注数据时训练定制关键点。通用人体姿态权重不提供手掌的 21 个关键点。[MediaPipe Python 安装支持](https://ai.google.dev/edge/mediapipe/solutions/setup_python) · [Hand Landmarker API](https://ai.google.dev/edge/mediapipe/solutions/vision/hand_landmarker/python)
+手部使用 MediaPipe Hand Landmarker，深度使用 Gemini。先测手部 CPU 延迟，再分别加入 Face Landmarker 的 blendshape 系数和 Pose Landmarker 的人体关键点。若需要表情类别，可按展示场景在 blendshape 上做分类。YOLO-Pose 适合有标注数据时训练定制关键点。通用人体姿态权重不提供手掌的 21 个关键点。[MediaPipe Python 安装支持](https://ai.google.dev/edge/mediapipe/solutions/setup_python) · [Hand Landmarker API](https://ai.google.dev/edge/mediapipe/solutions/vision/hand_landmarker/python)
 
 ## 2. 无标记采样与求解
 
