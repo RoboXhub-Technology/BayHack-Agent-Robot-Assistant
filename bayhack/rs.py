@@ -41,8 +41,8 @@ def pose(values, *, gripper_feedback_only=False):
     return tuple(float(x) for x in values)
 
 
-def check_gripper_feedback(position):
-    low, high = LIMITS[-1]
+def check_gripper_feedback(position, limits=LIMITS[-1]):
+    low, high = limits
     require(low <= position <= high,
             f"夹爪反馈 {position:.3f} rad 超出配置范围 [{low}, {high}]。请核对夹爪零位与控制器限位")
 

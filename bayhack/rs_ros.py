@@ -123,6 +123,10 @@ class Driver:
     def state(self):
         return snapshot(self.status, self.motors, self.node.get_clock().now().nanoseconds / 1e9)
 
+    def feedback_stamps(self):
+        stamps = (self.motors[name].header.stamp for name in MOTORS)
+        return tuple(stamp.sec * 1_000_000_000 + stamp.nanosec for stamp in stamps)
+
     def await_feedback(self):
         try:
             self.wait(lambda: self.status is not None and len(self.motors) == 7, 5, "未收到 RS 七路电机及状态反馈")
@@ -186,11 +190,7 @@ class Driver:
 
     def fresh_settled(self, codes, target, timeout, monitor=None, *, expected_state="IDLE"):
         consecutive = 0
-        def stamps():
-            return tuple((self.motors[k].header.stamp.sec, self.motors[k].header.stamp.nanosec)
-                         for k in MOTORS)
-
-        last = stamps()
+        last = self.feedback_stamps()
         previous = last
 
         def ready():
@@ -200,7 +200,7 @@ class Driver:
                 monitor()
             state = self.state()
             state.check(codes, moving=monitor is not None, expected_state=expected_state)
-            current = stamps()
+            current = self.feedback_stamps()
             require(all(a >= b for a, b in zip(current, previous)), "反馈时间戳倒退")
             previous = current
             if state.state != expected_state or not state.settled(target):

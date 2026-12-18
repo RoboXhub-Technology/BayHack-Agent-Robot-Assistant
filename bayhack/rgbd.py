@@ -2,6 +2,7 @@
 from collections import OrderedDict
 from contextlib import ExitStack
 from dataclasses import dataclass
+from threading import Condition, Event, Thread
 import time
 
 import cv2
@@ -78,6 +79,55 @@ class Frame:
     device_us: int
     received_at: float
     host_epoch_s: float | None
+
+
+class LatestRgbdFrames:
+    """Drain the SDK on one thread while the caller waits on robot services."""
+    def __init__(self, source):
+        self.source = source
+        self.ready = Condition()
+        self.stop = Event()
+        self.latest = None
+        self.failure = None
+        self.accept_after = 0.0
+
+    def __enter__(self):
+        self.thread = Thread(target=self._capture, name="bayhack-rgbd")
+        self.thread.start()
+        return self
+
+    def __exit__(self, *_):
+        self.stop.set()
+        self.thread.join()
+
+    def _capture(self):
+        try:
+            while not self.stop.is_set():
+                frame = self.source()
+                if frame is not None:
+                    with self.ready:
+                        if frame.received_at > self.accept_after:
+                            self.latest = frame
+                            self.ready.notify()
+        except Exception as error:
+            with self.ready:
+                self.failure = error
+                self.ready.notify()
+
+    def discard(self):
+        with self.ready:
+            self.latest = None
+            self.accept_after = time.monotonic()
+
+    def read(self):
+        with self.ready:
+            self.ready.wait_for(lambda: self.latest is not None or self.failure is not None, timeout=0.05)
+            if self.failure is not None:
+                raise self.failure
+            frame, self.latest = self.latest, None
+        if frame is not None and time.monotonic() - frame.received_at <= MAX_FRAME_AGE_S:
+            return frame
+        return None
 
 
 class RgbdCamera:

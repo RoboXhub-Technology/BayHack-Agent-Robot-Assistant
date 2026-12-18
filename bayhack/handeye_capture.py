@@ -9,7 +9,7 @@ import cv2
 import numpy as np
 
 from .handeye import SCHEMA, save_json
-from .rgbd import RgbdCamera
+from .rgbd import LatestRgbdFrames, RgbdCamera
 from .robot_tf import RobotTF
 from .rs_gravity import GUIDING
 
@@ -135,6 +135,7 @@ def capture_session(path, base_frame, tool_frame, *, ip=None, serial=None, gravi
             stack.callback(assist.report_exit)
         tf = stack.enter_context(RobotTF(base_frame, tool_frame, node=node))
         camera = stack.enter_context(RgbdCamera(ip=ip, serial=serial))
+        frames = stack.enter_context(LatestRgbdFrames(camera.read)) if assist is not None else camera
         data = {"schema": SCHEMA, "units": "m", "camera": camera.profile, "samples": [],
                 "base_frame": base_frame, "tool_frame": tool_frame, "session_id": uuid4().hex}
         try:
@@ -149,7 +150,7 @@ def capture_session(path, base_frame, tool_frame, *, ip=None, serial=None, gravi
             print("G 进入重力补偿，确认终端报告成功后再移动。手离开机械臂并停稳后按 H 恢复位置保持。", flush=True)
         try:
             while True:
-                frame = camera.read()
+                frame = frames.read()
                 if frame is not None:
                     if last_frame_time is not None and frame.received_at - last_frame_time > 0.25:
                         tracker.tips.clear()
@@ -204,6 +205,8 @@ def capture_session(path, base_frame, tool_frame, *, ip=None, serial=None, gravi
                             print("位置保持已确认，指尖深度和位姿稳定后自动保存。", flush=True)
                     except ValueError as error:
                         print(str(error), file=sys.stderr, flush=True)
+                    finally:
+                        frames.discard()
                 if key == ord("r"):
                     tracker.tips.clear()
                     stable.window.clear()

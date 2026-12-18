@@ -6,6 +6,7 @@ import tempfile
 import time
 from ipaddress import IPv4Address
 from pathlib import Path
+from queue import Empty, Queue
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -15,7 +16,7 @@ import numpy as np
 
 from bayhack.__main__ import main
 from bayhack.orbbec import FEMTO_MEGA_PID, open_pipeline, orbbec_frame
-from bayhack.rgbd import RgbdCamera, rgbd_profiles
+from bayhack.rgbd import LatestRgbdFrames, RgbdCamera, rgbd_profiles
 
 
 def video_profile(width, height, fps, fmt):
@@ -61,6 +62,39 @@ def frameset(stamp, distance=None, *, depth_stamp=None):
     pair.get_depth_frame.return_value = depth
     pair.as_frame_set.return_value = pair
     return pair, image
+
+
+class LatestRgbdFramesTests(unittest.TestCase):
+    def test_consumes_frames_while_the_caller_is_paused(self):
+        frames = Queue()
+
+        def capture():
+            try:
+                return frames.get(timeout=.01)
+            except Empty:
+                return None
+
+        with LatestRgbdFrames(capture) as reader:
+            first = SimpleNamespace(received_at=time.monotonic())
+            frames.put(first)
+            latest = SimpleNamespace(received_at=time.monotonic())
+            frames.put(latest)
+            with reader.ready:
+                self.assertTrue(reader.ready.wait_for(lambda: reader.latest is latest, timeout=1))
+            self.assertIs(reader.read(), latest)
+            reader.discard()
+            frames.put(latest)
+            self.assertIsNone(reader.read())
+
+    def test_camera_error_reaches_the_caller(self):
+        with LatestRgbdFrames(Mock(side_effect=ValueError("camera disconnected"))) as reader:
+            for _ in range(10):
+                try:
+                    reader.read()
+                except ValueError as error:
+                    self.assertEqual(str(error), "camera disconnected")
+                    return
+            self.fail("camera error was not forwarded")
 
 
 class OrbbecTests(unittest.TestCase):

@@ -1,5 +1,5 @@
 import copy
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stdout
 from io import StringIO
 from pathlib import Path
 import tempfile
@@ -128,6 +128,7 @@ class HandGuidedCaptureTests(unittest.TestCase):
             patch("bayhack.rs_gravity.GravityAssist") as assist_class,
             patch("bayhack.handeye_capture.RobotTF") as tf_class,
             patch("bayhack.handeye_capture.RgbdCamera") as camera_class,
+            patch("bayhack.handeye_capture.LatestRgbdFrames") as frames_class,
             patch("bayhack.handeye_capture.TipTracker") as tracker_class,
             patch.multiple("bayhack.handeye_capture.cv2", namedWindow=lambda *_: None,
                            setMouseCallback=lambda *_: None, imshow=lambda *_: None,
@@ -144,11 +145,13 @@ class HandGuidedCaptureTests(unittest.TestCase):
             camera.profile = {"synthetic": True}
             camera.read.side_effect = frames
             camera.camera.point.return_value = np.array([0., 0., .6])
+            frames_class.return_value = nullcontext(camera)
             tracker_class.return_value.update.return_value = [(30, 40), (60, 40)]
             out = Path(folder) / "points.json"
             capture_session(out, "base_link", "gripper_end", gravity_channel="can2")
             samples = read_json(out)["samples"]
             assist.start.assert_called_once()
             assist.hold.assert_called_once()
+            self.assertEqual(camera.discard.call_count, 2)
             self.assertEqual(len(samples), 1)
             self.assertGreater(samples[0]["camera_timestamp_us"], frames[7].device_us)

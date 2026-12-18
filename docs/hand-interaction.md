@@ -94,7 +94,11 @@ python -m bayhack.handeye capture --orbbec-ip "$camera_ip" \
 3. 看到 `fit` 或 `validation` 样本已保存后再按 **g** 去下一点。保持同一夹爪开度，用 **t** 和 **v** 选择拟合点或验证点。
 4. 完成后先按 **h** 确认位置保持，再按 **q** 退出。用 `python -m bayhack.handeye solve runs/femto-hand-guided.json --out runs/femto-hand-guided-calibration.json` 求解。
 
-模式切换需要当前官方驱动、七路正常反馈、静止和一致的夹爪开度。切换请求无响应时，采样暂停并提示现场核查。重力补偿运行在控制器里，采样进程异常退出后可能仍在运行。重新打开采样前，先从同一 ROS 域用 `python -m bayhack.rs status` 核对状态。若确认仍为 `GRAVITY_COMP`，由现场人员在机械臂停稳且手离开后，用 `ros2 service call /rebotarm/gravity_compensation/stop std_srvs/srv/Trigger '{}'` 恢复位置保持。Seeed 的独立 `GravityCompensation` 示例退出时会执行回位和失能，该示例用于独立操作。[官方退出行为](https://github.com/Seeed-Projects/reBotArmController_ROS2/blob/4a2b31b569d7856ea310b90f24f7de82374dbc75/src/rebotarmcontroller/rebotarmcontroller/examples/gravity_compensation.py)
+模式切换会核对当前官方驱动、七路正常反馈和夹爪开度。手导采样接受夹爪反馈 `[-0.5, 5] rad`，本轮开度仍以启动时读数为基准。夹爪动作目标使用官方 RS 配置的 `[0, 5] rad`。
+
+按 G 或 H 时，程序用至少三组新鲜编码器位置验证机械臂连续停稳约 0.35 秒。等待 ROS 回复时，相机持续取帧，预览保留最新一对彩深帧。若 G 的「切换前」检查超时，控制器仍处于 `IDLE`，确认停稳后可再次按 G。若发出切换请求后状态未确认，采样暂停并提示现场核查。
+
+重力补偿运行在控制器里，采样进程异常退出后可能仍在运行。重新打开采样前，先从同一 ROS 域用 `python -m bayhack.rs status` 核对状态。若确认仍为 `GRAVITY_COMP`，由现场人员在机械臂停稳且手离开后，用 `ros2 service call /rebotarm/gravity_compensation/stop std_srvs/srv/Trigger '{}'` 恢复位置保持。Seeed 的独立 `GravityCompensation` 示例退出时会执行回位和失能，该示例用于独立操作。[官方退出行为](https://github.com/Seeed-Projects/reBotArmController_ROS2/blob/4a2b31b569d7856ea310b90f24f7de82374dbc75/src/rebotarmcontroller/rebotarmcontroller/examples/gravity_compensation.py)
 
 ### 路演前快速复验
 
