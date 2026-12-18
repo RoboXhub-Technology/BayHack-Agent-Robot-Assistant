@@ -39,6 +39,9 @@ class DemoPlanningTests(TestCase):
 
 class DemoExecutionTests(TestCase):
     def setUp(self):
+        guard = patch("bayhack.rs_guard.inhibited", return_value=False)
+        guard.start()
+        self.addCleanup(guard.stop)
         self.state = State(START, (0.0,) * len(MOTORS), RUN_CODES, True, True, "mit", "IDLE", ())
         self.reader = Mock()
         self.reader.identity.return_value = "can2"

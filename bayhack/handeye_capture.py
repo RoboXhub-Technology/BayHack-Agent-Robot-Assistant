@@ -2,7 +2,7 @@
 from collections import deque
 from contextlib import ExitStack
 from dataclasses import dataclass
-import sys
+import time
 from uuid import uuid4
 
 import cv2
@@ -11,7 +11,7 @@ import numpy as np
 from .handeye import SCHEMA, save_json
 from .rgbd import LatestRgbdFrames, RgbdCamera
 from .robot_tf import RobotTF
-from .rs_gravity import GUIDING
+from .sample_feedback import SampleFeedback
 
 WINDOW = "BayHack markerless hand-eye"
 
@@ -100,125 +100,106 @@ def new_pose(transform, recorded):
     return True
 
 
-def _observe(tips, camera, frame, tf):
-    if len(tips) != 2 or tf is None:
-        return None
-    left = camera.point(tips[0], frame.depth_m)
-    right = camera.point(tips[1], frame.depth_m)
-    if left is None or right is None:
-        return None
-    stamp, transform = tf
-    return Observation(frame.received_at, stamp, frame.device_us, (left + right) * 0.5,
-                       transform, [list(map(float, p)) for p in tips])
-
-
-def capture_session(path, base_frame, tool_frame, *, ip=None, serial=None, gravity_channel=None):
+def capture_session(path, base_frame, tool_frame, *, ip=None, serial=None, gravity_channel=None,
+                    monitor_channel=None):
+    if gravity_channel is not None:
+        raise ValueError("--gravity-assist 已停用。官方启动会短暂失能，有坠落风险。")
     if path.exists():
         raise FileExistsError(f"采样文件已存在 {path}，请给本次采样取新文件名")
-    tracker, stable = TipTracker(), StableSamples()
+    tracker, stable, feedback = TipTracker(), StableSamples(), SampleFeedback()
     split = "fit"
     last_frame_time = None
     with ExitStack() as stack:
-        assist = node = None
-        if gravity_channel is not None:
-            from .rs import operator_lock
-            from .rs_gravity import GravityAssist
-            from .rs_ros import Driver
+        monitor = node = None
+        if monitor_channel is not None:
+            from .rs_guard import monitored_capture
 
-            stack.enter_context(operator_lock())
-            try:
-                driver = stack.enter_context(Driver())
-                assist = GravityAssist(driver, gravity_channel)
-            except ImportError as error:
-                raise ValueError("请加载 ROS 2 Humble 和 Seeed 工作区，确认可以导入 rclpy、rebotarm_msgs 和 std_srvs") from error
-            node = driver.node
-            stack.callback(assist.report_exit)
+            monitor = stack.enter_context(monitored_capture(monitor_channel))
+            node = monitor.driver.node
         tf = stack.enter_context(RobotTF(base_frame, tool_frame, node=node))
         camera = stack.enter_context(RgbdCamera(ip=ip, serial=serial))
-        frames = stack.enter_context(LatestRgbdFrames(camera.read)) if assist is not None else camera
+        frames = stack.enter_context(LatestRgbdFrames(camera.read))
         data = {"schema": SCHEMA, "units": "m", "camera": camera.profile, "samples": [],
                 "base_frame": base_frame, "tool_frame": tool_frame, "session_id": uuid4().hex}
         try:
             cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
         except cv2.error as error:
             raise ValueError("现场采样需要支持窗口的 OpenCV，在 Jetson 桌面终端运行") from error
+        stack.callback(cv2.destroyWindow, WINDOW)
         save_json(path, data)
         cv2.setMouseCallback(WINDOW, tracker.click)
-        print("依次点两只夹爪尖端内侧的固定纹理点。停稳后自动保存。"
-              "T 拟合，V 验证，R 重选，Q 退出。", flush=True)
-        if assist is not None:
-            print("G 进入重力补偿，确认终端报告成功后再移动。手离开机械臂并停稳后按 H 恢复位置保持。", flush=True)
-        try:
-            while True:
-                frame = frames.read()
-                if frame is not None:
-                    if last_frame_time is not None and frame.received_at - last_frame_time > 0.25:
-                        tracker.tips.clear()
-                    last_frame_time = frame.received_at
-                    tips = tracker.update(frame.bgr)
-                    transform = tf.read(frame.host_epoch_s)
-                    can_sample = assist is None or assist.ready_to_sample()
-                    observation = _observe(tips, camera.camera, frame, transform) if can_sample else None
-                    candidate = stable.update(observation)
-                    if candidate and new_pose(candidate.base_from_tool, data["samples"]):
-                        data["samples"].append({"split": split, "point_camera_m": candidate.camera_point.tolist(),
-                                                "base_from_tool": candidate.base_from_tool.tolist(),
-                                                "camera_timestamp_us": candidate.camera_stamp_us,
-                                                "tf_timestamp_ns": candidate.pose_stamp_ns,
-                                                "tips_uv": candidate.tip_pixels})
-                        save_json(path, data, replace=True)
-                        print(f"{split} 样本 {len(data['samples'])} 已保存", flush=True)
-                    view = frame.bgr.copy()
-                    for x, y in tips:
-                        cv2.circle(view, (round(x), round(y)), 5, (50, 210, 255), 2)
-                    prompt = "Click both tips" if len(tips) != 2 else "Need valid TF and both depths"
-                    if observation:
-                        prompt = "Hold still" if candidate is None else "Stable - change pose for next sample"
-                    elif not can_sample and assist.mode is None:
-                        prompt = "STOP - check controller state"
-                    elif not can_sample:
-                        prompt = "Release arm and press H" if assist.mode == GUIDING else "Check RS hold and feedback"
-                    cv2.putText(view, f"{split}  samples {len(data['samples'])}  {prompt}",
-                                (12, 32), cv2.FONT_HERSHEY_SIMPLEX, .65, (40, 220, 245), 2)
-                    cv2.putText(view, "T fit | V validation | R reselect | Q quit", (12, 62),
-                                cv2.FONT_HERSHEY_SIMPLEX, .6, (40, 220, 245), 1)
-                    if assist is not None:
-                        locked = assist.mode is None
-                        hint = "G/H locked | python -m bayhack.rs status" if locked else "G gravity assist | H position hold"
-                        cv2.putText(view, hint, (12, 91), cv2.FONT_HERSHEY_SIMPLEX, .6,
-                                    (0, 40, 255) if locked else (40, 220, 245), 1)
-                    cv2.imshow(WINDOW, view)
-                else:
+        print("只读采样。G/H 已停用，不会切换模式或回位。请勿推拉处于位置保持的机械臂。"
+              "依次点两个指尖，T 拟合，V 验证，R 重选，Q 退出。", flush=True)
+        if monitor:
+            print("监测中。P 只暂停或恢复记录。换姿态前先暂停，需使用已验收的独立工位流程。", flush=True)
+        last_rgbd = last_tf = time.monotonic()
+        last_notice = float("-inf")
+        while True:
+            frame = frames.read()
+            now = time.monotonic()
+            transform = tf.read(frame.host_epoch_s if frame is not None else None)
+            ready = monitor is None or monitor.poll()
+            if frame is not None:
+                last_rgbd = now
+                if transform is not None:
+                    last_tf = now
+            if now - last_rgbd > 6:
+                raise ValueError("超过 6 秒未收到有效 RGB-D，采样已中止")
+            if now - last_tf > 6:
+                raise ValueError("超过 6 秒未收到与图像同步的 TF，采样已中止")
+            # A 50 ms camera poll can expire between two valid 15 Hz frames.
+            # Only break the observation window once the allowed gap is exceeded.
+            if frame is None:
+                if not ready or now - last_rgbd > .18:
                     stable.update(None)
-                    if assist is not None:
-                        tf.read()
-                key = cv2.waitKey(1) & 0xFF
-                if key in (27, ord("q")):
-                    if assist is not None and assist.mode == GUIDING:
-                        print("请让机械臂停稳并把手移开，按 H 恢复位置保持后再退出。", flush=True)
-                        continue
-                    break
-                if assist is not None and key in (ord("g"), ord("h")):
-                    if assist.mode is None:
-                        continue
-                    stable.update(None)
-                    try:
-                        if key == ord("g"):
-                            assist.start()
-                            print("重力补偿已确认，可以移动机械臂。", flush=True)
-                        else:
-                            assist.hold()
-                            print("位置保持已确认，指尖深度和位姿稳定后自动保存。", flush=True)
-                    except ValueError as error:
-                        print(str(error), file=sys.stderr, flush=True)
-                    finally:
-                        frames.discard()
-                if key == ord("r"):
+                if now - last_rgbd > .5 and now - last_notice >= 2:
+                    print("等待有效 RGB-D，采样暂停。", flush=True)
+                    last_notice = now
+            else:
+                if last_frame_time is not None and frame.received_at - last_frame_time > .25:
                     tracker.tips.clear()
-                    stable.window.clear()
-                if key in (ord("t"), ord("v")):
-                    split = "fit" if key == ord("t") else "validation"
-                    stable.window.clear()
-        finally:
-            cv2.destroyWindow(WINDOW)
+                last_frame_time = frame.received_at
+                tips = tracker.update(frame.bgr)
+                candidate, prompt = feedback.evaluate(tips, camera.camera, frame, transform, stable,
+                                                      data["samples"], ready=ready)
+                if candidate is not None:
+                    data["samples"].append({"split": split, "point_camera_m": candidate.camera_point.tolist(),
+                                            "base_from_tool": candidate.base_from_tool.tolist(),
+                                            "camera_timestamp_us": candidate.camera_stamp_us,
+                                            "tf_timestamp_ns": candidate.pose_stamp_ns,
+                                            "tips_uv": candidate.tip_pixels})
+                    save_json(path, data, replace=True)
+                    print(f"{split} 样本 {len(data['samples'])} 已保存", flush=True)
+                    last_notice = now
+                elif monitor and monitor.paused:
+                    prompt = "PAUSED - P to recheck"
+                elif now - last_notice >= 2:
+                    print(feedback.message, flush=True)
+                    last_notice = now
+                view = frame.bgr.copy()
+                for x, y in tips:
+                    cv2.circle(view, (round(x), round(y)), 5, (50, 210, 255), 2)
+                cv2.putText(view, f"{split}  samples {len(data['samples'])}  {prompt}",
+                            (12, 32), cv2.FONT_HERSHEY_SIMPLEX, .65, (40, 220, 245), 2)
+                cv2.putText(view, "T fit | V validation | R reselect | Q quit", (12, 62),
+                            cv2.FONT_HERSHEY_SIMPLEX, .6, (40, 220, 245), 1)
+                cv2.putText(view, "RS monitor | P pause/resume" if monitor else "Read only | G/H disabled",
+                            (12, 91), cv2.FONT_HERSHEY_SIMPLEX, .6, (40, 220, 245), 1)
+                cv2.imshow(WINDOW, view)
+            key = cv2.waitKey(1) & 0xFF
+            if key in (27, ord("q")):
+                break
+            if key in (ord("g"), ord("G"), ord("h"), ord("H")):
+                print("G/H 已停用，未发送任何控制命令。", flush=True)
+            if monitor and key == ord("p"):
+                monitor.toggle_pause()
+                print("已暂停记录，仍监测电机。" if monitor.paused else "重新检查停稳状态，请重选指尖。", flush=True)
+                key = ord("r")
+            if key == ord("r"):
+                tracker.tips.clear()
+                feedback.reset()
+                stable.update(None)
+            if key in (ord("t"), ord("v")):
+                split = "fit" if key == ord("t") else "validation"
+                stable.update(None)
     print(f"采样保存到 {path}，共 {len(data['samples'])} 个样本")

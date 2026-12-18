@@ -1,12 +1,32 @@
 # Orbbec 手部交互与无标记外参标定
 
-基线为 Jetson AGX Orin、固定在工位外侧的 Gemini 336L 或 Femto Mega、B601-RS 和 ROS 2 Humble。默认采样只获取图像与 TF。B601-RS 可由现场操作员在采样窗口切换 Seeed 重力补偿和位置保持。手掌匹配结果只推进屏幕里的虚拟目标。
+基线为 Jetson AGX Orin、固定在工位外侧的 Gemini 336L 或 Femto Mega、B601-RS 和 ROS 2 Humble。手眼标定全程不发送机械臂控制命令。手掌匹配只推进屏幕里的虚拟目标。
+
+## 坠落风险与停机处理
+
+**若发生意外失能、坠落或碰撞，已停机的设备请保持停机。** 隔离机械臂及夹爪可能扫过或落下的区域，勿伸手接臂。让合格人员检查机械结构、驱动、供电和线缆，核实零位，并完成独立防坠、急停和安全联锁验收后，再考虑真机操作。不要为了查看状态启动控制器。停机期间可[用合成数据测试](#4-硬件断开时先验收算法)，也可离线核对已有样本。
+
+若工位缺少独立安全联锁，请保持停机，在 Jetson 的仓库目录下使用日常操作账号离线锁定后续动作。此命令无需 ROS 或硬件。
+
+```bash
+python -m bayhack.rs lock
+```
+
+动作锁保存在 `~/.config/bayhack/b601-rs.inhibit`。监测采样或回位异常中断后，锁也会保留。锁的作用范围仅限本机同用户的后续 BayHack 动作。它不会停止正在运行的控制器或约束其他客户端，不能用作急停。请勿手动删除锁文件。
+
+旧参数 `--gravity-assist` 会被拒绝。请勿切回旧版或直接调用重力补偿服务。以下是本项目固定版本的控制器行为，具体事故原因仍需现场排查。
+
+- [启动重力补偿](https://github.com/Seeed-Projects/reBotArmController_ROS2/blob/4a2b31b569d7856ea310b90f24f7de82374dbc75/src/rebotarmcontroller/rebotarmcontroller/hardware_manager.py#L454-L486)时，控制器会停止原控制循环，依次执行 `disable_all()`、`time.sleep(0.1)`、`enable_all()`，随后才开始补偿。失能期间可能失去支撑。事后检查角度或反馈无法防止这段时间发生的坠落。
+- 对带夹爪的 B601-RS，[控制器的 `safe_home()`](https://github.com/Seeed-Projects/reBotArmController_ROS2/blob/4a2b31b569d7856ea310b90f24f7de82374dbc75/src/rebotarmcontroller/rebotarmcontroller/hardware_manager.py#L295-L328) 先下发闭爪目标，再调用 [SDK 的六轴回零轨迹](https://github.com/Seeed-Projects/reBotArm_control_py/blob/8e185f1225c3e7f2f95a74673aec2a4875088ad0/reBotArm_control_py/controllers/rebotarm_endpose_controller.py#L235-L285)。它不会恢复此前姿态，也不提供防坠保护。
+- [正常关闭官方控制器](https://github.com/Seeed-Projects/reBotArmController_ROS2/blob/4a2b31b569d7856ea310b90f24f7de82374dbc75/src/rebotarmcontroller/rebotarmcontroller/hardware_manager.py#L207-L221)可能触发上述回位流程并失能。不要用终止控制器进程、重启或自动回零处理故障。退出 BayHack 采样窗口只停止采集，无法停止机械臂。
+
+## 视觉与标定入口
 
 | 入口 | 当前能力 |
 | --- | --- |
-| `python -m bayhack.handeye capture` | 双指尖初次点选后自动跟踪。彩深与 TF 有效、停稳且姿态有变化时自动保存样本。可选 `--gravity-assist can2` 进行手导采样 |
-| `python -m bayhack.handeye solve` | 从配对样本估计 `base_from_camera` 和指尖中点相对 `gripper_end` 的偏移。保留拟合剔除点，并报告独立验证误差 |
-| `python -m bayhack.handeye verify` | 保留已有外参，用新采的点复验当前工位 |
+| `python -m bayhack.handeye capture` | 只读彩深和 TF，点选两个指尖后自动跟踪、停稳保存。可选 `--rs-monitor can2` 只读监测机械臂反馈 |
+| `python -m bayhack.handeye solve` | 离线估计 `base_from_camera` 和指尖中点相对 `gripper_end` 的偏移，列出剔除点和独立验证误差 |
+| `python -m bayhack.handeye verify` | 离线读取原外参和另一轮样本，复验当前工位 |
 | `python -m bayhack.hand_view --depth-mm …` | 随机呈现虚拟夹爪，手掌满足像素半径、光学 Z 深度差和持续时间后切换目标 |
 | `python -m bayhack.hand_view --tool-match …` | 用 TF 推算的实体夹爪中心做只读匹配，显示像素误差和深度差 |
 | `python -m bayhack.hand_view --lift-mm …` | 识别腕点并画出沿机器人基座 Z 轴抬高指定距离的目标 |
@@ -42,16 +62,14 @@ python -c 'import cv2, pyorbbecsdk, rclpy, tf2_ros; print("Orbbec and ROS OK")'
 
 在 Jetson 桌面终端打开标定窗口。若已有 Viewer 或颠球视觉进程在读相机，先释放相机。程序默认选择单台 USB Orbbec，相机彩色与深度由 SDK 同步并软件对齐到原彩色分辨率。两台 USB 相机同时接入时，在下文所有现场相机命令后添加 `--orbbec-serial` 和目标序列号。Femto Mega 走网口时，改用 `--orbbec-ip` 和实际地址。[Gemini 336L 排障](debug.md#orbbec-gemini-336l) · [Femto Mega 接入](debug.md#orbbec-femto-mega) · [Orbbec 软件 D2C 示例](https://github.com/orbbec/pyorbbecsdk/blob/v2-main/examples/beginner/03_color_and_depth_aligned.py)
 
-换相机时先跑 `python -m bayhack rgbd-check` 看彩深模式有效，再为新相机采独立标定。以下是 Femto Mega 网口示例。后续预览和复验取样继续带同一个 IP 参数。
+换相机时先跑 `python -m bayhack rgbd-check` 看彩深模式是否有效。这一步无需启动机械臂。以下是 Femto Mega 网口示例。后续采样和预览继续带同一个 IP 参数。使用单台 USB 相机时省略 IP 参数。
 
 ```bash
 camera_ip=192.168.1.10  # 换成 Femto Mega 的实际地址
 python -m bayhack rgbd-check --orbbec-ip "$camera_ip"
-python -m bayhack.handeye capture --orbbec-ip "$camera_ip" --out runs/femto-points.json
-python -m bayhack.handeye solve runs/femto-points.json --out runs/femto-calibration.json
 ```
 
-若 Python 找不到 `tf2_ros`，可通过 APT 补上 `ros-humble-tf2-ros-py`。标定需要 Seeed 控制器通过 `robot_state_publisher` 发布 TF。沿用已经调通的 `model:=rs channel:=can2`，控制器终端和标定终端都设置 `ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID=42`。若窗口显示 TF 无效，在同一 ROS 域运行 `ros2 run tf2_ros tf2_echo base_link gripper_end` 检查位姿发布，并核对工具坐标系。[Seeed 工位接线和启动](../skills/rebot-b601-rs/references/operator.md)
+若 Python 找不到 `tf2_ros`，可通过 APT 补上 `ros-humble-tf2-ros-py`。采样依赖 `robot_state_publisher` 发布的 TF。让采样终端与已有发布者使用相同的 ROS 域。离线求解和复验无需 TF 或控制器。
 
 仅采样时，也可用已有能同时导入 `pyorbbecsdk`、`cv2`、`rclpy` 和 `tf2_ros` 的环境。`hand-setup` 为手部预览安装支持 Python 3.10 和 Linux aarch64 的 MediaPipe 1.4.0，保留 `opencv-python` 作为 `cv2` 的唯一来源。MediaPipe 包元数据中的 `opencv-contrib-python` 依赖会让此环境的 `pip check` 报缺项。
 
@@ -59,76 +77,74 @@ python -m bayhack.handeye solve runs/femto-points.json --out runs/femto-calibrat
 
 ## 2. 无标记采样与求解
 
-1. 固定相机与机械臂底座，夹爪保持同一开度和空载。选两只指尖内侧可见、有纹理、深度连续的固定表面点。光流跟踪需要保持这两个物理点可见。柔性指受压变形、换爪或改变开度后，指尖中点偏移需要复核。
-2. 用已验收的人工操作让机械臂停在多个姿态。程序只订阅 `base_link → gripper_end` 的 TF。保持与 Seeed 驱动一样的 ROS 域。取样期间先停稳，再改变姿态。
+### 选择采样方式
+
+以下现场采样步骤只适用于已完成防护验收的工位。单台 USB 相机可直接使用示例。为每轮采样指定新的 `--out` 文件，程序拒绝覆盖旧文件。
+
+- **默认采样**只读取彩深图像与 `base_link → gripper_end` 的 TF，不判断电机状态。
 
 ```bash
-export ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID=42
-mkdir -p runs
 python -m bayhack.handeye capture --out runs/handeye-points.json
 ```
 
-3. 依次点击两个指尖。采样窗口会在深度和 TF 有效并稳定约 0.35 秒后自动保存。移动后跟踪丢失可按 **R** 重新点选同两个位置。用 **T** 采拟合点，建议 16 至 24 个，分布在左右、不同高度和深度，穿插绕两个不同轴改变末端朝向。用 **V** 另采 6 至 8 个验证点，覆盖演示使用的近、中、远位置。按 **Q** 退出。
-4. 拟合使用相机光学坐标和机器人基座坐标，长度单位为米。每条记录满足 `R_base_cam * p_cam + t_base_cam = R_base_tool * tip_offset + t_base_tool`。独立验证点只用于测误差。若姿态一直同向，外参平移和工具偏移会混在一起。可增加末端朝向变化，或在已知真实指尖中点偏移时用 `--tip-offset-m X Y Z`。
+- **附加 RS 状态监测**会核对已有官方控制器的实际通道、`IDLE`、六轴及夹爪的七路状态和编码器反馈。下方以 `can2` 为例。两种采样方式选一种即可。
+
+```bash
+python -m bayhack.handeye capture --rs-monitor can2 --out runs/handeye-points.json
+```
+
+监测模式下，未暂停记录时机械臂须保持 `IDLE`。任一臂关节相对开始采集或最近一次恢复时的角度漂移超过 0.025 rad，程序会报告故障。夹爪开度始终以本次会话的初始读数为基准，变化超过 0.08 rad 也会报告故障，暂停期间仍检查。
+
+监测异常时本轮采样退出，已写入的样本保留，后续 BayHack 动作锁定。程序不会接管控制器、制动、回位或重新使能。即使 ROS 状态正常，也无法凭此确认机械臂有足够的支撑力。不要通过去掉监测参数绕过告警。
+
+### 采集一组有效样本
+
+1. 固定相机与机械臂底座。夹爪保持空载且开度一致。在画面中找到两只柔性指尖内侧各一处纹理明显、深度连续的固定表面点，避开边缘、反光和遮挡。
+2. 机械臂停稳后，用鼠标在画面中依次点击两个点。程序跟踪这两个物理点，将它们的三维中点与时间相近的末端位姿配对。至少 6 组有效位姿跨度达到 0.35 秒且指尖和位姿稳定后，程序自动保存。等终端显示样本已保存、计数增加。
+3. **监测模式下换姿态前，先在窗口按小写 p，等窗口显示 `PAUSED`。** 暂停期间不记样本。程序继续监测该通道控制器的反馈来源和七路反馈，允许控制器处于 `TRAJ_RUNNING` 或 `IDLE`。按键不会启动、停止或改变机械臂控制模式。
+4. 只通过经现场验收的独立工位流程换姿态。**不要用手掰动处于 `IDLE` 位置保持状态的机械臂。** 没有经过验收的换姿态流程时，停止真机采样。
+5. 确认控制器已回到 `IDLE` 且机械臂实际停稳后，在监测窗口再按小写 **p**，恢复本次会话的采集。程序重新核对通道和状态，以新姿态为本段起点。**每次恢复后需重新点选相同的两个物理点。** 跟踪丢失时也可按小写 **r** 重选。夹爪变形、换爪或改变开度后，需要复核指尖中点与末端的相对位置。
+6. 重复上述过程，在同一文件中采集不同姿态。窗口中的 **T** 和 **V** 只选择后续样本的用途。按小写 **t** 选拟合组，建议 16 至 24 个姿态，覆盖左右、不同高度和深度，穿插绕两个不同轴的末端朝向。按小写 **v** 选验证组，另采 6 至 8 个姿态，覆盖近、中、远位置。已保存的相近姿态不会因切换分组再次保存。
+7. 监测正常、未暂停时按小写 **q** 正常退出。暂停期间退出时，程序无法确认位置保持，会保留动作锁。出现异常时优先按现场安全流程处理，切勿为解除锁定而强行恢复采样。
+
+### 文件里为什么有 0 个样本
+
+采样窗口打开时即创建 JSON 文件。只看到文件名或“采样保存到”不能说明已有有效点。停机后也可以运行以下命令，文件名替换为实际路径。
+
+```bash
+python - runs/handeye-points.json <<'PY'
+import json, sys
+from pathlib import Path
+rows = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))["samples"]
+print("总数", len(rows), "拟合", sum(r["split"] == "fit" for r in rows),
+      "验证", sum(r["split"] == "validation" for r in rows))
+PY
+```
+
+0 个样本的文件无法求解。若现场发生坠落，先保持停机，保存日志和数据。只有工位重新验收后，才可按下表排查现场采样。
+
+| 窗口提示或现象 | 如何排查 |
+| --- | --- |
+| 等待有效 RGB-D | 退出采样，确认没有其他进程占用相机，单独运行 `python -m bayhack rgbd-check`。网口相机附上同一 IP 参数。 |
+| `Click both tips`、`Click second tip` 或 `Tips lost` | 检查两处纹理点是否都在画面内，两点各点一次。跟踪丢失后重新选择。 |
+| `depth invalid` 或 `depths invalid` | 按点击顺序检查提示的第一个或第二个点，避开深度空洞和背景交界。 |
+| 暂停采集或 `Waiting for arm` | 暂停期间不会记录样本。只有独立工位流程已结束、控制器恢复 `IDLE` 且现场确认停稳，才可按 **P** 恢复已暂停的采集。恢复后还需等待新的稳定反馈。 |
+| `Waiting for fresh TF` 或 `Waiting for new TF` | 在与已有发布者相同的 ROS 域运行 `ros2 run tf2_ros tf2_echo base_link gripper_end`，核对坐标系和持续更新的时间戳。 |
+| `Checking` 或 `Depth or pose unstable` | 对照组数和时间跨度，检查相机是否抖动、TF 是否重复、指尖深度是否跳变。 |
+| `Pose already recorded` | 相近姿态已保存。反复点选同一姿态或切换分组都不会增加样本。 |
+| RS 监测异常退出 | 保留终端报错和已写入文件。只在已验收、控制器仍正常运行的工位使用 `python -m bayhack.rs status` 读取状态，勿为了排障重启设备。 |
+
+连续超过 6 秒未收到有效 RGB-D 或与图像同步的 TF 时，采样会中止。监测模式下这也会留下动作锁。
+
+### 离线求解
+
+同一轮文件中至少要有 10 个拟合点。独立验证至少需要 4 个验证点。`solve` 使用相机光学坐标和机器人基座坐标，长度单位为米。每条记录满足 `R_base_cam * p_cam + t_base_cam = R_base_tool * tip_offset + t_base_tool`。独立验证点只用于测误差。若姿态一直同向，外参平移和工具偏移会混在一起。可增加末端朝向变化，或在已知真实指尖中点偏移时用 `--tip-offset-m X Y Z`。
 
 ```bash
 python -m bayhack.handeye solve runs/handeye-points.json --out runs/handeye-calibration.json
 ```
 
 报告列出被排除的拟合行、验证逐点误差、验证 P95 和最大误差。默认用独立验证 P95 ≤ 6 mm、最大 ≤ 10 mm 作为演示前的项目门槛，至少四个独立验证点。拟合点的空间分布和末端朝向也必须提供足够信息。验证通过后仍需实测机械臂到点、RGB-D 延迟和手掌深度抖动。端到端误差来自相机、外参、工具几何和控制等多处。
-
-### 用重力补偿手动换姿态
-
-Seeed 的控制器提供重力补偿启动和停止服务。停止后，B601-RS 按最后读到的关节位置恢复保持。启动的实现会短暂重新使能电机，首次使用前请按 Seeed 流程在空载、固定底座、净空的工位验证补偿和急停，并核对当前夹爪开度、零位和工具配置。切换模式时先让机械臂停稳，把手移开。[Seeed 重力补偿接口](https://github.com/Seeed-Projects/reBotArmController_ROS2/blob/4a2b31b569d7856ea310b90f24f7de82374dbc75/API_zh.md#rebotarmgravity_compensationstart) · [Seeed 官方手动标定说明](https://wiki.seeedstudio.com/cn/rebot_arm_b601_rs_grasping_demo/)
-
-保持此前已启动的 `model:=rs channel:=can2` 控制器。在已加载 ROS 工作区和相机环境的桌面终端中运行。下面以 Femto Mega 网口为例，单台 USB 相机时省略 IP 参数。
-
-```bash
-camera_ip=192.168.1.10  # 换成 Femto Mega 的实际地址
-python -m bayhack.handeye capture --orbbec-ip "$camera_ip" \
-  --gravity-assist can2 --out runs/femto-hand-guided.json
-```
-
-1. 在保持状态下点选两处指尖表面。按小写 **g**，等终端确认进入重力补偿后，再轻推机械臂到目标姿态。拖动期间继续追踪指尖。
-2. 手离开机械臂，停稳后按小写 **h**。待终端确认位置保持，程序继续用原有彩深、TF 和稳定性条件自动保存。若手遮挡造成跟踪丢失，按 **r** 后重新点同两处指尖。
-3. 看到 `fit` 或 `validation` 样本已保存后再按 **g** 去下一点。保持同一夹爪开度，用 **t** 和 **v** 选择拟合点或验证点。
-4. 完成后先按 **h** 确认位置保持，再按 **q** 退出。用 `python -m bayhack.handeye solve runs/femto-hand-guided.json --out runs/femto-hand-guided-calibration.json` 求解。
-
-模式切换会核对当前官方驱动、七路正常反馈和夹爪开度。手导采样接受夹爪反馈 `[-0.5, 5] rad`，本轮开度仍以启动时读数为基准。夹爪动作目标使用官方 RS 配置的 `[0, 5] rad`。
-
-按 G 或 H 时，程序在切换前后分别检查至少三组新鲜的七路编码器读数，确认连续停稳至少 0.35 秒。等待 ROS 回复时，相机持续取帧，预览保留最新一对彩深帧。
-
-#### 按 G 后出现 joint2 越界怎么办
-
-`positions` 第 2 项是肩关节 `joint2`，第 7 项才是夹爪。按 [Seeed RS 关节模型](https://github.com/Seeed-Projects/reBotArmController_ROS2/blob/4a2b31b569d7856ea310b90f24f7de82374dbc75/src/rebotarm_bringup/description/RS/urdf/ReBot_Arm_RS.urdf)，`joint2` 的范围为 `[0, 3.14] rad`。[官方控制器启动补偿时会短暂失能再使能](https://github.com/Seeed-Projects/reBotArmController_ROS2/blob/4a2b31b569d7856ea310b90f24f7de82374dbc75/src/rebotarmcontroller/rebotarmcontroller/hardware_manager.py#L454-L502)。事后查到的角度可能与切换瞬间不同。
-
-| 终端或窗口显示 | 操作 |
-| --- | --- |
-| 切换前检查失败，未发送请求 | 本次按键没有发出切换请求。先核对状态、实际角度和零位。保持时不要用力掰动关节。 |
-| 已丢弃该读数 | 请保持净空，等待程序复核。只有看到“重力补偿已确认”后才可手导。 |
-| 切换后位置复核失败、请求超时或 `G/H locked` | 立即停止手导和采样。控制器可能仍在补偿。按下方流程核查，不要反复按键。 |
-
-仅在 G 收到 `GRAVITY_COMP` 后的首个 0.35 秒内，若只有 `joint2` 短暂落在 `[-0.008, 0) rad`，且相对切换前的位移、开度和健康检查均合格，程序丢弃该读数。这里沿用本项目的静止判断阈值。七路数据全部更新并重新在限位内停稳至少 0.35 秒后才可通过。持续越界、更大的负值、超上限或其他关节越界都会中止复核。H、示教目标和运动限位保持原样。
-
-#### 采样退出后核对位置保持
-
-重力补偿在控制器里运行。关闭窗口只会退出采样。保持控制器终端运行，在同一 ROS 域执行只读检查。
-
-```bash
-python -m bayhack.rs status
-```
-
-- 看 `state` 判断是否还在补偿。两种状态下 `mode` 都可能是 `mit`。若已是 `IDLE`，无需再发停止请求。
-- 若仍为 `GRAVITY_COMP`，核对是同一工位、`enabled` 和 `active` 均为 `true`、七路状态码均为 2、`errors` 为空且关节处于限位内。单次读数不能证明已停稳。仅在现场确认完全停稳、人员离开、工作区净空和急停可用后，由操作员执行下方停止服务一次。该服务会按最后读取的姿态恢复位置保持。
-- 若仍越界、状态未知、出现漂移或故障，按现场安全流程处理。不要靠重启控制器或反复调用服务恢复。
-
-```bash
-# 仅在上面的 GRAVITY_COMP 条件全部满足时使用
-ros2 service call /rebotarm/gravity_compensation/stop std_srvs/srv/Trigger '{}'
-python -m bayhack.rs status
-```
-
-确认服务返回 `success=True`、状态变为 `IDLE`、无故障且实际保持稳定，再使用新的 `--out` 文件名重新采样。若服务超时或失败，停止操作并现场核查。退出时程序会显示已保存的样本数。若显示 0 个样本，该文件不能用于求解。Seeed 的独立 [GravityCompensation 示例](https://github.com/Seeed-Projects/reBotArmController_ROS2/blob/4a2b31b569d7856ea310b90f24f7de82374dbc75/src/rebotarmcontroller/rebotarmcontroller/examples/gravity_compensation.py) 退出时会回位和失能，恢复位置保持时请勿启动该示例。
 
 ### 路演前快速复验
 
@@ -141,6 +157,22 @@ python -m bayhack.handeye verify runs/handeye-calibration.json runs/stage-check-
 ```
 
 `verify` 固定原变换，报告新会话的误差。校验未通过时需检查机位、指尖、深度和 TF，再重新采样。新文件和旧文件都留在 `runs/`。重新运行可换文件名。
+
+### 独立复检与回位
+
+**无独立防护、已发生坠落尚未完成检修，或仍有故障时，禁止解锁和回位。** 当前无安全联锁的工位请停留在[离线锁定](#坠落风险与停机处理)阶段。下表仅适用于已完成检修、防坠和安全联锁验收，且官方控制器已按独立工位流程启动的场合。所有操作均与采样分开。
+
+| 入口 | 操作员与程序各自做什么 |
+| --- | --- |
+| `python -m bayhack.rs unlock --channel can2` | 存在动作锁时，由现场人员确认检修和防护已验收，手输当次验证码。程序只读检查通道、控制器和七路停稳反馈。通过后移除本机动作锁，不请求运动。 |
+| `python -m bayhack.rs safe-home --channel can2` | 默认只读预检。核对 PCAN-USB 通道与通信、唯一官方控制器、MIT 模式、`IDLE`、七路状态码均为 2、无故障、关节限位和静止反馈。夹爪当前读数必须在 `[0, 0.08] rad` 内。最后一组七路速度的绝对值均须 ≤ 0.05 rad/s。 |
+| 在上述 `safe-home` 命令后单独加 `--execute` | **会请求真实的闭爪和六轴回零。** 现场人员须确认空载、闭爪区域与整段回位路径净空、人员隔离及急停可用，手输本次验证码。程序复检通道和姿态与确认前一致后，仅请求一次官方服务。 |
+
+监测采样可读取 `[-0.5, 5] rad` 的夹爪反馈。回位流程会下发闭爪目标，因此对夹爪反馈的要求更严格。负值或大于 0.08 rad 时，请停止回位并核查零位和夹爪状态。即使肉眼看起来已经停稳，速度读数波动也可能让预检拒绝执行。请核查读数，勿强行掰动关节、修改限位或反复试到通过。
+
+软件无法验证工位联锁或回零路径是否安全。固定版驱动的 [error_codes](https://github.com/Seeed-Projects/reBotArmController_ROS2/blob/4a2b31b569d7856ea310b90f24f7de82374dbc75/src/rebotarmcontroller/rebotarmcontroller/hardware_manager.py#L166) 可能始终为空。七路模式码、ROS 时间戳和总线流量也无法独立排除单电机故障或过温。现场须先检查驱动告警和温度。
+
+**一旦请求发出，关闭客户端不能取消回位。** 预检只返回 `mode=preview`。实际请求后还要收到服务成功、新的 `IDLE` 状态和七路稳定反馈，确认六轴均在零位 0.01 rad 以内才会报告 `verified: true`。回位中断、超时或结果不明时，控制器仍可能在运动。请按现场安全流程处理，保留动作锁，不要重试。
 
 ## 3. 手掌命中与腕部预览
 

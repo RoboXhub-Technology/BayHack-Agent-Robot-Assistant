@@ -213,6 +213,9 @@ class ControllerDiscoveryTests(unittest.TestCase):
 class TransportTests(unittest.TestCase):
     """Run the actual ROS dispatch against in-memory action clients and messages."""
     def setUp(self):
+        guard = patch("bayhack.rs_guard.inhibited", return_value=False)
+        guard.start()
+        self.addCleanup(guard.stop)
         self.channel, self.codes, self.moves = rs.parse_site(json.dumps(fixture()))
         self.action = Mock()
         self.cancel = Mock()

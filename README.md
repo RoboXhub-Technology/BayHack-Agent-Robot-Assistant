@@ -100,6 +100,16 @@ python3 -m bayhack bench --sample --target "红色方块" --runs 20 > runs/8b-q4
 
 ## 6. Seeed Studio reBot Arm B601-RS
 
+> **坠落风险**　发生坠落、碰撞或缺少独立防坠与安全联锁时，请保持停机，隔离运动范围，不要用手接臂、重新使能或尝试回零。由合格人员检查设备并验收防护后，才可恢复真机操作。停机期间可用下方离线测试和[合成标定数据](docs/hand-interaction.md#4-硬件断开时先验收算法)。
+
+在 Jetson 上以日常运行 BayHack 的用户执行以下离线锁定命令。无需启动 ROS 或给机械臂上电。
+
+```bash
+python -m bayhack.rs lock
+```
+
+锁文件 `~/.config/bayhack/b601-rs.inhibit` 会在重启后保留。它只限制本机同一用户后续的 BayHack 动作，不能中断已有运动、阻止其他客户端发令或代替急停。监测采样或回位异常中断后也会保留锁。不要手动删除锁文件。
+
 使用 [Seeed 官方 RS 机械模型](https://github.com/Seeed-Projects/reBot-DevArm)和[官方 ROS 2 控制器](https://github.com/Seeed-Projects/reBotArmController_ROS2)。适用 **RobStride 六轴、原装电动夹爪、SocketCAN**。以下命令无须启动 ROS 或接入机械臂。
 
 ```bash
@@ -116,7 +126,19 @@ python3 -m unittest discover -s tests -p 'test_rs*.py' -v
 | 看本机示教动作 | `python3 -m bayhack.rs preview` 读取 `~/.config/bayhack/b601-rs.json`，缺少工位时拒绝 |
 | 空载单步测试 | `test_rs_arm.sh` 支持观察位和退回，`test_rs_gripper.sh` 支持微开和微闭。用 `--preview` 检查本机示教值，现场操作员确认后用 `--execute` 测到位 |
 
-上游驱动启动会使能，退出可能自动回位。参考配置仅供离线预览，现场须独立示教并确认限位、路径、工区、急停和夹爪。按现场手册加载 ROS 2 环境并核对每段的起止状态。当前已完成离线测试，真机待现场验收。[B601-RS 现场手册](skills/rebot-b601-rs/references/operator.md#5-运行机械臂测试脚本)
+上游驱动启动会使能，正常退出可能先闭爪、回到六轴零位再失能。不要通过重启驱动排障或用 Ctrl+C 代替急停。[控制器行为与坠落风险](docs/hand-interaction.md#坠落风险与停机处理)中列出了固定版本的实现。参考配置仅供离线预览，现场须独立示教并确认限位、路径、工区、急停和夹爪。按[现场手册](skills/rebot-b601-rs/references/operator.md#5-运行机械臂测试脚本)核对每段的起止状态。
+
+### 检修和防护验收后的独立回位
+
+**当前无联锁工位禁止解锁和回位。** 以下仅供已完成检修、独立防坠和安全联锁验收的工位使用。现场操作员须确认已启动的是同一台官方控制器，夹爪空载、人员已隔离、整段回位路径无碰撞。软件无法自行核实这些条件。
+
+| 操作 | 限制 |
+| --- | --- |
+| `python -m bayhack.rs unlock --channel can2` | 操作员在现场手输本次验证码。只读复检状态和静止反馈，通过后解除本机动作锁，不发运动指令。 |
+| `python -m bayhack.rs safe-home --channel can2` | 默认只读预检。核对 PCAN、MIT 模式、`IDLE`、七路状态码均为 2、夹爪反馈在 `[0, 0.08] rad` 内及关节停稳。最后一组七路速度绝对值均须 ≤ 0.05 rad/s，静止时读数波动也可能导致拒绝。 |
+| 经现场单独授权才可为上述 `safe-home` 命令加 `--execute` | 操作员确认本次闭爪和六轴回零，复检与确认前一致后，仅请求一次官方服务。超时或异常不得重试。 |
+
+回零目标为六个关节的零位。它不会还原上次采样姿态。请求发出后，退出客户端无法取消回位。关于夹爪读数和异常锁定，见[现场复检说明](docs/hand-interaction.md#独立复检与回位)。
 
 ### 两个内置空载演示
 
@@ -131,7 +153,16 @@ python3 -m bayhack.rs demo gripper
 
 ## 7. 手部交互与手眼标定
 
-Gemini 336L 和 Femto Mega 均可用于彩深对齐、双指尖标定采集和 MediaPipe 手掌与腕部预览。用 `python -m bayhack rgbd-check` 先验证彩深输入。B601-RS 的标定采样可加 `--gravity-assist can2`，由操作员在窗口切换重力补偿和位置保持。固定相机外参可离线求解，再用新采样快速复验。虚拟交互目标支持像素半径和深度容差。[Jetson 标定与手部交互步骤](docs/hand-interaction.md)
+Gemini 336L 和 Femto Mega 均可用于彩深对齐、双指尖标定采集和 MediaPipe 手掌与腕部预览。用 `python -m bayhack rgbd-check` 先验证彩深输入。虚拟交互目标支持像素半径和深度容差。
+
+**手眼采样只读。** `python -m bayhack.handeye capture` 读取彩深图像与 TF。旧参数 `--gravity-assist` 已禁用。`solve` 和 `verify` 均可离线运行。
+
+在已验收工位可加 `--rs-monitor can2` 核对已有控制器的通道、`IDLE` 及七路反馈。切勿在位置保持时掰动关节。
+
+1. 换姿态前先按小写 **p**，确认窗口显示 `PAUSED` 后，由已验收的独立工位流程换姿态。暂停期间继续监测该通道控制器的反馈来源及七路反馈，允许 `TRAJ_RUNNING` 或 `IDLE`。
+2. 确认已回到 `IDLE`、实际停稳后，再按小写 **p** 复核通道并在同一会话恢复采集，重新点选两处指尖。暂停期间退出会保留动作锁。
+
+未暂停时任一臂关节相对本段起点漂移超过 0.025 rad，或全程夹爪开度相对初始值变化超过 0.08 rad，都会触发监测故障并退出采样。已写入样本保留。程序无法制动或托住机械臂。[Jetson 标定与手部交互步骤](docs/hand-interaction.md)
 
 ## 开发和回归
 

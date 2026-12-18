@@ -161,24 +161,37 @@ def confirm(motion, channel):
 
 @contextmanager
 def operator_lock():
-    """Share one execution lock between taught moves and built-in demos."""
-    import fcntl
-
+    """Serialize local operators, including offline lockout on the development PC."""
     lock_path = SITE.with_suffix(".lock")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with lock_path.open("a", encoding="utf-8") as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise ValueError("另一条 BayHack 动作命令正在运行") from exc
+            if sys.platform == "win32":
+                import msvcrt
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (BlockingIOError, PermissionError) as exc:
+            raise ValueError("BayHack 工位锁不可用，请检查是否已有命令在运行") from exc
         yield
 
 
 def dispatch(args):
+    from .rs_guard import inhibited, lock_motion, require_unlocked, unlock_motion
+
+    if args.command == "lock":
+        return lock_motion()
+    if args.command == "unlock":
+        return unlock_motion(args.channel)
+    if args.command == "safe-home":
+        from .rs_home import run_home
+        return run_home(args.channel, execute=args.execute)
     if args.command == "status":
         from .rs_ros import Driver
         with Driver() as driver:
-            return driver.describe(check_actions=args.check_actions)
+            return {**driver.describe(check_actions=args.check_actions), "bayhack_inhibited": inhibited()}
     if args.command == "demo":
         from .rs_demo import run_demo
         return run_demo(args.demo, args.channel, execute=args.execute)
@@ -186,6 +199,8 @@ def dispatch(args):
     example = getattr(args, "example", False)
     path = EXAMPLE if example else SITE
     with operator_lock() if args.command == "execute" else nullcontext():
+        if args.command == "execute":
+            require_unlocked()
         channel, codes, motions = parse_site(path.read_text(encoding="utf-8"), example=example)
         if args.command == "preview":
             selected = motions.values()
@@ -207,6 +222,12 @@ def main(argv=None):
     sub = cli.add_subparsers(dest="command", required=True)
     status = sub.add_parser("status", help="只读已有 ROS 驱动的状态")
     status.add_argument("--check-actions", action="store_true", help="核对官方节点公布的两个动作接口")
+    sub.add_parser("lock", help="离线锁定本用户后续 BayHack 动作，不急停")
+    unlock = sub.add_parser("unlock", help="现场检修验收并通过只读复检后解除动作锁")
+    unlock.add_argument("--channel", required=True)
+    home = sub.add_parser("safe-home", allow_abbrev=False, help="只读预检 Seeed 闭爪及六轴回零")
+    home.add_argument("--channel", required=True)
+    home.add_argument("--execute", action="store_true", help="仅在防护恢复且现场确认后执行一次")
     preview = sub.add_parser("preview", help="离线检查示教动作")
     preview.add_argument("--example", action="store_true", help="仅检查内置示例")
     preview.add_argument("--skill", choices=AVAILABLE, help="仅显示指定动作")
@@ -223,7 +244,7 @@ def main(argv=None):
         return 0
     except (Exception, KeyboardInterrupt) as exc:
         print(f"操作中止，{type(exc).__name__} {exc}", file=sys.stderr)
-        if args.command == "execute" or (args.command == "demo" and args.execute):
+        if args.command == "execute" or (args.command in ("demo", "safe-home") and args.execute):
             print("请现场确认运动与夹爪状态。结果不明时按现场急停流程处理，勿自动重试。", file=sys.stderr)
         return 1
 

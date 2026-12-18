@@ -32,6 +32,9 @@ def plan_demo(name, positions):
 def run_demo(name, channel, *, execute=False):
     require(re.fullmatch(r"can[0-9]+", channel), "请用 --channel 指定 SocketCAN 名称")
     with operator_lock() if execute else nullcontext():
+        if execute:
+            from .rs_guard import require_unlocked
+            require_unlocked()
         with Driver() as driver:
             actual_channel = driver.identity()
             require(actual_channel == channel,

@@ -12,7 +12,6 @@ import numpy as np
 from bayhack.handeye import read_json, rotation_vector, solve, synthetic_data, verify_existing
 from bayhack.handeye_capture import Observation, StableSamples, capture_session, new_pose
 from bayhack.robot_tf import transform_matrix
-from bayhack.rs_gravity import GUIDING, HOLDING
 
 
 class HandEyeTests(unittest.TestCase):
@@ -115,66 +114,88 @@ class StableSampleTests(unittest.TestCase):
         self.assertTrue(accepted)
 
 
-class HandGuidedCaptureTests(unittest.TestCase):
-    def run_capture(self, keys, *, fail_start=False):
-        frames = [SimpleNamespace(received_at=i*.08, device_us=i*80_000, host_epoch_s=None,
-                                  bgr=np.zeros((80, 100, 3), dtype=np.uint8), depth_m=None) for i in range(len(keys))]
-        key_stream = iter(keys)
+class ReadOnlyCaptureTests(unittest.TestCase):
+    def test_retired_gravity_option_rejected_before_hardware_or_files(self):
         with (
             tempfile.TemporaryDirectory() as folder,
-            patch("bayhack.rs.operator_lock"), patch("bayhack.rs_ros.Driver"),
-            patch("bayhack.rs_gravity.GravityAssist") as assist_class,
+            patch("bayhack.rs.operator_lock") as lock,
+            patch("bayhack.rs_ros.Driver.__init__", side_effect=AssertionError("RS control accessed")) as driver,
+            patch("bayhack.handeye_capture.RobotTF") as tf,
+            patch("bayhack.handeye_capture.RgbdCamera") as camera,
+        ):
+            out = Path(folder) / "points.json"
+            with self.assertRaisesRegex(ValueError, "已停用"):
+                capture_session(out, "base_link", "gripper_end", gravity_channel="can2")
+            lock.assert_not_called()
+            driver.assert_not_called()
+            tf.assert_not_called()
+            camera.assert_not_called()
+            self.assertFalse(out.exists())
+
+    def run_capture(self, keys, *, missing_depth=False, failure=None):
+        key_stream = map(ord, keys)
+        frames, poses = [], []
+        for i in range(len(keys)):
+            frames.append(SimpleNamespace(received_at=i * .08, device_us=i * 80_000, host_epoch_s=None,
+                                          bgr=np.zeros((100, 120, 3), dtype=np.uint8), depth_m=None))
+            transform = np.eye(4)
+            if "t" in keys[:i]:
+                transform[0, 3] = .05
+            poses.append((i + 1, transform))
+        if failure is not None:
+            frames.append(failure)
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch("bayhack.rs_ros.Driver.__init__", side_effect=AssertionError("RS control accessed")) as driver,
             patch("bayhack.handeye_capture.RobotTF") as tf_class,
             patch("bayhack.handeye_capture.RgbdCamera") as camera_class,
             patch("bayhack.handeye_capture.LatestRgbdFrames") as frames_class,
             patch("bayhack.handeye_capture.TipTracker") as tracker_class,
+            patch("bayhack.handeye_capture.cv2.destroyWindow") as destroy,
             patch.multiple("bayhack.handeye_capture.cv2", namedWindow=lambda *_: None,
                            setMouseCallback=lambda *_: None, imshow=lambda *_: None,
-                           waitKey=lambda _: next(key_stream), destroyWindow=lambda *_: None),
+                           waitKey=lambda _: next(key_stream)),
             redirect_stdout(StringIO()) as output, redirect_stderr(StringIO()) as errors,
         ):
-            assist = assist_class.return_value
-            assist.mode = HOLDING
-
-            def start():
-                if fail_start:
-                    assist.mode = None
-                    raise ValueError("切换后位置复核失败")
-                assist.mode = GUIDING
-
-            assist.start.side_effect = start
-            assist.hold.side_effect = lambda: setattr(assist, "mode", HOLDING)
-            assist.ready_to_sample.side_effect = lambda: assist.mode == HOLDING
-            tf_class.return_value.__enter__.return_value.read.side_effect = [(i+1, np.eye(4)) for i in range(len(keys))]
+            tf = tf_class.return_value.__enter__.return_value
+            tf.read.side_effect = poses
             camera = camera_class.return_value.__enter__.return_value
             camera.profile = {"synthetic": True}
             camera.read.side_effect = frames
-            camera.camera.point.return_value = np.array([0., 0., .6])
+            camera.camera.point.return_value = None if missing_depth else np.array([0., 0., .6])
             frames_class.return_value = nullcontext(camera)
-            tracker_class.return_value.update.return_value = [(30, 40), (60, 40)]
+            tracker = tracker_class.return_value
+            tracker.tips = [(30, 40), (60, 40)]
+            tracker.update.return_value = tracker.tips
             out = Path(folder) / "points.json"
-            capture_session(out, "base_link", "gripper_end", gravity_channel="can2")
+            with self.assertRaises(type(failure)) if failure is not None else nullcontext():
+                capture_session(out, "base_link", "gripper_end")
+            driver.assert_not_called()
+            tf.node.create_client.assert_not_called()
+            tf.node.create_publisher.assert_not_called()
+            destroy.assert_called_once()
+            frames_class.assert_called_once_with(camera.read)
             samples = read_json(out)["samples"]
-            self.assertIn(f"共 {len(samples)} 个样本", output.getvalue())
-            return assist, camera, samples, errors.getvalue()
+            if failure is None:
+                self.assertIn(f"共 {len(samples)} 个样本", output.getvalue())
+            return samples, output.getvalue() + errors.getvalue()
 
-    def test_samples_only_after_confirmed_hold_and_quits_after_hold(self):
-        # A long pause while guiding could satisfy the camera stability test alone.
-        keys = [ord("g"), ord("q"), *([-1] * 5), ord("h"), *([-1] * 6), ord("q")]
-        assist, camera, samples, errors = self.run_capture(keys)
-        self.assertEqual(errors, "")
-        assist.start.assert_called_once()
-        assist.hold.assert_called_once()
-        self.assertEqual(camera.discard.call_count, 2)
-        self.assertEqual(len(samples), 1)
-        self.assertGreater(samples[0]["camera_timestamp_us"], 7 * 80_000)
+    def test_gravity_keys_do_not_actuate_during_fit_and_validation(self):
+        samples, _ = self.run_capture("gGhHv......t......q")
+        self.assertEqual([row["split"] for row in samples], ["validation", "fit"])
 
-    def test_locked_session_ignores_repeat_keys_and_records_no_samples(self):
-        keys = [ord("g"), ord("h"), ord("g"), *([-1] * 8), ord("q")]
-        assist, camera, samples, errors = self.run_capture(keys, fail_start=True)
-        self.assertEqual(errors.count("切换后位置复核失败"), 1)
-        assist.start.assert_called_once()
-        assist.hold.assert_not_called()
-        assist.report_exit.assert_called_once()
-        camera.discard.assert_called_once()
+    def test_reselect_clears_partial_observation_and_tips(self):
+        samples, _ = self.run_capture("....r.......q")
         self.assertEqual(samples, [])
+
+    def test_bad_depth_explains_empty_capture_without_flooding_console(self):
+        samples, output = self.run_capture("............q", missing_depth=True)
+        self.assertEqual(samples, [])
+        self.assertIn("指尖深度均无效", output)
+        self.assertLess(output.count("指尖深度均无效"), 13)
+
+    def test_camera_failure_and_interrupt_never_request_motion(self):
+        for error in (RuntimeError("Camera disconnected"), KeyboardInterrupt()):
+            with self.subTest(error=type(error)):
+                samples, _ = self.run_capture("ghG", failure=error)
+                self.assertEqual(samples, [])

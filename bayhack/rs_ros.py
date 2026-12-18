@@ -160,9 +160,13 @@ class Driver:
     def identity(self):
         model, channel, namespace = self.controller_parameters()
         require(model == "rs" and namespace == "rebotarm", "请现场核对 model:=rs 和 arm_namespace:=rebotarm")
+        self.check_sources()
+        return channel
+
+    def check_sources(self):
+        require(has_unique_controller(self.node.get_node_names_and_namespaces()), CONTROLLER_MISSING)
         for topic in [STATUS, *TOPICS.values()]:
             self.single_source(topic)
-        return channel
 
     def single_source(self, topic):
         sources = self.node.get_publishers_info_by_topic(topic)
@@ -217,6 +221,8 @@ class Driver:
         return self.state()
 
     def execute(self, channel, codes, motion, *, verify_motion=False):
+        from .rs_guard import require_unlocked
+        require_unlocked()
         from rclpy.action import ActionClient
         from action_msgs.srv import CancelGoal
         from unique_identifier_msgs.msg import UUID
@@ -247,6 +253,7 @@ class Driver:
 
         handle = None
         try:
+            require_unlocked()
             pending = client.send_goal_async(goal, goal_uuid=goal_id)
             self.wait(pending.done, 2, "接收目标超时，执行状态未知", watch)
             handle = pending.result()
