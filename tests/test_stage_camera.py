@@ -111,6 +111,23 @@ class StageCameraTests(unittest.TestCase):
         self.assertEqual(packet["wrist"], [.25, .5, None])
         self.assertEqual(len(packet["points"]), 21)
 
+    def test_desk_sees_actual_source_frame_and_hand_count_once_per_detection(self):
+        self.source.profile = {"synthetic":True}
+        self.queue = [replace(self.frame,device_us=i+1,received_at=11.94+i*.02) for i in range(3)]
+        self.detect.side_effect = [SimpleNamespace(hand_landmarks=hands)
+                                   for hands in ([], [self.hand], [self.hand,self.hand])]
+        desk = Mock()
+        desk.snapshot.return_value = {"phase":"palm"}
+        packets = self.packets(desk=desk,recording=lambda ms:ms>11940)
+        calls = desk.observe.call_args_list
+        self.assertEqual(len(calls),3)
+        self.assertEqual([call.args[4] for call in calls],[0,1,2])
+        self.assertEqual([call.args[2].device_us for call in calls],[1,2,3])
+        self.assertEqual([call.kwargs["active"] for call in calls],[False,True,True])
+        self.assertEqual(calls[1].args[5],packets[1]["palm"])
+        self.assertIsNone(calls[2].args[5])
+        self.assertEqual(packets[2]["desk"],{"phase":"palm"})
+
     def test_depth_hole_invalidates_only_that_point(self):
         self.frame.depth_m[:, 470:490] = 0.
         packet, = self.packets()

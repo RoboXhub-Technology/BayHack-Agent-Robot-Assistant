@@ -49,6 +49,19 @@ class FramesTests(unittest.TestCase):
                 self.frames.latest = (ms, 1, b'{"id": 1}')
                 self.assertEqual(self.frames.read(None), (status, b'{"id": 1}' if status == 200 else b""))
 
+    def test_desk_only_accepts_images_after_start_while_page_is_active(self):
+        self.assertFalse(self.frames.recording(10000))
+        self.frames.viewing(True)
+        self.assertFalse(self.frames.recording(9999))
+        self.assertTrue(self.frames.recording(10020))
+        self.assertFalse(self.frames.recording(10351))
+        self.clock.monotonic = lambda: 11.
+        self.frames.viewing(True)
+        self.assertFalse(self.frames.recording(10020))
+        self.assertTrue(self.frames.recording(11000))
+        self.frames.viewing(False)
+        self.assertFalse(self.frames.recording(11000))
+
     def test_unexpected_end_exception_or_invalid_json_replaces_success_with_error(self):
         closed = []
 
@@ -84,7 +97,7 @@ class PreviewTests(unittest.TestCase):
         with patch.object(stage, "render", return_value=b"page") as render, \
                 patch.object(stage, "time", SimpleNamespace(monotonic=lambda: 10.)), \
                 stage.preview(frames) as (server, url):
-            render.assert_called_once_with(camera=True, color_only=False)
+            render.assert_called_once_with(camera=True, color_only=False, desk=None)
             local = urlsplit(url)
             self.assertEqual(server.server_address, ("127.0.0.1", local.port))
             self.assertEqual(local.hostname, "127.0.0.1")

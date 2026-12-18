@@ -1,7 +1,7 @@
 (() => {
   "use strict";
   const $ = id => document.getElementById(id);
-  const {plan, replay, camera, colorOnly} = JSON.parse($("config").textContent);
+  const {plan, replay, camera, colorOnly, desk} = JSON.parse($("config").textContent);
   const {Round, radius} = StageGame;
   const canvas = $("palm"), scene = RSScene.create($("arm"), ()=>{});
   scene.zoom(1.13);
@@ -17,9 +17,11 @@
     [-.07,-.04],[-.083,-.124],[-.09,-.18],[-.091,-.225],[-.018,-.054],[-.02,-.149],
     [-.018,-.215],[-.016,-.257],[.037,-.046],[.049,-.129],[.055,-.192],[.058,-.226],
     [.081,-.025],[.103,-.081],[.117,-.129],[.125,-.158]];
-  const steps = plan.map(p=>{
+  const phases = desk ? ["测量空桌",...Array.from({length:desk.count},(_,i)=>"掌心 "+(i+1)),
+                          "手腕起点","自主抬腕"] : plan.map(p=>p.name);
+  const steps = phases.map(label=>{
     const dot = document.createElement("span");
-    dot.title = p.name;
+    dot.title = label;
     return $("steps").appendChild(dot);
   });
   const modes = {
@@ -31,6 +33,7 @@
   };
   const tabs = [...document.querySelectorAll("nav button")];
   const home = [.32,.58];
+  let collecting=false, deskState=desk;
   let mode, round, elapsed, since, index, doneAt, prior, pointer, paused, depth = false;
   let generation = 0;
   const live = new StagePreview();
@@ -138,8 +141,9 @@
       const timer = setTimeout(()=>controller.abort(),1200);
       try {
         const start = performance.now();
-        const response = await fetch("frame",{cache:"no-store",signal:controller.signal,
-          headers:{"X-Last-Frame":String(live.lastId)}});
+        const headers = {"X-Last-Frame":String(live.lastId)};
+        if (desk) headers["X-Desk-Sample"] = collecting ? "1" : "0";
+        const response = await fetch("frame",{cache:"no-store",signal:controller.signal,headers});
         if (!response.ok) throw new Error();
         if (response.status===200) {
           const packet = await response.json();
@@ -181,6 +185,64 @@
     steps.forEach((dot,i)=>{dot.className=i<count?"done":i===count?"active":"";});
     $("save").disabled=!count;
   }
+  function setupDesk() {
+    document.body.classList.add("desk");
+    document.title="BayHack · 桌面采样";
+    for (const id of ["arm","save","center","reset","depth"]) $(id).hidden=true;
+    $("deskPlot").hidden=false;
+    text("title","掌心定位与自主抬腕");
+    text("subtitle","在机械臂工作区外体验 · 仅用相机测量，虚拟夹爪不会驱动设备。");
+    text("rightTitle","桌面高度 · 侧视示意");
+    $("note").previousElementSibling.textContent="BayHack  /  RGB-D";
+    text("source","手部实拍");
+    text("pause","采空桌 (S)");
+    text("countLabel","已完成");
+    text("total",String(phases.length));
+    $("steps").style.gridTemplateColumns="repeat("+phases.length+",1fr)";
+    ["掌心位置","掌心深度","腕部深度"].forEach((label,i)=>text("m"+(i+1),label));
+    for (const [id,label] of [["pose","掌心离桌"],["tcp","手腕离桌"],["motion","抬升量"]]) {
+      $(id).previousElementSibling.textContent=label;
+    }
+    text("note","自动保存至 "+desk.file+" · 终端 Ctrl+C 退出");
+    $("pause").onclick=()=>{
+      collecting=!collecting;
+      text("pause",collecting?"暂停采样":"继续采样 (S)");
+    };
+    document.addEventListener("keydown",ev=>{
+      if (ev.key.toLowerCase()==="s" && !ev.repeat && !ev.ctrlKey && !ev.metaKey) $("pause").click();
+    });
+  }
+  function drawDesk(preview, hint) {
+    if (preview.desk) deskState=preview.desk;
+    const s=deskState, done=s.phase==="done";
+    const fresh=done || !!(collecting && preview.measured);
+    const visual={...s,fresh,collecting};
+    const overlay=preview.overlay;
+    const active=fresh && s.phase==="palm";
+    paintPalm(canvas,{...overlay,image:preview.image,opacity:preview.opacity??1,virtual:false,
+      radius:s.radius,target:active?s.target:null,progress:s.progress,hit:active && s.progress>0,
+      completed:false,time:elapsed/1000});
+    if (preview.state==="live" && !done && (s.phase==="table" || fresh)) deskOverlay(canvas,visual);
+    paintDesk($("deskPlot"),visual);
+    text("v1",xy(overlay?.palm));
+    text("v2",mm(overlay?.palm?.[2]));
+    text("v3",mm(overlay?.wrist?.[2]));
+    text("pose",fresh?mm(s.palm_mm):"—");
+    text("tcp",fresh?mm(s.wrist_mm):"—");
+    text("motion",fresh && s.baseline_mm!=null && s.wrist_mm!=null?mm(s.wrist_mm-s.baseline_mm):"—");
+    const count=s.phase==="table"?0:1+s.index+Number(s.baseline_mm!=null)+Number(done);
+    showCount(count);
+    if (done) {
+      collecting=false;
+      $("pause").disabled=true;
+      text("pause","已保存");
+      text("rightTitle","最终样本 · 侧视示意");
+      text("hint",s.hint);
+    } else {
+      const idle=s.phase==="table"?"清空方框内的桌面，按 S 或点击「采空桌」。":"已暂停，按 S 继续采样。";
+      text("hint",hint || (!collecting?idle:fresh?s.hint:"等待下一组手部识别结果。"));
+    }
+  }
   function playback(age, f) {
     const {samples,fit_count,p95_mm}=replay;
     const row=samples[index], validation=index>=fit_count;
@@ -218,8 +280,9 @@
         const held=preview.state==="hold", lost=preview.state==="lost";
         text("modeTag",modes.live[3]);
         text("signal",held?"画面暂留 · 不计分":lost?"画面中断 · 不计分":"正在连接相机");
-        hint=lost?"等待相机恢复，请检查终端。可切换到自动演示。":"等待相机新帧，恢复后自动继续。";
+        hint=lost?"等待相机恢复，请检查终端。":"等待相机新帧，恢复后自动继续。";
       }
+      if (desk) return drawDesk(preview,hint);
     } else {
       palm=mode==="pointer"?pointer:mix(prior,round.target,ease(Math.min(1,age/1620)));
       if (palm) {
@@ -270,11 +333,12 @@
     elapsed+=Math.min(100,dt);
     const age=elapsed-since;
     const progress=index===0?1:ease(Math.min(1,age/800));
-    showArm(progress);
+    if (!desk) showArm(progress);
     if (mode==="replay") playback(age,progress);
     else interaction(performance.now(),age,progress);
   }
   reset(camera?"live":"auto");
+  if (desk) setupDesk();
   if (camera) poll();
   requestAnimationFrame(draw);
 })();

@@ -80,7 +80,8 @@
         this.frames = this.detections = 0;
         this.start = now;
       }
-      return {state:"live", image, overlay:this.display, raw:fresh?packet:null,rate:this.rate};
+      return {state:"live", image, overlay:this.display, raw:fresh?packet:null,rate:this.rate,
+              desk:packet.desk, measured:valid};
     }
   }
   window.StagePreview=Preview;

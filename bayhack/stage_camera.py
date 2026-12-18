@@ -29,7 +29,7 @@ def _landmarks(hands, camera, depth):
     return points, location(*palm, radius=4), location(*points[0], radius=3)
 
 
-def camera_packets(model: Path, stop: Event, *, serial=None, ip=None, color_only=False):
+def camera_packets(model: Path, stop: Event, *, serial=None, ip=None, color_only=False, desk=None, recording=None):
     """Yield fresh JPEGs with separately timestamped 2D/optical-Z measurements.
 
     Only one inference may be in flight. Its color, depth and timestamp always
@@ -37,6 +37,8 @@ def camera_packets(model: Path, stop: Event, *, serial=None, ip=None, color_only
     """
     if stop.is_set():
         return
+    if desk is not None and (color_only or recording is None):
+        raise ValueError("桌面采样需要 RGB-D 和采样页面")
     if not model.is_file():
         raise FileNotFoundError(model)
     if ip is not None and serial is not None:
@@ -68,13 +70,14 @@ def camera_packets(model: Path, stop: Event, *, serial=None, ip=None, color_only
         height = round(camera.height * width / camera.width)
         last_device_us = last_ms = -1
         packet_id = 0
+        last_desk_ms = -1
         job = observation = None
 
         def detect(view, frame, stamp):
             image = mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(view, cv2.COLOR_BGR2RGB))
             result = detector.detect_for_video(image, stamp)
             hand = _landmarks(result.hand_landmarks, camera, frame.depth_m)
-            return stamp, frame.received_at, frame.host_epoch_s, hand
+            return stamp, frame, len(result.hand_landmarks), hand
 
         while not stop.is_set():
             frame = frames.read()
@@ -112,12 +115,17 @@ def camera_packets(model: Path, stop: Event, *, serial=None, ip=None, color_only
                 continue
             hand_ms = points = palm = wrist = None
             if observation is not None:
-                stamp, arrival, epoch, hand = observation
-                if (0 <= time.monotonic()-arrival <= MAX_FRAME_AGE_S and
+                stamp, source, hands, hand = observation
+                epoch = source.host_epoch_s
+                if (0 <= time.monotonic()-source.received_at <= MAX_FRAME_AGE_S and
                         (epoch is None or abs(time.time()-epoch) <= .20)):
                     hand_ms = stamp
                     points, palm, wrist = hand
+                    if desk is not None and stamp > last_desk_ms:
+                        last_desk_ms = stamp
+                        desk.observe(camera, capture.profile, source, stamp, hands, palm, wrist,
+                                     active=recording(stamp))
             packet_id += 1
             yield {"id": packet_id, "jpg": jpg, "width": width, "height": height, "ms": ms,
                    "hand_ms": hand_ms, "points": points, "palm": palm, "wrist": wrist,
-                   "delay": elapsed * 1000}
+                   "delay": elapsed * 1000, **({"desk": desk.snapshot()} if desk is not None else {})}

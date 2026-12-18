@@ -73,6 +73,52 @@ class StageTests(unittest.TestCase):
             self.assertTrue(live.call_args.args[0].color_only)
         self.assertIn('"colorOnly": true', stage.render(camera=True, color_only=True).decode())
 
+    def test_desk_arguments_are_distinct_from_stage_and_require_depth(self):
+        with patch.object(stage, "live") as live, redirect_stderr(StringIO()):
+            for args in (["--out","desk.json"], ["--desk","--color-only"], ["--desk","--count","0"],
+                         ["--desk","--lift-mm","nan"], ["--desk","--tolerance-mm","inf"],
+                         ["--desk","--lift-mm","30","--tolerance-mm","30"]):
+                with self.subTest(args=args), self.assertRaises(SystemExit):
+                    stage.main(args)
+            live.assert_not_called()
+            self.assertEqual(stage.main(["--desk"]), 0)
+            args = live.call_args.args[0]
+            self.assertTrue(args.camera)
+            self.assertEqual((args.count,args.lift_mm,args.tolerance_mm), (5,50,10))
+
+    def test_desk_can_start_while_motion_lock_is_preserved(self):
+        from threading import Event
+        from bayhack import rs_guard, stage_camera
+
+        collected = Event()
+        def fake_packets(model, stop, *, desk, recording, **kwargs):
+            self.assertFalse(kwargs["color_only"])
+            self.assertFalse(recording(0))
+            desk.log.record({"kind":"table", "synthetic":True})
+            collected.set()
+            yield {"id":1, "ms":100}
+            stop.wait(2)
+
+        def close_browser(*_):
+            self.assertTrue(collected.wait(2))
+            raise KeyboardInterrupt
+
+        with tempfile.TemporaryDirectory() as root, redirect_stdout(StringIO()):
+            latch = Path(root) / "old.inhibit"
+            latch.write_text("joint5 trip")
+            output = Path(root) / "desk.json"
+            with patch.object(rs_guard, "LATCH", latch), patch.object(rs_guard, "Driver") as driver, \
+                    patch.object(stage_camera, "camera_packets", fake_packets), \
+                    patch.object(stage, "show", close_browser):
+                args = ["--desk","--model",__file__,"--out",str(output)]
+                self.assertEqual(stage.main(args),130)
+                self.assertTrue(rs_guard.inhibited())
+                driver.assert_not_called()
+            data = json.loads(output.read_bytes())
+            self.assertFalse(data["handeye_calibration"] or data["robot_motion"] or data["complete"])
+            self.assertEqual(data["events"], [{"kind":"table","synthetic":True}])
+            self.assertEqual(latch.read_text(),"joint5 trip")
+
     @unittest.skipUnless(shutil.which("node"), "optional Node.js tests")
     def test_hand_game(self):
         subprocess.run(["node", str(Path(__file__).with_name("stage_game.cjs"))], check=True, timeout=10)
