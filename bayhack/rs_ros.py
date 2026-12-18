@@ -5,13 +5,19 @@ import os
 import time
 import uuid
 
-from .rs import JOINTS, MOTORS, State, require
+from .rs import JOINTS, MOTORS, TOLERANCE, State, require
 
 DRIVER = "reBotArmController"
 PREFIX = "/rebotarm/"
 TOPICS = {name: PREFIX + (f"joints/{name}" if name != "gripper" else name) + "/state"
           for name in MOTORS}
 STATUS = PREFIX + "arm_status"
+TRAJECTORY_ACTION = PREFIX + "follow_joint_trajectory"
+GRIPPER_ACTION = PREFIX + "gripper/command"
+ACTION_TYPES = {
+    TRAJECTORY_ACTION: "control_msgs/action/FollowJointTrajectory",
+    GRIPPER_ACTION: "control_msgs/action/GripperCommand",
+}
 MAX_AGE = 0.30
 
 
@@ -38,14 +44,14 @@ def build_goal(motion):
         goal.command.position = motion.end[6]
         # Upstream uses max_effort only for reporting stalls, not torque limiting.
         goal.command.max_effort = 1.0
-        return GripperCommand, PREFIX + "gripper/command", goal
+        return GripperCommand, GRIPPER_ACTION, goal
     goal = FollowJointTrajectory.Goal()
     goal.trajectory.joint_names = list(JOINTS)
     point = JointTrajectoryPoint()
     point.positions = list(motion.end[:6])
     point.time_from_start.sec = motion.seconds
     goal.trajectory.points = [point]
-    return FollowJointTrajectory, PREFIX + "follow_joint_trajectory", goal
+    return FollowJointTrajectory, TRAJECTORY_ACTION, goal
 
 
 def verify_result(motion, reply):
@@ -128,9 +134,24 @@ class Driver:
         require(len(sources) == 1 and sources[0].node_name == DRIVER and sources[0].node_namespace == "/",
                 f"反馈或 Action 来源不唯一或非官方节点 {topic}")
 
-    def describe(self):
-        return {"model": "rs", "channel": self.identity(), "motor_order": MOTORS,
-                "units": "rad, rad/s", **asdict(self.state())}
+    def check_actions(self):
+        from rclpy.action.graph import get_action_server_names_and_types_by_node
+
+        def advertised():
+            action_types = dict(get_action_server_names_and_types_by_node(self.node, DRIVER, "/"))
+            return all(action_types.get(name) == [kind] for name, kind in ACTION_TYPES.items())
+
+        self.wait(advertised, 3, "官方 RS 节点没有公布六轴或夹爪 Action，请核对驱动版本及 ROS 域")
+        for endpoint in ACTION_TYPES:
+            self.single_source(endpoint + "/_action/status")
+        return ACTION_TYPES.copy()
+
+    def describe(self, *, check_actions=False):
+        report = {"model": "rs", "channel": self.identity(), "motor_order": MOTORS,
+                  "units": "rad, rad/s"}
+        if check_actions:
+            report["actions"] = self.check_actions()
+        return {**report, **asdict(self.state())}
 
     def fresh_settled(self, codes, target, timeout, monitor=None):
         consecutive = 0
@@ -164,7 +185,7 @@ class Driver:
         self.wait(ready, timeout, "未收到连续三组静止且到位的反馈")
         return self.state()
 
-    def execute(self, channel, codes, motion):
+    def execute(self, channel, codes, motion, *, verify_motion=False):
         from rclpy.action import ActionClient
         from action_msgs.srv import CancelGoal
         from unique_identifier_msgs.msg import UUID
@@ -175,7 +196,12 @@ class Driver:
         self.wait(lambda: client.server_is_ready() and cancel.service_is_ready(), 3, "动作服务器未就绪")
         self.single_source(endpoint + "/_action/status")
         self.state().check_start(motion, codes)
-        self.fresh_settled(codes, motion.start, 1).check_start(motion, codes)
+        initial = self.fresh_settled(codes, motion.start, 1)
+        initial.check_start(motion, codes)
+        if verify_motion:
+            require(any(a != b and abs(actual - b) > tol
+                        for a, b, actual, tol in zip(motion.start, motion.end, initial.positions, TOLERANCE)),
+                    "实测起点已在目标轴的到位容差内，无法验证动作。请核对示教点与当前姿态")
         goal_id = UUID(uuid=list(uuid.uuid4().bytes))
         result = None
 
@@ -196,7 +222,10 @@ class Driver:
             self.wait(result.done, (motion.seconds or 5) + 2, "动作结果超时", watch)
             verify_result(motion, result.result())
             final = self.fresh_settled(codes, motion.end, 2, watch)
-            return {"skill": motion.name, "verified": True, "final_rad": final.positions}
+            report = {"skill": motion.name, "verified": True, "final_rad": final.positions}
+            if verify_motion:
+                report["start_rad"] = initial.positions
+            return report
         except BaseException:
             if (handle is None or handle.accepted) and (result is None or not result.done()):
                 # Even if the goal acknowledgement was lost, never cancel other clients' goals.

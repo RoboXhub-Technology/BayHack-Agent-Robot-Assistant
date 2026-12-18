@@ -102,18 +102,19 @@ python3 -m bayhack bench --sample --target "红色方块" --runs 20 > runs/8b-q4
 使用 [Seeed 官方 RS 机械模型](https://github.com/Seeed-Projects/reBot-DevArm)和[官方 ROS 2 控制器](https://github.com/Seeed-Projects/reBotArmController_ROS2)。适用 **RobStride 六轴、原装电动夹爪、SocketCAN**。以下命令无须启动 ROS 或接入机械臂。
 
 ```bash
-python3 -m bayhack.rs preview --example
+bash scripts/test_rs_arm.sh
+bash scripts/test_rs_gripper.sh open
 python3 -m unittest discover -s tests -p 'test_rs*.py' -v
 ```
 
 | 操作 | 入口与边界 |
 | --- | --- |
 | 智能体使用 | 指定 [skills/rebot-b601-rs/SKILL.md](skills/rebot-b601-rs/SKILL.md)。支持 Skill 的客户端可按其加载方式引入。Qwen 推理服务不会自动加载文档或获得 ROS 权限 |
-| 看已有驱动状态 | `python3 -m bayhack.rs status` 仅查询，不启动或关闭驱动 |
+| 看已有驱动状态 | `bash scripts/test_rs_status.sh` 读取七路反馈，核对两个 ROS 2 Action 和 SocketCAN |
 | 看本机示教动作 | `python3 -m bayhack.rs preview` 读取 `~/.config/bayhack/b601-rs.json`，缺少工位时拒绝 |
-| 单步控制 | 由现场操作员确认后发送一次六轴轨迹或一次夹爪动作。模型输出和模拟计划不能直接执行 |
+| 空载单步测试 | `test_rs_arm.sh` 支持观察位和退回，`test_rs_gripper.sh` 支持微开和微闭。用 `--preview` 检查本机示教值，现场操作员确认后用 `--execute` 测到位 |
 
-**真机使用前阅读[现场手册](skills/rebot-b601-rs/references/operator.md)**。上游驱动启动会使能，退出可能自动回位。参考配置仅供离线预览，现场须独立示教并确认限位、路径、工区、急停和夹爪。当前仅做过离线测试，未验收真实硬件。
+上游驱动启动会使能，退出可能自动回位。参考配置仅供离线预览，现场须独立示教并确认限位、路径、工区、急停和夹爪。按现场手册加载 ROS 2 环境并核对每段的起止状态。当前已完成离线测试，真机待现场验收。[B601-RS 现场手册](skills/rebot-b601-rs/references/operator.md#5-运行机械臂测试脚本)
 
 ## 开发和回归
 

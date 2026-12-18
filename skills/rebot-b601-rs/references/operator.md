@@ -7,7 +7,10 @@
 从 BayHack 仓库根目录运行，Python 3.10+，离线预览不依赖 ROS、OpenCV 或模型。
 
 ```bash
-python3 -m bayhack.rs preview --example
+bash scripts/test_rs_arm.sh inspect_pose
+bash scripts/test_rs_arm.sh retreat
+bash scripts/test_rs_gripper.sh open
+bash scripts/test_rs_gripper.sh close
 python3 -m unittest discover -s tests -p 'test_rs*.py' -v
 ```
 
@@ -87,15 +90,36 @@ python3 -m bayhack.rs status
 
 本项目的空载调试限值为单段每轴位移 ≤ 0.30 rad，时长 2 至 30 秒，平均指令速度 ≤ 0.10 rad/s，单次夹爪电机变化 ≤ 0.5 rad。它们是应用约束，不能代替实际速度、扭矩和碰撞保护。上游夹爪的 `max_effort` 参与堵转判定，未提供可靠的限力或调速保证。不能拿这条命令做带载夹取或人手交接。
 
-## 5. 每次只执行一个已批准动作
+## 5. 运行机械臂测试脚本
 
-先看 `python3 -m bayhack.rs preview`，核对工位和起止位置。现场操作员确认后才可以单独运行以下示例，必须已登记同名动作。
+测试使用已启动的官方控制器。在 Jetson 上打开另一个终端，进入 BayHack 仓库根目录，加载与控制器相同的 ROS 环境和域。以下命令使用第 3 节的示例路径和域。
 
 ```bash
-python3 -m bayhack.rs execute inspect_pose
+source /opt/ros/humble/setup.bash
+source ~/rebotarm_ros2/install/setup.bash
+export ROS_LOCALHOST_ONLY=1
+export ROS_DOMAIN_ID=42
+bash scripts/test_rs_status.sh
 ```
 
-检查终端中打印的命令，在 15 秒内由人手输一次性确认码。程序再次核对驱动、起点、静止状态和传感器数据。操作期间不得修改工位文件或启动第二个客户端。等待结果并在现场核对。实际位置对六轴容差为 0.025 rad，夹爪为 0.08 rad，静止速度绝对值 ≤ 0.05 rad/s。连续三组新反馈、IDLE、无错误及动作结果全部通过才返回 `verified: true`。这仅证明程序观察到到位。
+状态脚本读取 `arm_status` 和七路电机反馈，核对官方节点公布的六轴轨迹与夹爪 Action，然后显示该驱动实际使用的 SocketCAN 通道和统计。开始运动测试前，确认 `enabled`、`active` 为 `true`，`state` 为 `IDLE`，`errors` 为空，CAN 速率为 1 Mbps 且总线没有报错。
+
+先对下表所选的动作运行 `--preview`，核对本机示教起点、终点和时长。以观察位为例。
+
+```bash
+bash scripts/test_rs_arm.sh inspect_pose --preview
+```
+
+确认当前姿态符合起点并清空工作区后，逐条执行所需动作。每条只发送一个 Goal，按终端提示手输一次性确认码。完成并核对下一段的示教起点后再执行下一条。
+
+| 动作 | 命令 | 官方接口 |
+| --- | --- | --- |
+| 到观察位 | `bash scripts/test_rs_arm.sh inspect_pose --execute` | `/rebotarm/follow_joint_trajectory` |
+| 微开夹爪 | `bash scripts/test_rs_gripper.sh open --execute` | `/rebotarm/gripper/command` |
+| 微闭夹爪 | `bash scripts/test_rs_gripper.sh close --execute` | `/rebotarm/gripper/command` |
+| 退回示教位 | `bash scripts/test_rs_arm.sh retreat --execute` | `/rebotarm/follow_joint_trajectory` |
+
+程序再次核对驱动、起点、静止状态和传感器数据。操作期间不得修改工位文件或启动第二个控制客户端。六轴到位容差为 0.025 rad，夹爪为 0.08 rad，静止速度绝对值 ≤ 0.05 rad/s。测试要求至少一个计划移动的轴在开始时处于到位容差之外。连续三组新反馈、IDLE、无错误及 Action 结果全部通过后，打印 `verified: true`、`start_rad` 和 `final_rad`，供现场对比实测起止角度。真实位移和人员安全仍由现场核对。
 
 - 若机器未到起点，按厂商流程处理，不用临时改写点位或任意回零绕过检查。
 - 若发现异常运动，按现场急停流程处置。反馈超过 300 ms、越出检查区间、状态异常或请求超时会终止本次流程。未完成的动作尝试按唯一目标 ID 取消。取消可能失败，且夹爪目标可能持续有效。禁止自动重试。

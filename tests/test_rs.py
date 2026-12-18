@@ -10,7 +10,7 @@ from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
 
 from bayhack import rs
-from bayhack.rs_ros import Driver, build_goal, snapshot, verify_result
+from bayhack.rs_ros import ACTION_TYPES, Driver, build_goal, snapshot, verify_result
 
 
 def fixture():
@@ -32,6 +32,14 @@ class ConfigTests(unittest.TestCase):
             rs.parse_site(raw)
         with patch("bayhack.rs_ros.Driver", side_effect=AssertionError), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(rs.main(["preview", "--example"]), 0)
+
+    def test_preview_selects_only_requested_action(self):
+        output = io.StringIO()
+        with patch("bayhack.rs_ros.Driver", side_effect=AssertionError), contextlib.redirect_stdout(output):
+            self.assertEqual(rs.main(["preview", "--example", "--skill", "retreat"]), 0)
+        report = json.loads(output.getvalue())
+        self.assertTrue(report["example"])
+        self.assertEqual([action["skill"] for action in report["motions"]], ["retreat"])
 
     def test_invalid_site(self):
         for key, value in [("model", "B601-DM"), ("commissioned", 1), ("channel", "ttyACM0"),
@@ -182,14 +190,38 @@ class TransportTests(unittest.TestCase):
         self.driver.state = lambda: state(move.start)
         result = NS(status=4, result=NS(error_code=0, error_string=""))
         self.handle.get_result_async.return_value = completed(result)
-        report = self.driver.execute(self.channel, self.codes, move)
+        report = self.driver.execute(self.channel, self.codes, move, verify_motion=True)
         self.assertTrue(report["verified"])
+        self.assertEqual(report["start_rad"], move.start)
+        self.assertEqual(report["final_rad"], move.end)
         self.assertEqual(self.driver.fresh_settled.call_count, 2)
         traj = self.action.send_goal_async.call_args.args[0].trajectory
         self.assertEqual(traj.joint_names, list(rs.JOINTS))
         self.assertEqual(traj.points[0].positions, list(move.end[:6]))
         self.assertEqual(traj.points[0].time_from_start.sec, 4)
         self.cancel.call_async.assert_not_called()
+
+    def test_test_motion_refuses_when_target_already_within_tolerance(self):
+        start = self.moves["inspect_pose"].start
+        move = rs.Motion("inspect_pose", start, (start[0] + 0.01, *start[1:]), 4)
+        self.driver.state = lambda: state(start)
+        with self.assertRaisesRegex(ValueError, "无法验证动作"):
+            self.driver.execute(self.channel, self.codes, move, verify_motion=True)
+        self.action.send_goal_async.assert_not_called()
+
+    def test_read_only_status_requires_both_official_actions(self):
+        response = [(name, [kind]) for name, kind in ACTION_TYPES.items()]
+        graph = Mock(return_value=response)
+        with patch.dict(sys.modules, {"rclpy.action.graph": NS(get_action_server_names_and_types_by_node=graph)}):
+            self.driver.wait = lambda ready, seconds, failure: rs.require(ready(), failure)
+            self.driver.state = lambda: state(self.moves["inspect_pose"].start)
+            self.assertEqual(self.driver.describe(check_actions=True)["actions"], ACTION_TYPES)
+            graph.assert_called_once_with(self.driver.node, "reBotArmController", "/")
+            self.assertEqual(self.driver.single_source.call_count, 2)
+            graph.return_value = response[:1]
+            with self.assertRaisesRegex(ValueError, "没有公布"):
+                self.driver.describe(check_actions=True)
+        self.action.send_goal_async.assert_not_called()
 
     def test_gripper_units(self):
         motion = self.moves["open_gripper"]

@@ -138,7 +138,7 @@ def dispatch(args):
     if args.command == "status":
         from .rs_ros import Driver
         with Driver() as driver:
-            return driver.describe()
+            return driver.describe(check_actions=args.check_actions)
     example = getattr(args, "example", False)
     path = EXAMPLE if example else SITE
     with path.open(encoding="utf-8") as file:
@@ -148,24 +148,31 @@ def dispatch(args):
             fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
         channel, codes, motions = parse_site(file.read(), example=example)
         if args.command == "preview":
+            selected = motions.values()
+            if args.skill:
+                require(args.skill in motions, f"未登记动作 {args.skill}")
+                selected = (motions[args.skill],)
             return {"mode": "offline", "example": example, "channel": channel,
-                    "motions": [m.summary() for m in motions.values()]}
+                    "motions": [m.summary() for m in selected]}
         require(not example and args.skill in motions, "动作未在本机工位登记")
         motion = motions[args.skill]
         confirm(motion, channel)
         from .rs_ros import Driver
         with Driver() as driver:
-            return driver.execute(channel, codes, motion)
+            return driver.execute(channel, codes, motion, verify_motion=args.verify_motion)
 
 
 def main(argv=None):
     cli = argparse.ArgumentParser(prog="python3 -m bayhack.rs", allow_abbrev=False)
     sub = cli.add_subparsers(dest="command", required=True)
-    sub.add_parser("status", help="只读已有 ROS 驱动的状态")
+    status = sub.add_parser("status", help="只读已有 ROS 驱动的状态")
+    status.add_argument("--check-actions", action="store_true", help="核对官方节点公布的两个动作接口")
     preview = sub.add_parser("preview", help="离线检查示教动作")
     preview.add_argument("--example", action="store_true", help="仅检查内置示例")
+    preview.add_argument("--skill", choices=AVAILABLE, help="仅显示指定动作")
     run = sub.add_parser("execute", help="操作员确认后执行单个本地示教动作")
     run.add_argument("skill", choices=AVAILABLE)
+    run.add_argument("--verify-motion", action="store_true", help="测试时要求至少一个目标轴的起点在到位容差外")
     args = cli.parse_args(argv)
     try:
         print(json.dumps(dispatch(args), ensure_ascii=False, indent=2, allow_nan=False))
