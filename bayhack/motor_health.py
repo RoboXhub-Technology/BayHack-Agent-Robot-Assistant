@@ -11,6 +11,7 @@ import time
 from .health_stats import MAX_GAP_NS, MIN_CONSECUTIVE, MotorStats, window_criteria
 from .rs import MOTORS, require
 from .rs_can_feedback import PassiveCAN
+from .stillness import MIN_SPAN_NS, analyze_window
 
 
 # Project inhibition thresholds, independent of the drive's own thermal trips.
@@ -35,10 +36,11 @@ class Recorder:
         self.first = [None] * 7
         self.fault = None
         self.series = deque(maxlen=3100)  # 10 Hz, at most ~5 minutes, including post-trigger
-        # Keep a bounded pre-trigger history. Only export the affected axis
-        # after a reversal trip, never use recorded signals for live control.
-        self._recent = deque(maxlen=8192)
-        self._trigger_motor = None
+        # Per-axis buffers prevent a high-rate joint from evicting the
+        # slower gripper. The receive thread only appends frame references.
+        self.traces = [deque(maxlen=4096) for _ in MOTORS]
+        self._trigger = None
+        self.last_hold = None
         self.next_point = start
 
     def trip(self, now, reason):
@@ -77,7 +79,7 @@ class Recorder:
             return
         if axis.latest:
             gap = sample.at-axis.latest.at
-            if gap <= 0:
+            if sample_ns <= axis.latest_ns:
                 self.trip(now, f"{name} CAN 时间未递增")
                 return
             if sample_ns-axis.latest_ns > MAX_GAP_NS:
@@ -87,8 +89,7 @@ class Recorder:
                 self.trip(now, f"{name} 首帧超时")
             self.first[i] = sample.at
         axis.update(sample)
-        if self.fault is None:
-            self._recent.append(sample)
+        self.traces[i].append(sample)
         if sample.faults:
             self.trip(now, f"{name} 电机故障位 {', '.join(sample.faults)}，{sample.temperature:.1f} °C")
         elif sample.mode != 2:
@@ -98,7 +99,7 @@ class Recorder:
         elif sample.temperature >= STOP_C:
             self.trip(now, f"{name} 温度 {sample.temperature:.1f} °C，已达到项目阻断条件（≥ {STOP_C:g} °C）")
         elif self.fault is None and axis.consecutive_vibration >= MIN_CONSECUTIVE:
-            self._trigger_motor = sample.motor_id
+            self._trigger = name, tuple(self.traces[i])
             w = axis.windows(self.start)[-1]
             self.trip(now, f"{name} 连续两个低位移窗口速度频繁换向。末窗 {w['samples']} 帧，"
                       f"超限 {w['fast_fraction']:.1%}，换向 {w['reversals']} 次，"
@@ -120,21 +121,42 @@ class Recorder:
             first is not None and round(axis.latest.at-first, 9) >= WARMUP_S
             for first, axis in zip(self.first, self.axes))
 
+    def recent_holds(self):
+        """Snapshot at least 350 ms per motor, including the left boundary."""
+        windows = {}
+        for name, trace in zip(MOTORS, self.traces):
+            samples = []
+            if trace:
+                edge = round(trace[-1].at*_NS)-MIN_SPAN_NS
+                for f in reversed(trace):
+                    samples.append((f.at, f.position, f.velocity, f.torque))
+                    if round(f.at*_NS) <= edge:
+                        break
+                samples.reverse()
+            windows[name] = samples
+        return windows
+
+    def _trace(self, name, frames):
+        origin = round(self.start*_NS)
+        return {"name": name, "columns": ["t_s", "q_rad", "v_rad_s", "tau_nm", "temp_c"],
+                "samples": [[(round(f.at*_NS)-origin)/_NS, f.position, f.velocity,
+                             f.torque, f.temperature] for f in frames]}
+
     def report(self, now):
         self.record(now)
-        trigger = None
-        if self._trigger_motor is not None:
-            name = MOTORS[self._trigger_motor-1]
-            trigger = {"name": name, "columns": ["t_s", "q_rad", "v_rad_s", "tau_nm", "temp_c"],
-                       "samples": [[f.at-self.start, f.position, f.velocity, f.torque, f.temperature]
-                                   for f in self._recent if f.motor_id == self._trigger_motor]}
+        from .health_replay import analyze_recorded_windows
+        windows = {a.name: a.windows(self.start) for a in self.axes}
+        traces = {name: self._trace(name, frames) for name, frames in zip(MOTORS, self.traces) if frames}
+        for name, trace in traces.items():
+            for window, result in analyze_recorded_windows(name, trace, windows[name]):
+                window["stillness"] = result
         return {"format": "bayhack.motor-health.v1", "channel": self.channel,
                 "started_utc": self.started_utc, "duration_s": round(now-self.start, 6),
                 "synthetic": self.synthetic, "motion_authorized": False, "stop_c": STOP_C,
                 "fault": self.fault, "motors": [a.summary() for a in self.axes],
                 "window_criteria": window_criteria(),
-                "windows": {a.name: a.windows(self.start) for a in self.axes},
-                "reversal_trace": trigger,
+                "windows": windows, "motor_traces": traces, "last_hold": self.last_hold,
+                "reversal_trace": self._trace(*self._trigger) if self._trigger else None,
                 "series": list(self.series)}
 
 
@@ -163,6 +185,7 @@ class HealthGuard:
         self._through = None
         self._lock = threading.Condition()
         self._announced = False
+        self._unconfirmed = None
         self._worker = threading.Thread(target=self._read, name="bayhack-passive-can", daemon=True)
         self.recorder = None
 
@@ -233,10 +256,56 @@ class HealthGuard:
     def ready(self):
         with self._lock:
             self._check()
+            if self._unconfirmed:
+                raise ValueError(self._unconfirmed)
             return self.recorder.ready()
 
     def check(self):
         require(self.ready(), "尚未取得七路连续电机健康反馈")
+
+    def check_hold(self):
+        """Only for a requested hold. Never classify an executing trajectory as drift."""
+        with self._lock:
+            self.check()
+            windows = self.recorder.recent_holds()
+        # Analyze outside the receive lock. Include frames that arrived
+        # during analysis before returning a verdict on this hold.
+        results = {name: analyze_window(rows, name) for name, rows in windows.items()}
+        with self._lock:
+            self.check()
+            for name, trace in zip(MOTORS, self.recorder.traces):
+                samples = windows[name]
+                if results[name]["status"] == "stable" and trace and trace[-1].at != samples[-1][0]:
+                    cutoff = samples[-1][0]
+                    added = []
+                    for f in reversed(trace):
+                        if f.at <= cutoff:
+                            break
+                        added.append((f.at, f.position, f.velocity, f.torque))
+                    samples.extend(reversed(added))
+                    results[name] = analyze_window(samples, name)
+            now = time.monotonic()
+            origin = round(self.recorder.start*_NS)
+            self.recorder.last_hold = {}
+            for name, result in results.items():
+                rows = windows[name]
+                self.recorder.last_hold[name] = {
+                    "samples": len(rows), "stillness": result.copy(),
+                    "peak_rad_s": max((abs(row[2]) for row in rows), default=None),
+                    "start_s": (round(rows[0][0]*_NS)-origin)/_NS if rows else None,
+                    "end_s": (round(rows[-1][0]*_NS)-origin)/_NS if rows else None,
+                }
+                reason = f"{name} 未确认静止，{result['reason']}"
+                if result["status"] == "micro_motion":
+                    # A single ambiguous short window denies this attempt.
+                    # It does not by itself establish a new persistent fault.
+                    self._unconfirmed = self._unconfirmed or reason
+                elif result["status"] != "stable":
+                    self.recorder.trip(now, reason)
+                if rows and round(now*_NS)-round(rows[-1][0]*_NS) > MAX_GAP_NS:
+                    self.recorder.trip(now, f"{name} 静止分析结果过期")
+            self.check()
+        return results
 
     def before_send(self):
         """Process any CAN backlog before dispatch, bounded by the freshness limit."""
@@ -270,22 +339,37 @@ class HealthGuard:
         with self._lock:
             if self._worker.is_alive():
                 r.trip(time.monotonic(), "电机监测线程退出超时")
-            report = r.report(time.monotonic())
         lock_status = "BayHack 已锁定"
         if r.fault:
             try:
                 latch(f"{self.channel} 电机监测中止，{r.fault['reason']}")
             except OSError as exc:
                 lock_status = f"动作锁写入失败（{exc}），请勿执行任何动作"
-        if r.fault or out is not None:
+        # Diagnostic work must never precede or mask the fallback latch.
+        try:
+            with self._lock:
+                report = r.report(time.monotonic())
+        except Exception as exc:
+            if not r.fault:
+                raise
+            raise ValueError(f"电机监测中止，{r.fault['reason']}。{lock_status}。报告分析失败，{exc}") from exc
+        if r.fault or self._unconfirmed or out is not None:
             path = out or new_directory()
             try:
                 save_report(report, path)
                 print(f"电机监测报告已保存到 {path}", file=sys.stderr, flush=True)
+                if r.fault:
+                    for name, rows in report["windows"].items():
+                        flagged = next((w for w in rows if w["consecutive_vibration"] >= MIN_CONSECUTIVE), None)
+                        if flagged and "stillness" in flagged:
+                            print(f"{name} 触发窗口联合分析，{flagged['stillness']['reason']}。",
+                                  file=sys.stderr, flush=True)
             except Exception as exc:
                 if not r.fault:
                     raise
                 print(f"电机故障报告写入失败，{exc}", file=sys.stderr, flush=True)
         if r.fault:
             raise ValueError(f"电机监测中止，{r.fault['reason']}。{lock_status}，控制器仍可能在运行。")
+        if self._unconfirmed:
+            raise ValueError(self._unconfirmed)
         return report

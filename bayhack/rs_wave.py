@@ -55,6 +55,7 @@ def _gesture(driver, channel, motion, camera, view, deadline, bus, port):
     driver.wait(lambda: all(b > a for a, b in zip(before, driver.feedback_stamps())),
                 1, "图窗打开后缺少七路新反馈")
     guard.stationary(driver, reference=motion.start)
+    driver.check_hold()
     last = driver.feedback_stamps()
     next_check = 0.
     moving_until = None
@@ -95,6 +96,7 @@ def _gesture(driver, channel, motion, camera, view, deadline, bus, port):
         nonlocal status_before, moving_until
         # Called by ActionPort after the CAN queue has caught up. Never
         # retain a pending trigger across an invalid frame or a new lock.
+        driver.check_hold()
         verify_start()
         camera.require_match()
         status_before = driver.status
@@ -124,8 +126,11 @@ def _gesture(driver, channel, motion, camera, view, deadline, bus, port):
         port.send(motion, before_send=commit)
         print("已提交一次 J6 动作，请保持隔离。", flush=True)
         driver.wait(port.succeeded, motion.seconds+2, "腕轴动作结果超时", supervise)
-        final = driver.fresh_settled(ENABLED_CODES, motion.end, 2, supervise)
+        driver.fresh_settled(ENABLED_CODES, motion.end, 2, supervise)
         require(driver.status is not status_before, "未收到本次动作后的新 IDLE 状态")
+        final = guard.stationary(driver, reference=motion.end, monitor=supervise)
+        require(final.settled(motion.end), "腕轴静止复核结束时速度或位置异常")
+        driver.check_hold()
         driver.check_sources()
         check_traffic(before_motion, can_sample(channel))
         require(guard.inhibited(), "动作锁丢失")

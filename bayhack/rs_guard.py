@@ -99,7 +99,7 @@ def position_errors(positions, target, label):
             yield f"{name} 位置偏差（实测 - {label}）{delta:+.6f} rad，容差 ±{tolerance:g} rad"
 
 
-def stationary(driver, *, home=False, reference=None, at_zero=False):
+def stationary(driver, *, home=False, reference=None, at_zero=False, monitor=None):
     """Require a full window of fresh, valid readings. Never wait out a fault."""
     window = StationaryPositions(driver.feedback_stamps())
     first = driver.state()
@@ -109,6 +109,8 @@ def stationary(driver, *, home=False, reference=None, at_zero=False):
 
     def ready():
         nonlocal state
+        if monitor is not None:
+            monitor()
         state = driver.state()
         check_idle(state, home=home)
         if not all(abs(a - b) <= tol for a, b, tol in zip(state.positions, initial, TOLERANCE)):
@@ -210,5 +212,6 @@ def unlock_motion(channel):
             driver.start_health(channel)
             stationary(driver)
             driver.check_sources()
+            driver.check_hold()
         LATCH.unlink()
     return {"inhibited": False, "channel": channel, "movement_requested": False}

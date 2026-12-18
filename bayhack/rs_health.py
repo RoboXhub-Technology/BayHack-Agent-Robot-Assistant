@@ -8,7 +8,7 @@ import time
 
 from .motor_health import HealthGuard, POST_S, Recorder, STOP_C, new_directory, save_report
 from .rs import MOTORS, SITE, operator_lock, require
-from .rs_can_feedback import Feedback
+from .rs_can_feedback import Feedback, POSITION_STEP_RAD, TORQUE_SCALE_NM
 
 
 def demo(scenario):
@@ -21,16 +21,19 @@ def demo(scenario):
             high = i == 3 and scenario == "heat"
             temp = 30+i/2 + (.06*t + .15*wave if not high else 2.5*t)
             v = .021*wave
+            # Constant holding load with quantization jitter. Only the
+            # vibration scenario adds a time-varying opposing load.
+            torque = (1.9 if i == 3 else .2) + round(wave)*TORQUE_SCALE_NM[i-1]/32767
             faults = ()
             if i == 3 and t >= 7:
                 if scenario == "vibration":
                     v = .19*math.sin(2*math.pi*4.2*t)
+                    torque -= 2*v
                 elif scenario == "fault":
                     faults = ("overcurrent",)
                 elif scenario == "drop":
                     continue
-            sample = Feedback(i, t, i/10+round(1.3*wave)*.000383, v,
-                              (1.9 if i == 3 else .2)+.08*wave+v*2,
+            sample = Feedback(i, t, i/10+round(1.3*wave)*POSITION_STEP_RAD, v, torque,
                               round(temp, 1), 2, faults)
             recorder.feed(sample, t)
         recorder.tick(t)
@@ -41,7 +44,7 @@ def demo(scenario):
 
 def show(frames, axes, elapsed):
     lines = [f"只收不发   {elapsed:.1f} s   项目阻断温度 {STOP_C:g} °C",
-             "电机      温度°C    °C/min    转矩N·m   速度rad/s    位置rad   疑似振荡窗口"]
+             "电机      温度°C    °C/min    转矩N·m   速度rad/s    位置rad   频繁换向窗口"]
     for name, f, a in zip(MOTORS, frames, axes):
         slope = a["slope_c_min"]
         trend = f"{slope:+8.2f}" if slope is not None else "       —"
@@ -75,6 +78,8 @@ def main(argv=None):
     sub = parser.add_subparsers(dest="command", required=True)
     sim = sub.add_parser("demo", help="离线演示，不打开总线或改变动作锁", allow_abbrev=False)
     sim.add_argument("--scenario", choices=("heat", "vibration", "fault", "drop", "normal"), default="heat")
+    replay = sub.add_parser("review", help="只读复核 health.json 的逐帧窗口，不授权运动", allow_abbrev=False)
+    replay.add_argument("report", type=Path, help="保存的 health.json 文件")
     live = sub.add_parser("watch", help="监听已运行工位，不启动控制器", allow_abbrev=False)
     live.add_argument("--channel", required=True)
     live.add_argument("--seconds", type=int, default=30, choices=range(3, 301), metavar="3-300")
@@ -82,6 +87,10 @@ def main(argv=None):
         command.add_argument("--out", type=Path, help="保存 JSON 与 HTML 的新目录")
     args = parser.parse_args(argv)
     try:
+        if args.command == "review":
+            from .health_replay import review
+            print(review(args.report))
+            return 0
         out = args.out or new_directory()
         require(not out.exists() and not out.is_symlink(), f"目录已存在，请另取名称 {out}")
         require(not out.resolve().is_relative_to(SITE.parent.resolve()), "不能将报告写入工位配置目录")
@@ -101,7 +110,10 @@ def main(argv=None):
         print("已退出监测。官方控制器可能仍在运行。", file=sys.stderr)
         return 130
     except Exception as exc:
-        print(f"监测中止，{exc}", file=sys.stderr)
+        if args.command == "review":
+            print(f"离线复核失败，{exc}。不授权运动，不改变动作锁。", file=sys.stderr)
+        else:
+            print(f"监测中止，{exc}", file=sys.stderr)
         return 1
 
 

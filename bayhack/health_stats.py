@@ -18,8 +18,8 @@ from .rs_guard import STILL_SPAN_RAD
 _NS = 1_000_000_000
 _MIN_WINDOW_NS = _NS
 MAX_GAP_NS = 100_000_000
-_FAST_DENOMINATOR = 5  # At least one in five. Compare integer counts.
-_MIN_REVERSALS = 6
+FAST_DENOMINATOR = 5  # At least one in five. Compare integer counts.
+MIN_REVERSALS = 6
 _WINDOW_HISTORY = 8
 MIN_CONSECUTIVE = 2
 
@@ -28,8 +28,8 @@ def window_criteria():
     """Include the actual diagnostic limits with the recorded evidence."""
     return {
         "min_duration_s": _MIN_WINDOW_NS / _NS, "max_gap_s": MAX_GAP_NS / _NS,
-        "speed_abs_gt_rad_s": SETTLED_SPEED_RAD_S, "fast_fraction_min": 1 / _FAST_DENOMINATOR,
-        "reversals_min": _MIN_REVERSALS, "consecutive_min": MIN_CONSECUTIVE,
+        "speed_abs_gt_rad_s": SETTLED_SPEED_RAD_S, "fast_fraction_min": 1 / FAST_DENOMINATOR,
+        "reversals_min": MIN_REVERSALS, "consecutive_min": MIN_CONSECUTIVE,
         "span_limit_rad": dict(zip(MOTORS, STILL_SPAN_RAD)), "max_per_motor": _WINDOW_HISTORY,
     }
 
@@ -115,8 +115,8 @@ class MotorStats:
             return
         span = self._high - self._low
         still = span <= self._span_limit
-        suspect = (still and self._fast * _FAST_DENOMINATOR >= self._samples
-                   and self._reversals >= _MIN_REVERSALS)
+        suspect = (still and self._fast * FAST_DENOMINATOR >= self._samples
+                   and self._reversals >= MIN_REVERSALS)
         self.still_windows += int(still)
         self.vibration_windows += int(suspect)
         self.consecutive_vibration = self.consecutive_vibration + 1 if suspect else 0

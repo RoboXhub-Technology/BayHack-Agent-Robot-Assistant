@@ -212,6 +212,33 @@ class WaveTests(unittest.TestCase):
         self.assertTrue(rs_guard.inhibited())
         self.cancel.call_async.assert_not_called()
 
+    def test_hold_rejected_before_gesture_never_arms_camera(self):
+        self.health.check_hold.side_effect = ValueError("joint1 未确认静止")
+        with self.assertRaisesRegex(ValueError, "joint1 未确认静止"):
+            self.run_wave()
+        self.assertIsNone(self.camera.cue)
+        self.assertIsNone(self.goal)
+        self.health.before_send.assert_not_called()
+        self.health.close.assert_called_once()
+
+    def test_hold_rejected_after_can_drain_never_dispatches(self):
+        self.health.check_hold.side_effect = [None, ValueError("joint3 转矩变化")]
+        with self.assertRaisesRegex(ValueError, "joint3 转矩变化"):
+            self.run_wave()
+        self.health.before_send.assert_called()
+        self.assertIsNone(self.goal)
+        self.cancel.call_async.assert_not_called()
+        self.assertTrue(rs_guard.inhibited())
+
+    def test_hold_rejected_after_successful_action_keeps_inhibition(self):
+        self.health.check_hold.side_effect = [None, None, ValueError("joint6 未确认静止")]
+        with self.assertRaisesRegex(ValueError, "joint6 未确认静止"):
+            self.run_wave()
+        self.assertTrue(self.reply.done())
+        self.assertGreaterEqual(self.ms - self.sent, 4350)
+        self.cancel.call_async.assert_not_called()
+        self.assertTrue(rs_guard.inhibited())
+
     def test_slow_marker_write_expires_cue(self):
         create = rs_guard.latch
         def slow(reason):

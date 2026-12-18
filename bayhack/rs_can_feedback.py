@@ -41,6 +41,8 @@ _REPORT_BITS = {
     16: "phase_a_overcurrent",
 }
 _P_MAX = c_float(4 * math.pi).value
+POSITION_STEP_RAD = _P_MAX / 0x7FFF
+TORQUE_SCALE_NM = (36.,) * 3 + (14.,) * 4
 
 
 def _scaled(raw, limit):
@@ -84,7 +86,7 @@ def decode(can_id: int, data: bytes, at: float) -> Feedback | None:
     bits = (can_id >> 16) & 63
     faults = tuple(name for i, name in enumerate(_FAULT_BITS) if bits & (1 << i)) if bits else ()
     pos, vel, torque, temp = struct.unpack(">4H", data)
-    vmax, tmax = (50., 36.) if motor <= 3 else (33., 14.)
+    vmax, tmax = (50. if motor <= 3 else 33.), TORQUE_SCALE_NM[motor-1]
     return Feedback(motor, at, _scaled(pos, _P_MAX), _scaled(vel, vmax),
                     _scaled(torque, tmax), temp / 10., mode, faults)
 

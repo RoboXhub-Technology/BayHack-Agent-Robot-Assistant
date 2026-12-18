@@ -133,6 +133,10 @@ class Driver:
         require(self.health is not None, "缺少电机健康监测")
         self.health.before_send()
 
+    def check_hold(self):
+        require(self.health is not None, "缺少七路原频反馈，无法验证静止")
+        self.health.check_hold()
+
     def finish_health(self):
         if self.health is not None:
             guard, self.health = self.health, None

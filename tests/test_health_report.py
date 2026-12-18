@@ -58,6 +58,24 @@ class HealthReportTests(unittest.TestCase):
         self.assertEqual(self.check_page(), script)
         self.assertIn("仅凭抽样曲线无法还原换向次数", script)
 
+    def test_optional_stillness_does_not_replace_original_samples_or_enable_motion(self):
+        self.report = demo("vibration")
+        for rows in self.report["windows"].values():
+            for row in rows:
+                row.pop("stillness", None)
+        old_script = self.check_page()
+        latest = self.report["windows"]["joint3"][-1]
+        latest["stillness"] = dict(status="insufficient", filtered_peak_rad_s=None,
+                                   span_rad=latest["span_rad"], torque_span_nm=.064,
+                                   torque_shift_nm=None, reason="样本不足</script><img src=x>")
+        self.assertEqual(self.check_page(), old_script)
+        self.assertTrue(latest["suspect"])
+        self.assertFalse(self.report["motion_authorized"])
+        page = render_report(self.report)
+        for label in ("原始峰速", "滤波后峰速", "位置极差", "原始转矩极差", "滤波转矩极差", "判定依据",
+                      "静止分析不授权运动，也不会解除动作锁"):
+            self.assertIn(label, page)
+
     def test_nonfinite_data_is_rejected(self):
         self.report["motors"][0]["max_c"] = float("nan")
         with self.assertRaises(ValueError):

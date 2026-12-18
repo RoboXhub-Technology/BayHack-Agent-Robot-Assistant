@@ -174,6 +174,7 @@ class CaptureGuardTests(unittest.TestCase):
             self.state = replace(self.state, enabled=True)
             result = rs_guard.unlock_motion("can2")
             self.assertFalse(result["movement_requested"])
+        self.driver.check_hold.assert_called_once_with()
         self.assertFalse(rs_guard.inhibited())
 
     def test_motor_health_failure_does_not_replace_or_release_inhibition(self):
@@ -187,6 +188,20 @@ class CaptureGuardTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "joint3 过温"):
                 rs_guard.unlock_motion("can2")
         self.driver.start_health.assert_called_once_with("can2")
+        self.assertEqual(self.marker.read_bytes(), original)
+
+    def test_confirmed_unlock_requires_can_hold_even_with_stable_ros_positions(self):
+        rs_guard.latch("prior motor fault")
+        original = self.marker.read_bytes()
+        self.driver.check_hold.side_effect = ValueError("joint1 未确认静止")
+        with patch.object(sys.stdin, "isatty", return_value=True), \
+                patch.object(sys.stderr, "isatty", return_value=True), \
+                patch.object(rs_guard.secrets, "token_hex", return_value="abc"), \
+                patch("builtins.input", return_value="CHECK-abc"):
+            with self.assertRaisesRegex(ValueError, "joint1 未确认静止"):
+                rs_guard.unlock_motion("can2")
+        self.driver.start_health.assert_called_once_with("can2")
+        self.driver.check_sources.assert_called_once_with()
         self.assertEqual(self.marker.read_bytes(), original)
 
 

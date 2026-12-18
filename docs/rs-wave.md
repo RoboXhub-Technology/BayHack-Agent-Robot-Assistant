@@ -14,6 +14,8 @@
 bash scripts/rs_wave.sh unlock
 ```
 
+复检和腕轴动作前后都要通过七路速度、编码器位置和转矩的[联合判定](rs-motor-health.md#用已有记录复核静止判定)。若出现换向告警，可以在停机时用 `python3 -m bayhack.rs_health review 报告目录/health.json` 查看每个窗口的原始值和滤波结果。单次微动提示会中止本次操作。连续换向保护、故障锁和 ROS 速度检查仍独立生效。
+
 **确认已解锁再单独运行真机入口。**
 
 ```bash

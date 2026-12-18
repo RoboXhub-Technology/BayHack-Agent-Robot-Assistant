@@ -33,13 +33,15 @@ class WindowEvidenceTests(unittest.TestCase):
             "fast_fraction_min": .2, "reversals_min": 6, "consecutive_min": 2,
             "span_limit_rad": dict(zip(MOTORS, [.008]*6+[.01])), "max_per_motor": 8,
         })
-        self.assertEqual(report["windows"]["joint1"], [{
+        joint1, = report["windows"]["joint1"]
+        self.assertEqual(joint1.pop("stillness")["status"], "insufficient")
+        self.assertEqual(joint1, {
             "start_s": .04, "end_s": 1.04, "duration_s": 1.,
             "samples": 35, "fast_positive": 4, "fast_negative": 3, "fast_fraction": .2,
             "reversals": 6, "span_rad": .008, "min_c": 29., "max_c": 30.,
             "peak_rad_s": .06, "peak_nm": .45, "still": True, "suspect": True,
             "consecutive_vibration": 1,
-        }])
+        })
 
     def test_400_hz_reversals_trigger_even_if_chart_misses_them(self):
         recorder = Recorder("demo", 0., synthetic=True)
