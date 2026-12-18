@@ -56,8 +56,11 @@ def main(argv=None):
                 session = stack.enter_context(LiveMonitor(ip=args.orbbec_ip, serial=args.orbbec_serial))
             else:
                 session = Session(args.plan, args.fit_count, args.replay)
-            show(session, args)
-        return 0
+            return show(session, args)
+    except KeyboardInterrupt:
+        # Also cover startup and --check, before the GUI installs its handlers.
+        print("标定已中断，已写入的完整样本保留。", file=sys.stderr)
+        return 130
     except ImportError as error:
         print(f"缺少依赖 {error}，图形模式请安装 python3-tk 和相应相机依赖。", file=sys.stderr)
     except (OSError, ValueError, RuntimeError, cv2.error) as error:

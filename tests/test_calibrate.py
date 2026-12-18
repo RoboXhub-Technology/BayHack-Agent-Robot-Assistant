@@ -2,7 +2,9 @@ from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 import json
 from pathlib import Path
+import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -12,6 +14,19 @@ from bayhack.calibration_session import Session
 
 
 class CalibrationCliTests(unittest.TestCase):
+    def test_ctrl_c_before_gui_start_does_not_print_traceback(self):
+        with patch.object(calibrate, "Session", side_effect=KeyboardInterrupt), redirect_stderr(StringIO()) as err:
+            self.assertEqual(calibrate.main(["--check"]), 130)
+        self.assertIn("已中断", err.getvalue())
+
+    def test_interrupted_camera_preview_releases_monitor_once(self):
+        ui = SimpleNamespace(show=lambda session, args: 130)
+        with patch.dict(sys.modules, {"bayhack.calibration_ui": ui}), \
+                patch("bayhack.calibration_live.LiveMonitor") as monitor:
+            self.assertEqual(calibrate.main(["--camera"]), 130)
+            monitor.return_value.__enter__.assert_called_once()
+            monitor.return_value.__exit__.assert_called_once()
+
     def test_modes_are_exclusive_and_never_accept_control_options(self):
         for args in (["--camera", "--check"], ["--camera", "--plan", str(EXAMPLE)],
                      ["--camera", "--fit-count", "12"], ["--replay", "file"],
