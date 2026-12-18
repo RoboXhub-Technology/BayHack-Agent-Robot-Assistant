@@ -112,8 +112,18 @@ class HomeTests(unittest.TestCase):
 
     def test_preview_never_calls_service(self):
         self.assertEqual(rs_home.run_home("can2")["mode"], "preview")
+        self.driver.start_health.assert_called_once_with("can2")
         self.confirm.assert_not_called()
         self.client.call_async.assert_not_called()
+
+    def test_health_fault_after_confirmation_blocks_trigger_and_keeps_lock(self):
+        self.driver.check_health.side_effect = ValueError("过温")
+        with redirect_stderr(StringIO()), self.assertRaisesRegex(ValueError, "过温"):
+            rs_home.run_home("can2", execute=True)
+        self.assertEqual(self.driver.start_health.call_count, 2)
+        self.client.call_async.assert_not_called()
+        self.latch.assert_called()
+        self.marker.unlink.assert_not_called()
 
     def test_preview_lists_all_excess_speeds_even_with_stable_positions(self):
         self.feedback = replace(self.feedback, velocities=(.05, -.213629, .140387, -.05, 0., 0., -.051))

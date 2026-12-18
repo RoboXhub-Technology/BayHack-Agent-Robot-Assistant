@@ -176,6 +176,19 @@ class CaptureGuardTests(unittest.TestCase):
             self.assertFalse(result["movement_requested"])
         self.assertFalse(rs_guard.inhibited())
 
+    def test_motor_health_failure_does_not_replace_or_release_inhibition(self):
+        rs_guard.lock_motion()
+        original = self.marker.read_bytes()
+        self.driver.start_health.side_effect = ValueError("joint3 过温")
+        with patch.object(sys.stdin, "isatty", return_value=True), \
+                patch.object(sys.stderr, "isatty", return_value=True), \
+                patch.object(rs_guard.secrets, "token_hex", return_value="abc"), \
+                patch("builtins.input", return_value="CHECK-abc"):
+            with self.assertRaisesRegex(ValueError, "joint3 过温"):
+                rs_guard.unlock_motion("can2")
+        self.driver.start_health.assert_called_once_with("can2")
+        self.assertEqual(self.marker.read_bytes(), original)
+
 
 class StationaryPositionsTests(unittest.TestCase):
     def test_all_seven_must_refresh_after_transition_and_discard(self):

@@ -6,6 +6,8 @@
 
 ## 1. 离线演练
 
+有异常发热或异响时请保持停机。可先查看[电机健康监测与故障记录](rs-motor-health.md)中的离线演示。真机预检和执行都会自动监听七路 RobStride 反馈，先确认至少 2.2 秒的连续数据，发生监测故障时中止并保留动作锁。无需另开独立监测。
+
 ```bash
 cd ~/ws/BayHack-Agent-Robot-Assistant
 source .runtime/hand-venv/bin/activate

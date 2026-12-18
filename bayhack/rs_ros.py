@@ -2,6 +2,7 @@
 from dataclasses import asdict
 import math
 import os
+import sys
 import time
 import uuid
 
@@ -82,6 +83,7 @@ class Driver:
         self.motors = {}
         self.status = None
         self.node = None
+        self.health = None
         self.wait_for_feedback = wait_for_feedback
 
     def __enter__(self):
@@ -104,10 +106,36 @@ class Driver:
             self.__exit__()
             raise
 
-    def __exit__(self, *_):
-        if self.node is not None:
-            self.node.destroy_node()
-        self.ros.try_shutdown()
+    def __exit__(self, kind=None, *_):
+        try:
+            self.finish_health()
+        except Exception as exc:
+            if kind is None:
+                raise
+            print(f"电机监测结束时报告异常，{exc}", file=sys.stderr, flush=True)
+        finally:
+            if self.node is not None:
+                self.node.destroy_node()
+            self.ros.try_shutdown()
+
+    def start_health(self, channel):
+        from .motor_health import HealthGuard
+        require(self.health is None, "电机监测已经启动")
+        guard = HealthGuard(channel)
+        guard.start()
+        self.health = guard
+        # Pump ROS throughout the observation interval so cached ROS feedback
+        # does not go stale. Cancellation waits must remain usable after a trip.
+        self.wait(guard.ready, 4., "七路电机健康数据不完整")
+
+    def check_health(self):
+        require(self.health is not None, "缺少电机健康监测")
+        self.health.before_send()
+
+    def finish_health(self):
+        if self.health is not None:
+            guard, self.health = self.health, None
+            guard.close()
 
     def _status(self, msg):
         self.status = msg
@@ -121,6 +149,8 @@ class Driver:
                 monitor()
 
     def state(self):
+        if self.health is not None:
+            self.health.check()
         return snapshot(self.status, self.motors, self.node.get_clock().now().nanoseconds / 1e9)
 
     def feedback_stamps(self):
@@ -227,6 +257,7 @@ class Driver:
         from action_msgs.srv import CancelGoal
         from unique_identifier_msgs.msg import UUID
         require(self.identity() == channel, "控制器 CAN 通道与工位配置不符")
+        self.start_health(channel)
         kind, endpoint, goal = build_goal(motion)
         client = ActionClient(self.node, kind, endpoint)
         cancel = self.node.create_client(CancelGoal, endpoint + "/_action/cancel_goal")
@@ -252,8 +283,9 @@ class Driver:
                 require(min(a, b) - tol <= q <= max(a, b) + tol, "反馈偏离示教区间")
 
         handle = None
+        require_unlocked()
+        self.check_health()
         try:
-            require_unlocked()
             pending = client.send_goal_async(goal, goal_uuid=goal_id)
             self.wait(pending.done, 2, "接收目标超时，执行状态未知", watch)
             handle = pending.result()

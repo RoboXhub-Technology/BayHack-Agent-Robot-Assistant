@@ -125,8 +125,11 @@ python -m bayhack.rs lock
 ```bash
 bash scripts/test_rs_arm.sh
 bash scripts/test_rs_gripper.sh open
+python3 -m bayhack.rs_health demo --scenario heat --out runs/health-heat-01
 python3 -m unittest discover -s tests -p 'test_rs*.py' -v
 ```
+
+打开 `runs/health-heat-01/index.html` 查看 J3 **模拟**升温和七路电机曲线。出现嗡鸣、发热或异常振动时保持停机，勿为采集数据上电。参见[电机健康监测与故障记录](docs/rs-motor-health.md)。真机动作和自动标定会自动检查七路 CAN 反馈，监测异常会锁定后续 BayHack 操作。此功能不能替代硬件急停和防坠。
 
 | 操作 | 入口与边界 |
 | --- | --- |

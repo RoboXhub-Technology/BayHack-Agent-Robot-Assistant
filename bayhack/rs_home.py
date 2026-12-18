@@ -71,6 +71,7 @@ def preflight(driver, channel, *, reference=None, adapter=None):
     from std_srvs.srv import Trigger
 
     check_channel(driver, channel)
+    driver.start_health(channel)
     client = driver.node.create_client(Trigger, HOME)
     driver.wait(client.service_is_ready, 2, f"服务不可用 {HOME}")
     check_service(driver)
@@ -113,6 +114,7 @@ def send_once(driver, client, channel, bus):
             last_check = time.monotonic()
 
     # Trigger is not a cancellable Action. A lost reply must never cause a retry.
+    driver.check_health()
     future = client.call_async(Trigger.Request())
     driver.wait(future.done, 22, "回位请求超时", monitor)
     reply = future.result()

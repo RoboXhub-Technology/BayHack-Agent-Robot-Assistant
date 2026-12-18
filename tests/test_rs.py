@@ -236,6 +236,11 @@ class TransportTests(unittest.TestCase):
         self.addCleanup(modules.stop)
         self.driver = Driver.__new__(Driver)
         self.driver.node = Mock()
+        self.driver.health = None
+        health = patch("bayhack.motor_health.HealthGuard")
+        self.health = health.start().return_value
+        self.addCleanup(health.stop)
+        self.health.ready.return_value = True
         self.driver.node.create_client.return_value = self.cancel
         self.driver.identity = Mock(return_value=self.channel)
         self.driver.single_source = Mock()
@@ -248,6 +253,8 @@ class TransportTests(unittest.TestCase):
         self.handle.get_result_async.return_value = completed(result)
         report = self.driver.execute(self.channel, self.codes, move, verify_motion=True)
         self.assertTrue(report["verified"])
+        self.health.start.assert_called_once()
+        self.health.before_send.assert_called_once()
         self.assertEqual(report["start_rad"], move.start)
         self.assertEqual(report["final_rad"], move.end)
         self.assertEqual(self.driver.fresh_settled.call_count, 2)
@@ -256,6 +263,26 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(traj.points[0].positions, list(move.end[:6]))
         self.assertEqual(traj.points[0].time_from_start.sec, 4)
         self.cancel.call_async.assert_not_called()
+
+    def test_health_failure_before_dispatch_neither_sends_nor_cancels(self):
+        move = self.moves["inspect_pose"]
+        self.driver.state = lambda: state(move.start)
+        self.health.before_send.side_effect = ValueError("joint3 过温")
+        with self.assertRaisesRegex(ValueError, "joint3 过温"):
+            self.driver.execute(self.channel, self.codes, move)
+        self.action.send_goal_async.assert_not_called()
+        self.cancel.call_async.assert_not_called()
+
+    def test_motor_fault_during_action_still_allows_cancel(self):
+        move = self.moves["inspect_pose"]
+        self.driver.ros = Mock()
+        self.driver.state = Mock(side_effect=[state(move.start), ValueError("joint3 过温")])
+        self.handle.get_result_async.return_value = NS(done=lambda: False)
+        with self.assertRaisesRegex(ValueError, "joint3 过温"):
+            self.driver.execute(self.channel, self.codes, move)
+        self.cancel.call_async.assert_called_once()
+        self.assertIs(self.cancel.call_async.call_args.args[0].goal_info.goal_id,
+                      self.action.send_goal_async.call_args.kwargs["goal_uuid"])
 
     def test_test_motion_refuses_when_target_already_within_tolerance(self):
         start = self.moves["inspect_pose"].start

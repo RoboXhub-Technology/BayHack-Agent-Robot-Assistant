@@ -126,6 +126,7 @@ class CaptureMonitor:
     def __init__(self, driver, channel):
         self.driver, self.channel = driver, channel
         check_channel(driver, channel)
+        driver.start_health(channel)
         initial = driver.state()
         check_idle(initial)
         self.opening = initial.positions[6]
@@ -205,6 +206,7 @@ def unlock_motion(channel):
         require(input() == token and time.monotonic() - started <= 15, "未确认现场复检")
         with Driver() as driver:
             check_channel(driver, channel)
+            driver.start_health(channel)
             stationary(driver)
             driver.check_sources()
         LATCH.unlink()

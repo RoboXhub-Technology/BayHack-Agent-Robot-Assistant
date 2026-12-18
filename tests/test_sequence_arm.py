@@ -210,6 +210,34 @@ class SequenceArmTests(unittest.TestCase):
         self.assertFalse(rs_guard.inhibited())
         self.assertFalse(self.sent)
 
+    def test_health_failure_before_first_action_does_not_send_or_cancel(self):
+        with self.assertRaisesRegex(ValueError, "过温"), self.running():
+            self.driver.start_health.assert_called_once_with("can2")
+            def trip(*_):
+                self.driver.check_health.side_effect = ValueError("joint3 过温")
+            self.driver.single_source.side_effect = trip
+            self.robot.send_next(1)
+        self.assertFalse(self.sent)
+        self.assertFalse(self.canceled)
+        self.assertTrue(rs_guard.inhibited())
+
+    def test_health_failure_during_motion_cancels_only_existing_goal(self):
+        with self.assertRaisesRegex(ValueError, "过温"), self.running():
+            self.robot.send_next(1)
+            self.driver.state.side_effect = ValueError("joint3 过温")
+            self.tick()
+        self.assert_canceled()
+        self.assertEqual(len(self.sent), 1)
+
+    def test_health_failure_during_final_drain_never_unlocks(self):
+        with self.assertRaisesRegex(ValueError, "终检"), self.running():
+            for index in range(1, len(ROUTE.all_points)):
+                self.advance(index)
+            self.driver.finish_health.side_effect = ValueError("终检")
+            self.robot.finish()
+        self.assertFalse(self.robot.complete)
+        self.assertTrue(rs_guard.inhibited())
+
     def test_approach_requires_true_zero_and_retains_joint_limits(self):
         for positions in ((.01, *ZERO[1:]), (0., -.001, *ZERO[2:]),
                           (*ZERO[:6], -.003), (*ZERO[:6], .081)):

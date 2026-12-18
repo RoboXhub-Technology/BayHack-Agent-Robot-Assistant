@@ -47,6 +47,7 @@ class ActionPort:
         self.driver.single_source(endpoint + "/_action/status")
         client, cancel = self.clients[motion.gripper]
         uid = UUID(uuid=list(uuid.uuid4().bytes))
+        self.driver.check_health()
         self.current = uid, cancel, motion
         self.sent = time.monotonic()
         self.result = None
@@ -155,6 +156,7 @@ class SequenceArm:
         guard.require_unlocked()
         d = self.driver
         guard.check_channel(d, self.route.channel)
+        d.start_health(self.route.channel)
         d.check_actions()
         self.bus = can_sample(self.route.channel)
         if self.sample_start:
@@ -182,6 +184,7 @@ class SequenceArm:
         require(not self.active and self.ready and self.index == 0, "首点未停稳或本轮已启动")
         require(self.port is not None and self.port.available(), "动作和取消接口未就绪")
         guard.require_unlocked()
+        self.driver.check_health()
         if self.sample_start:
             state = self.driver.state()
             guard.check_idle(state)
@@ -200,6 +203,7 @@ class SequenceArm:
                 and self.ready and self.holding and self.port.current is None,
                 "展开未确认到达首采点、尚未停稳或本轮已开始采样")
         require(guard.inhibited(), "采样锁丢失")
+        self.driver.check_health()
         require(self.port.available(), "动作或取消接口已离线")
         state = self.driver.state()
         guard.check_idle(state)
@@ -319,6 +323,7 @@ class SequenceArm:
         final = guard.stationary(self.driver, home=True, at_zero=True)
         require(final.settled((0.,)*7), "折叠末次反馈尚未停稳")
         self._traffic()
+        self.driver.finish_health()
         self.complete = True
         return final.positions
 
