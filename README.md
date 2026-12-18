@@ -112,6 +112,7 @@ python3 -m unittest discover -s tests -p 'test_rs*.py' -v
 | --- | --- |
 | 智能体使用 | 指定 [skills/rebot-b601-rs/SKILL.md](skills/rebot-b601-rs/SKILL.md)。支持 Skill 的客户端可按其加载方式引入。Qwen 推理服务不会自动加载文档或获得 ROS 权限 |
 | 看已有驱动状态 | `bash scripts/test_rs_status.sh` 读取七路反馈，核对两个 ROS 2 Action 和 SocketCAN |
+| 排查 PCAN-USB 与七路反馈 | `bash scripts/check_rs_can.sh` 识别实际 CAN 接口，检查收发增量和 ROS。拔插后加 `--recover` 激活 DOWN 接口 |
 | 看本机示教动作 | `python3 -m bayhack.rs preview` 读取 `~/.config/bayhack/b601-rs.json`，缺少工位时拒绝 |
 | 空载单步测试 | `test_rs_arm.sh` 支持观察位和退回，`test_rs_gripper.sh` 支持微开和微闭。用 `--preview` 检查本机示教值，现场操作员确认后用 `--execute` 测到位 |
 

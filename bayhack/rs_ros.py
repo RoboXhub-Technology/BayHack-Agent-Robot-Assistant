@@ -66,7 +66,7 @@ def verify_result(motion, reply):
 
 
 class Driver:
-    def __init__(self):
+    def __init__(self, *, wait_for_feedback=True):
         import rclpy
         from rclpy.signals import SignalHandlerOptions
         self.ros = rclpy
@@ -74,6 +74,7 @@ class Driver:
         self.motors = {}
         self.status = None
         self.node = None
+        self.wait_for_feedback = wait_for_feedback
 
     def __enter__(self):
         from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy
@@ -88,7 +89,8 @@ class Driver:
             for name, topic in TOPICS.items():
                 self.node.create_subscription(JointMotorState, topic,
                                               lambda msg, n=name: self.motors.update({n: msg}), sensor)
-            self.wait(lambda: self.status is not None and len(self.motors) == 7, 5, "未收到 RS 七路电机及状态反馈")
+            if self.wait_for_feedback:
+                self.await_feedback()
             return self
         except BaseException:
             self.__exit__()
@@ -113,17 +115,32 @@ class Driver:
     def state(self):
         return snapshot(self.status, self.motors, self.node.get_clock().now().nanoseconds / 1e9)
 
-    def identity(self):
+    def await_feedback(self):
+        try:
+            self.wait(lambda: self.status is not None and len(self.motors) == 7, 5, "未收到 RS 七路电机及状态反馈")
+        except ValueError as error:
+            missing = [topic for name, topic in TOPICS.items() if name not in self.motors]
+            if self.status is None:
+                missing.insert(0, STATUS)
+            raise ValueError(f"{error}。缺少 {'、'.join(missing)}") from error
+
+    def controller_parameters(self):
         from rcl_interfaces.srv import GetParameters
         require(self.node.get_node_names_and_namespaces().count((DRIVER, "/")) == 1,
                 "需要唯一的官方 /reBotArmController 节点")
         client = self.node.create_client(GetParameters, f"/{DRIVER}/get_parameters")
-        self.wait(client.service_is_ready, 2, "控制器参数服务不可用")
-        req = GetParameters.Request()
-        req.names = ["model", "channel", "arm_namespace"]
-        future = client.call_async(req)
-        self.wait(future.done, 2, "读取控制器配置超时")
-        model, channel, namespace = [v.string_value for v in future.result().values]
+        try:
+            self.wait(client.service_is_ready, 2, "控制器参数服务不可用")
+            req = GetParameters.Request()
+            req.names = ["model", "channel", "arm_namespace"]
+            future = client.call_async(req)
+            self.wait(future.done, 2, "读取控制器配置超时")
+            return tuple(value.string_value for value in future.result().values)
+        finally:
+            self.node.destroy_client(client)
+
+    def identity(self):
+        model, channel, namespace = self.controller_parameters()
         require(model == "rs" and namespace == "rebotarm", "请现场核对 model:=rs 和 arm_namespace:=rebotarm")
         for topic in [STATUS, *TOPICS.values()]:
             self.single_source(topic)

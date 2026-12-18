@@ -134,6 +134,32 @@ python -m bayhack capture --orbbec-ip 192.168.1.10 --out runs/femto-net.jpg
 
 `rgbd-check` 输出设备名、序列号、实际彩色和深度模式、对齐后有效深度像素比例以及深度中位数（mm）。检查时让桌面和物体落在深度相机视野内。若 RGB 正常而彩深对齐超时，用 Viewer 核对 Color 与 Depth 能否同时出图，再记录相机固件和连接方式。网口压缩彩色流的解码由 SDK 的 PyAV 依赖提供。
 
+## PCAN-USB 与 RS 七路反馈排查
+
+遇到 `未收到 RS 七路电机及状态反馈` 时，在 Jetson 的 BayHack 仓库运行以下只读检查。脚本识别 PEAK PCAN-USB `0c72:000c`，从 `peak_usb` 的绑定关系查找实际 `canN`，测量约一秒的收发增量，再检查所选 ROS 域内的官方控制器、配置通道和反馈 topic。脚本沿用终端的 ROS 域，未设置时使用工位默认的 `42` 和本机通信。
+
+```bash
+bash scripts/check_rs_can.sh
+```
+
+| 检查结果 | 现场操作 |
+| --- | --- |
+| CAN 为 `UP`、`ERROR-ACTIVE`、1 Mbps，且 RX 增长 | 对照 `[ROS]` 检查控制器是否在运行、域设置、`model:=rs`、`channel` 和缺失的 topic。`ERROR-ACTIVE` 是正常 CAN 状态名 |
+| `peak_usb` 尚未注册 | 停机后使用恢复模式加载已安装的内核模块。Jetson 上若只保留了以前编译的文件，用 `--module` 指定它 |
+| USB 未枚举，或驱动已注册但无绑定接口 | 按工位流程停机后重新拔插 PCAN-USB，再运行恢复命令 |
+| CAN 有发送未见接收，或错误计数持续增长 | 核对机械臂供电、CAN-H/CAN-L 和终端电阻。确认软件配置后，可停机重插 PCAN-USB 复查 |
+
+恢复前请按工位流程停机并停止占用 CAN 的程序。Seeed 控制器正常退出可能回位，请先确认回位区净空。恢复模式只激活已识别的 PCAN-USB DOWN 接口并设置 1 Mbps，保留已经 UP 的接口。若接了多只转接器，用 `--channel` 指定实际接口。恢复成功后，按工位流程用脚本报告的 `channel:=canN` 启动官方控制器，再运行只读检查确认 ROS 反馈。
+
+```bash
+bash scripts/check_rs_can.sh --recover
+
+# 当前内核没有已安装的模块时，使用本机已编译且与 uname -r 匹配的模块
+bash scripts/check_rs_can.sh --recover --module /home/nvidia/peak-build.mN6VFjob/peak_usb.ko
+```
+
+模块路径请换成本机实际路径。恢复脚本会核对模块名、当前内核版本和 PCAN-USB 设备别名。需要重建 `5.15.148-tegra` 对应模块时，可参考之前的构建脚本。[peak_usb 构建脚本](https://github.com/RoboXhub-Technology/reBot-Arm-pingpong-gemini336l/blob/12e1b47990a95ba39f7604477e7610ed9faf0a54/tools/build_peak_usb_5_15_148.sh)
+
 ## 可重复的时延与质量对比
 
 1. 固定一张照片、目标、输入长边、功耗模式和散热条件，记录 `git rev-parse HEAD`、`bash scripts/jetson.sh doctor` 与 `python3 -m bayhack health`。记录空载状态和模型加载后内存。

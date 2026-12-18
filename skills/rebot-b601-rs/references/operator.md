@@ -75,6 +75,8 @@ python3 -m bayhack.rs status
 
 `status` 不启动、使能、失能或关闭控制器。需要根命名空间中唯一的 `/reBotArmController`、显式 `rs` 和 `rebotarm` 命名空间。读取 `positions`、`velocities`、`codes`、`enabled`、`active`、`state` 和 `errors`。七路顺序始终为 `joint1 … joint6, gripper`，单位为 rad 和 rad/s。实际状态码的含义按 SDK 与固件核实，不能照抄示例。
 
+PEAK PCAN-USB 工位若找不到接口或七路反馈，先运行 `bash scripts/check_rs_can.sh`。脚本核对 USB 绑定、SocketCAN 收发增量、当前 ROS 域与实际发布者。拔插后，按现场停机流程运行 `bash scripts/check_rs_can.sh --recover` 激活识别出的 DOWN 接口，然后用新的 `channel:=canN` 启动控制器。[PCAN-USB 排查与恢复](../../../docs/debug.md#pcan-usb-与-rs-七路反馈排查)
+
 ## 4. 配置经过示教的工位
 
 只从现场人员维护的 `~/.config/bayhack/b601-rs.json` 读取真机动作。使用 `mkdir -p ~/.config/bayhack` 创建目录，按示例结构重新编写数据，限制写权限。不要把现场文件提交入库。必须先用厂商流程验证零位、静止点、点间插值路径、工装净空、失联停止和每个夹爪动作。检查独立急停和防夹措施。只有现场负责人验收完毕才能把本机 `commissioned` 置为 `true`。该标志是操作约定，无法代替硬件安全联锁。
