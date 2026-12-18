@@ -1,6 +1,8 @@
 """Track two user-seeded tip features and auto-record only stable observations."""
 from collections import deque
+from contextlib import ExitStack
 from dataclasses import dataclass
+import sys
 from uuid import uuid4
 
 import cv2
@@ -9,6 +11,7 @@ import numpy as np
 from .handeye import SCHEMA, save_json
 from .rgbd import RgbdCamera
 from .robot_tf import RobotTF
+from .rs_gravity import GUIDING
 
 WINDOW = "BayHack markerless hand-eye"
 
@@ -109,13 +112,29 @@ def _observe(tips, camera, frame, tf):
                        transform, [list(map(float, p)) for p in tips])
 
 
-def capture_session(path, base_frame, tool_frame, *, ip=None, serial=None):
+def capture_session(path, base_frame, tool_frame, *, ip=None, serial=None, gravity_channel=None):
     if path.exists():
         raise FileExistsError(f"采样文件已存在 {path}，请给本次采样取新文件名")
     tracker, stable = TipTracker(), StableSamples()
     split = "fit"
     last_frame_time = None
-    with RobotTF(base_frame, tool_frame) as tf, RgbdCamera(ip=ip, serial=serial) as camera:
+    with ExitStack() as stack:
+        assist = node = None
+        if gravity_channel is not None:
+            from .rs import operator_lock
+            from .rs_gravity import GravityAssist
+            from .rs_ros import Driver
+
+            stack.enter_context(operator_lock())
+            try:
+                driver = stack.enter_context(Driver())
+                assist = GravityAssist(driver, gravity_channel)
+            except ImportError as error:
+                raise ValueError("请加载 ROS 2 Humble 和 Seeed 工作区，确认可以导入 rclpy、rebotarm_msgs 和 std_srvs") from error
+            node = driver.node
+            stack.callback(assist.report_exit)
+        tf = stack.enter_context(RobotTF(base_frame, tool_frame, node=node))
+        camera = stack.enter_context(RgbdCamera(ip=ip, serial=serial))
         data = {"schema": SCHEMA, "units": "m", "camera": camera.profile, "samples": [],
                 "base_frame": base_frame, "tool_frame": tool_frame, "session_id": uuid4().hex}
         try:
@@ -126,6 +145,8 @@ def capture_session(path, base_frame, tool_frame, *, ip=None, serial=None):
         cv2.setMouseCallback(WINDOW, tracker.click)
         print("依次点两只夹爪尖端内侧的固定纹理点。停稳后自动保存。"
               "T 拟合，V 验证，R 重选，Q 退出。", flush=True)
+        if assist is not None:
+            print("G 进入重力补偿，确认终端报告成功后再移动。手离开机械臂并停稳后按 H 恢复位置保持。", flush=True)
         try:
             while True:
                 frame = camera.read()
@@ -135,7 +156,8 @@ def capture_session(path, base_frame, tool_frame, *, ip=None, serial=None):
                     last_frame_time = frame.received_at
                     tips = tracker.update(frame.bgr)
                     transform = tf.read(frame.host_epoch_s)
-                    observation = _observe(tips, camera.camera, frame, transform)
+                    can_sample = assist is None or assist.ready_to_sample()
+                    observation = _observe(tips, camera.camera, frame, transform) if can_sample else None
                     candidate = stable.update(observation)
                     if candidate and new_pose(candidate.base_from_tool, data["samples"]):
                         data["samples"].append({"split": split, "point_camera_m": candidate.camera_point.tolist(),
@@ -151,16 +173,37 @@ def capture_session(path, base_frame, tool_frame, *, ip=None, serial=None):
                     prompt = "Click both tips" if len(tips) != 2 else "Need valid TF and both depths"
                     if observation:
                         prompt = "Hold still" if candidate is None else "Stable - change pose for next sample"
+                    elif not can_sample:
+                        prompt = "Release arm and press H" if assist.mode == GUIDING else "Check RS hold and feedback"
                     cv2.putText(view, f"{split}  samples {len(data['samples'])}  {prompt}",
                                 (12, 32), cv2.FONT_HERSHEY_SIMPLEX, .65, (40, 220, 245), 2)
                     cv2.putText(view, "T fit | V validation | R reselect | Q quit", (12, 62),
                                 cv2.FONT_HERSHEY_SIMPLEX, .6, (40, 220, 245), 1)
+                    if assist is not None:
+                        cv2.putText(view, "G gravity assist | H position hold", (12, 91),
+                                    cv2.FONT_HERSHEY_SIMPLEX, .6, (40, 220, 245), 1)
                     cv2.imshow(WINDOW, view)
                 else:
                     stable.update(None)
+                    if assist is not None:
+                        tf.read()
                 key = cv2.waitKey(1) & 0xFF
                 if key in (27, ord("q")):
+                    if assist is not None and assist.mode == GUIDING:
+                        print("请让机械臂停稳并把手移开，按 H 恢复位置保持后再退出。", flush=True)
+                        continue
                     break
+                if assist is not None and key in (ord("g"), ord("h")):
+                    stable.update(None)
+                    try:
+                        if key == ord("g"):
+                            assist.start()
+                            print("重力补偿已确认，可以移动机械臂。", flush=True)
+                        else:
+                            assist.hold()
+                            print("位置保持已确认，指尖深度和位姿稳定后自动保存。", flush=True)
+                    except ValueError as error:
+                        print(str(error), file=sys.stderr, flush=True)
                 if key == ord("r"):
                     tracker.tips.clear()
                     stable.window.clear()

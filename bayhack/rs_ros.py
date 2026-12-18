@@ -153,7 +153,7 @@ class Driver:
             report["actions"] = self.check_actions()
         return {**report, **asdict(self.state())}
 
-    def fresh_settled(self, codes, target, timeout, monitor=None):
+    def fresh_settled(self, codes, target, timeout, monitor=None, *, expected_state="IDLE"):
         consecutive = 0
         def stamps():
             return tuple((self.motors[k].header.stamp.sec, self.motors[k].header.stamp.nanosec)
@@ -168,11 +168,11 @@ class Driver:
             if monitor is not None:
                 monitor()
             state = self.state()
-            state.check(codes, moving=monitor is not None)
+            state.check(codes, moving=monitor is not None, expected_state=expected_state)
             current = stamps()
             require(all(a >= b for a, b in zip(current, previous)), "反馈时间戳倒退")
             previous = current
-            if state.state != "IDLE" or not state.settled(target):
+            if state.state != expected_state or not state.settled(target):
                 consecutive = 0
                 last = current
                 return False

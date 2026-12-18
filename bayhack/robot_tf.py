@@ -19,9 +19,11 @@ def transform_matrix(translation, quaternion_xyzw):
 
 
 class RobotTF:
-    def __init__(self, base_frame, tool_frame):
+    def __init__(self, base_frame, tool_frame, *, node=None):
         self.base_frame = base_frame
         self.tool_frame = tool_frame
+        self.node = node
+        self.owns_node = node is None
 
     def __enter__(self):
         try:
@@ -31,19 +33,28 @@ class RobotTF:
         except ImportError as error:
             raise ValueError("请先在当前终端加载 ROS 2 Humble 和 Seeed 工作区") from error
         self.ros, self.time, self.exception = rclpy, Time, TransformException
-        self.ros.init(args=[])
+        if self.owns_node:
+            self.ros.init(args=[])
         try:
-            self.node = self.ros.create_node("bayhack_handeye_tf")
+            if self.owns_node:
+                self.node = self.ros.create_node("bayhack_handeye_tf")
             self.buffer = Buffer()
             self.listener = TransformListener(self.buffer, self.node, spin_thread=False)
             return self
         except BaseException:
-            self.ros.try_shutdown()
+            if self.owns_node:
+                if self.node is not None:
+                    self.node.destroy_node()
+                self.ros.try_shutdown()
             raise
 
     def __exit__(self, *_):
-        self.node.destroy_node()
-        self.ros.try_shutdown()
+        try:
+            self.listener.unregister()
+        finally:
+            if self.owns_node:
+                self.node.destroy_node()
+                self.ros.try_shutdown()
 
     def read(self, host_epoch_s=None):
         for _ in range(8):

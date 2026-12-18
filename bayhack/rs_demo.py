@@ -2,12 +2,9 @@
 from contextlib import nullcontext
 import re
 
+from .rs import ENABLED_CODES as RUN_CODES
 from .rs import LIMITS, MOTORS, Motion, check_gripper_feedback, confirm, operator_lock, pose, require
 from .rs_ros import Driver
-
-# MotorBridge maps RobStride mode_state 2 to ENABLED. See operator.md.
-RUN_CODES = (2,) * len(MOTORS)
-
 
 def plan_demo(name, positions):
     start = pose(list(positions), gripper_feedback_only=True)

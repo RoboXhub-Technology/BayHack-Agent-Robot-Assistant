@@ -1,11 +1,18 @@
 import copy
+from contextlib import redirect_stdout
+from io import StringIO
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
-from bayhack.handeye import rotation_vector, solve, synthetic_data, verify_existing
-from bayhack.handeye_capture import Observation, StableSamples, new_pose
+from bayhack.handeye import read_json, rotation_vector, solve, synthetic_data, verify_existing
+from bayhack.handeye_capture import Observation, StableSamples, capture_session, new_pose
 from bayhack.robot_tf import transform_matrix
+from bayhack.rs_gravity import GUIDING, HOLDING
 
 
 class HandEyeTests(unittest.TestCase):
@@ -106,3 +113,42 @@ class StableSampleTests(unittest.TestCase):
             if (value := stable.update(obs)) is not None:
                 accepted.append(value)
         self.assertTrue(accepted)
+
+
+class HandGuidedCaptureTests(unittest.TestCase):
+    def test_samples_only_after_confirmed_hold_and_quits_after_hold(self):
+        # A long pause while guiding could satisfy the camera stability test alone.
+        keys = [ord("g"), ord("q"), *([-1] * 5), ord("h"), *([-1] * 6), ord("q")]
+        frames = [SimpleNamespace(received_at=i*.08, device_us=i*80_000, host_epoch_s=None,
+                                  bgr=np.zeros((80, 100, 3), dtype=np.uint8), depth_m=None) for i in range(len(keys))]
+        key_stream = iter(keys)
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch("bayhack.rs.operator_lock"), patch("bayhack.rs_ros.Driver"),
+            patch("bayhack.rs_gravity.GravityAssist") as assist_class,
+            patch("bayhack.handeye_capture.RobotTF") as tf_class,
+            patch("bayhack.handeye_capture.RgbdCamera") as camera_class,
+            patch("bayhack.handeye_capture.TipTracker") as tracker_class,
+            patch.multiple("bayhack.handeye_capture.cv2", namedWindow=lambda *_: None,
+                           setMouseCallback=lambda *_: None, imshow=lambda *_: None,
+                           waitKey=lambda _: next(key_stream), destroyWindow=lambda *_: None),
+            redirect_stdout(StringIO()),
+        ):
+            assist = assist_class.return_value
+            assist.mode = HOLDING
+            assist.start.side_effect = lambda: setattr(assist, "mode", GUIDING)
+            assist.hold.side_effect = lambda: setattr(assist, "mode", HOLDING)
+            assist.ready_to_sample.side_effect = lambda: assist.mode == HOLDING
+            tf_class.return_value.__enter__.return_value.read.side_effect = [(i+1, np.eye(4)) for i in range(len(keys))]
+            camera = camera_class.return_value.__enter__.return_value
+            camera.profile = {"synthetic": True}
+            camera.read.side_effect = frames
+            camera.camera.point.return_value = np.array([0., 0., .6])
+            tracker_class.return_value.update.return_value = [(30, 40), (60, 40)]
+            out = Path(folder) / "points.json"
+            capture_session(out, "base_link", "gripper_end", gravity_channel="can2")
+            samples = read_json(out)["samples"]
+            assist.start.assert_called_once()
+            assist.hold.assert_called_once()
+            self.assertEqual(len(samples), 1)
+            self.assertGreater(samples[0]["camera_timestamp_us"], frames[7].device_us)

@@ -130,7 +130,7 @@ python3 -m bayhack.rs demo gripper
 
 ## 7. 手部交互与手眼标定
 
-Gemini 336L 和 Femto Mega 均可用于彩深对齐、双指尖标定采集和 MediaPipe 手掌与腕部预览。用 `python -m bayhack rgbd-check` 先验证单台 USB 相机的彩深输入，网口相机加 `--orbbec-ip`。固定相机外参可用采样文件离线求解，并用新采样快速复验。虚拟交互目标支持像素半径和深度容差。工具读取相机与 ROS TF，真机运动继续使用第 6 节的已验收动作。[Jetson 标定与手部交互步骤](docs/hand-interaction.md)
+Gemini 336L 和 Femto Mega 均可用于彩深对齐、双指尖标定采集和 MediaPipe 手掌与腕部预览。用 `python -m bayhack rgbd-check` 先验证彩深输入。B601-RS 的标定采样可加 `--gravity-assist can2`，由操作员在窗口切换重力补偿和位置保持。固定相机外参可离线求解，再用新采样快速复验。虚拟交互目标支持像素半径和深度容差。[Jetson 标定与手部交互步骤](docs/hand-interaction.md)
 
 ## 开发和回归
 

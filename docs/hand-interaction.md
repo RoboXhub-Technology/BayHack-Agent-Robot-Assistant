@@ -1,10 +1,10 @@
 # Orbbec 手部交互与无标记外参标定
 
-基线为 Jetson AGX Orin、固定在工位外侧的 Gemini 336L 或 Femto Mega、B601-RS 和 ROS 2 Humble。标定与手部交互程序以只读方式获取图像或 TF。手掌匹配结果只推进屏幕里的虚拟目标。
+基线为 Jetson AGX Orin、固定在工位外侧的 Gemini 336L 或 Femto Mega、B601-RS 和 ROS 2 Humble。默认采样只获取图像与 TF。B601-RS 可由现场操作员在采样窗口切换 Seeed 重力补偿和位置保持。手掌匹配结果只推进屏幕里的虚拟目标。
 
 | 入口 | 当前能力 |
 | --- | --- |
-| `python -m bayhack.handeye capture` | 双指尖初次点选后自动跟踪。彩深与 TF 有效、停稳且姿态有变化时自动保存样本 |
+| `python -m bayhack.handeye capture` | 双指尖初次点选后自动跟踪。彩深与 TF 有效、停稳且姿态有变化时自动保存样本。可选 `--gravity-assist can2` 进行手导采样 |
 | `python -m bayhack.handeye solve` | 从配对样本估计 `base_from_camera` 和指尖中点相对 `gripper_end` 的偏移。保留拟合剔除点，并报告独立验证误差 |
 | `python -m bayhack.handeye verify` | 保留已有外参，用新采的点复验当前工位 |
 | `python -m bayhack.hand_view --depth-mm …` | 随机呈现虚拟夹爪，手掌满足像素半径、光学 Z 深度差和持续时间后切换目标 |
@@ -76,6 +76,25 @@ python -m bayhack.handeye solve runs/handeye-points.json --out runs/handeye-cali
 ```
 
 报告列出被排除的拟合行、验证逐点误差、验证 P95 和最大误差。默认用独立验证 P95 ≤ 6 mm、最大 ≤ 10 mm 作为演示前的项目门槛，至少四个独立验证点。拟合点的空间分布和末端朝向也必须提供足够信息。验证通过后仍需实测机械臂到点、RGB-D 延迟和手掌深度抖动。端到端误差来自相机、外参、工具几何和控制等多处。
+
+### 用重力补偿手动换姿态
+
+Seeed 的控制器提供重力补偿启动和停止服务。停止后，B601-RS 按最后读到的关节位置恢复保持。启动的实现会短暂重新使能电机，首次使用前请按 Seeed 流程在空载、固定底座、净空的工位验证补偿和急停，并核对当前夹爪开度、零位和工具配置。切换模式时先让机械臂停稳，把手移开。[Seeed 重力补偿接口](https://github.com/Seeed-Projects/reBotArmController_ROS2/blob/4a2b31b569d7856ea310b90f24f7de82374dbc75/API_zh.md#rebotarmgravity_compensationstart) · [Seeed 官方手动标定说明](https://wiki.seeedstudio.com/cn/rebot_arm_b601_rs_grasping_demo/)
+
+保持此前已启动的 `model:=rs channel:=can2` 控制器。在已加载 ROS 工作区和相机环境的桌面终端中运行。下面以 Femto Mega 网口为例，单台 USB 相机时省略 IP 参数。
+
+```bash
+camera_ip=192.168.1.10  # 换成 Femto Mega 的实际地址
+python -m bayhack.handeye capture --orbbec-ip "$camera_ip" \
+  --gravity-assist can2 --out runs/femto-hand-guided.json
+```
+
+1. 在保持状态下点选两处指尖表面。按小写 **g**，等终端确认进入重力补偿后，再轻推机械臂到目标姿态。拖动期间继续追踪指尖。
+2. 手离开机械臂，停稳后按小写 **h**。待终端确认位置保持，程序继续用原有彩深、TF 和稳定性条件自动保存。若手遮挡造成跟踪丢失，按 **r** 后重新点同两处指尖。
+3. 看到 `fit` 或 `validation` 样本已保存后再按 **g** 去下一点。保持同一夹爪开度，用 **t** 和 **v** 选择拟合点或验证点。
+4. 完成后先按 **h** 确认位置保持，再按 **q** 退出。用 `python -m bayhack.handeye solve runs/femto-hand-guided.json --out runs/femto-hand-guided-calibration.json` 求解。
+
+模式切换需要当前官方驱动、七路正常反馈、静止和一致的夹爪开度。切换请求无响应时，采样暂停并提示现场核查。重力补偿运行在控制器里，采样进程异常退出后可能仍在运行。重新打开采样前，先从同一 ROS 域用 `python -m bayhack.rs status` 核对状态。若确认仍为 `GRAVITY_COMP`，由现场人员在机械臂停稳且手离开后，用 `ros2 service call /rebotarm/gravity_compensation/stop std_srvs/srv/Trigger '{}'` 恢复位置保持。Seeed 的独立 `GravityCompensation` 示例退出时会执行回位和失能，该示例用于独立操作。[官方退出行为](https://github.com/Seeed-Projects/reBotArmController_ROS2/blob/4a2b31b569d7856ea310b90f24f7de82374dbc75/src/rebotarmcontroller/rebotarmcontroller/examples/gravity_compensation.py)
 
 ### 路演前快速复验
 

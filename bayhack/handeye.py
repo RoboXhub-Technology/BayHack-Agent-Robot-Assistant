@@ -6,6 +6,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import tempfile
 
 import numpy as np
@@ -254,10 +255,11 @@ def synthetic_data(seed=10):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
-    capture = sub.add_parser("capture", help="从相机和 TF 只读采样")
+    capture = sub.add_parser("capture", help="从相机和 TF 采样，可选 B601-RS 重力补偿辅助")
     capture.add_argument("--out", type=Path, required=True)
     capture.add_argument("--base-frame", default="base_link")
     capture.add_argument("--tool-frame", default="gripper_end")
+    capture.add_argument("--gravity-assist", metavar="CAN", help="在窗口用 G/H 切换补偿和保持，例如 can2")
     add_orbbec_selection(capture.add_mutually_exclusive_group())
     synthetic = sub.add_parser("synthetic", help="生成可复现的标定测试数据")
     synthetic.add_argument("--out", type=Path, required=True)
@@ -273,8 +275,12 @@ def main(argv=None):
     verify.add_argument("--out", type=Path, required=True)
     args = parser.parse_args(argv)
     if args.command == "capture":
+        if args.gravity_assist is not None and not re.fullmatch(r"can[0-9]+", args.gravity_assist):
+            parser.error("--gravity-assist 需要实际 SocketCAN 名称，例如 can2")
         from .handeye_capture import capture_session
-        capture_session(args.out, args.base_frame, args.tool_frame, ip=args.orbbec_ip, serial=args.orbbec_serial)
+
+        capture_session(args.out, args.base_frame, args.tool_frame, ip=args.orbbec_ip, serial=args.orbbec_serial,
+                        gravity_channel=args.gravity_assist)
     elif args.command == "synthetic":
         save_json(args.out, synthetic_data())
     else:
@@ -295,3 +301,5 @@ if __name__ == "__main__":
         raise SystemExit(main())
     except (ValueError, OSError, KeyError) as error:
         raise SystemExit(str(error)) from error
+    except KeyboardInterrupt:
+        raise SystemExit(130)

@@ -20,6 +20,8 @@ LIMITS = ((-2.8, 2.8), (0, 3.14), (0, 3.14), (-1.57, 1.57),
 SITE = Path.home() / ".config" / "bayhack" / "b601-rs.json"
 EXAMPLE = Path(__file__).resolve().parents[1] / "skills/rebot-b601-rs/references/example.json"
 TOLERANCE = (0.025,) * 6 + (0.08,)
+# MotorBridge maps RobStride mode_state 2 to ENABLED.
+ENABLED_CODES = (2,) * len(MOTORS)
 AVAILABLE = STEPS + ("inspect_pose", "retreat")
 
 
@@ -108,9 +110,9 @@ class State:
     state: str
     errors: tuple
 
-    def check(self, codes, *, moving=False):
+    def check(self, codes, *, moving=False, expected_state="IDLE"):
         require(self.enabled and self.active and not self.errors, "驱动未就绪或报告故障")
-        require(self.state == "IDLE" or (moving and self.state == "TRAJ_RUNNING"),
+        require(self.state == expected_state or (moving and self.state == "TRAJ_RUNNING"),
                 f"控制器状态不允许执行 {self.state}")
         require(self.codes == codes, f"实时电机状态码与工位不一致 {self.codes}")
         # A six-axis trajectory uses the gripper only as observed feedback.
