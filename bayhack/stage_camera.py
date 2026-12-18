@@ -1,0 +1,103 @@
+"""Single-hand camera packets for the stage display, independent of the robot."""
+from base64 import b64encode
+from contextlib import ExitStack
+import math
+from pathlib import Path
+from threading import Event
+import time
+
+
+def _landmarks(hands, camera, depth):
+    if len(hands) != 1 or len(hands[0]) != 21:
+        return None, None, None
+    points = [[float(p.x), float(p.y)] for p in hands[0]]
+    if not all(0 <= value <= 1 for pair in points for value in pair):
+        return None, None, None
+
+    def location(x, y, radius):
+        # Depth is registered to the original color stream, not the JPEG.
+        xy = (x * (camera.width - 1), y * (camera.height - 1))
+        xyz = camera.point(xy, depth, radius=radius) if depth is not None else None
+        z_mm = None
+        if xyz is not None and 0 < xyz[2] < 5:
+            z_mm = round(float(xyz[2]) * 1000, 1)
+        return [x, y, z_mm]
+
+    # Same wrist and four MCP landmarks as hand_view, without TF dependencies.
+    palm = [sum(points[i][axis] for i in (0, 5, 9, 13, 17)) / 5 for axis in (0, 1)]
+    return points, location(*palm, radius=4), location(*points[0], radius=3)
+
+
+def camera_packets(model: Path, stop: Event, *, serial=None, ip=None):
+    """Yield fresh, unmirrored JPEG frames and optional normalized 2D/optical-Z measurements.
+
+    No frame is emitted during a stall. Consumers stopping early should close
+    the generator so the reader thread is joined before the camera closes.
+    """
+    if stop.is_set():
+        return
+    if not model.is_file():
+        raise FileNotFoundError(model)
+    if ip is not None and serial is not None:
+        raise ValueError("网口 IP 和 USB 序列号只能选一种")
+    try:
+        import mediapipe as mp
+        from mediapipe.tasks.python import BaseOptions, vision
+    except ImportError as error:
+        raise ValueError("需要 MediaPipe Tasks，请参照 docs/hand-interaction.md 安装") from error
+    import cv2
+    from .rgbd import LatestRgbdFrames, MAX_FRAME_AGE_S, RgbdCamera
+
+    # Ask for two hands so a second participant invalidates the measurement.
+    options = vision.HandLandmarkerOptions(
+        base_options=BaseOptions(model_asset_path=str(model), delegate=BaseOptions.Delegate.CPU),
+        running_mode=vision.RunningMode.VIDEO, num_hands=2,
+        min_hand_detection_confidence=0.65, min_hand_presence_confidence=0.65,
+        min_tracking_confidence=0.60,
+    )
+    with ExitStack() as stack:
+        detector = stack.enter_context(vision.HandLandmarker.create_from_options(options))
+        if stop.is_set():
+            return
+        capture = stack.enter_context(RgbdCamera(serial=serial, ip=ip))
+        frames = stack.enter_context(LatestRgbdFrames(capture.read))
+        camera = capture.camera
+        width = min(camera.width, 800)
+        height = round(camera.height * width / camera.width)
+        last_device_us = last_ms = -1
+        packet_id = 0
+        while not stop.is_set():
+            frame = frames.read()
+            if stop.is_set():
+                return
+            if (frame is None or not math.isfinite(frame.device_us) or frame.device_us <= last_device_us
+                    or not 0 <= time.monotonic() - frame.received_at <= MAX_FRAME_AGE_S):
+                continue
+            if frame.host_epoch_s is not None and not abs(time.time() - frame.host_epoch_s) <= MAX_FRAME_AGE_S:
+                continue
+            ms = int(frame.received_at * 1000)
+            if ms <= last_ms:
+                continue
+            last_device_us, last_ms = frame.device_us, ms
+            view = frame.bgr
+            if width < camera.width:
+                view = cv2.resize(view, (width, height), interpolation=cv2.INTER_AREA)
+            image = mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(view, cv2.COLOR_BGR2RGB))
+            result = detector.detect_for_video(image, ms)
+            if stop.is_set():
+                return
+            points, palm, wrist = _landmarks(result.hand_landmarks, camera, frame.depth_m)
+            ok, jpeg = cv2.imencode(".jpg", view, [cv2.IMWRITE_JPEG_QUALITY, 82])
+            if not ok:
+                raise ValueError("比赛画面 JPEG 编码失败")
+            jpg = b64encode(jpeg).decode("ascii")
+            elapsed = time.monotonic() - frame.received_at
+            if stop.is_set():
+                return
+            if not 0 <= elapsed <= MAX_FRAME_AGE_S:
+                continue
+            if frame.host_epoch_s is not None and not abs(time.time() - frame.host_epoch_s) <= .20:
+                continue
+            packet_id += 1
+            yield {"id": packet_id, "jpg": jpg, "width": width, "height": height, "ms": ms,
+                   "points": points, "palm": palm, "wrist": wrist, "delay": elapsed * 1000}

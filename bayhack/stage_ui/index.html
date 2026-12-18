@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src @CONNECT@; base-uri 'none'; form-action 'none'">
+<title>BayHack · 手掌与机械臂</title>
+<style>/*STYLE*/</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <svg viewBox="0 0 40 40" aria-hidden="true"><rect width="40" height="40" rx="12" fill="#087868"/><path d="M10 28h10l10-17H20zm1-10 4-7h-5m20 11-4 7h5" fill="#bdffb1"/></svg>
+    BayHack
+  </div>
+  <nav aria-label="演示模式">
+    <button data-mode="auto">自动演示</button><button data-mode="pointer">手动体验</button>
+    <button data-mode="live" hidden>相机实拍</button><button data-mode="replay">标定回放</button>
+  </nav>
+  <button id="full" aria-label="切换全屏" title="全屏 / 退出全屏">
+    <svg viewBox="0 0 24 24"><path d="M4 9V4h5m6 0h5v5M4 15v5h5m6 0h5v-5"/></svg>
+  </button>
+</header>
+<main>
+  <div class="intro">
+    <div><h1 id="title">掌心接力</h1><p id="subtitle"></p></div>
+    <div class="controls">
+      <button id="depth" hidden>深度关闭</button>
+      <button id="save" title="导出本轮命中数据" disabled>
+        <svg viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></svg>导出
+      </button>
+      <button id="reset"><svg viewBox="0 0 24 24"><path d="M4 4v6h6M4 10a8 8 0 1 1 1 7"/></svg>重来</button>
+      <button id="pause">暂停</button>
+    </div>
+  </div>
+  <div class="pair">
+    <section class="dark">
+      <div class="bar"><h2><i></i><span id="source"></span></h2><span id="modeTag"></span></div>
+      <div class="view" id="view"><canvas id="palm" aria-label="手掌目标或仿真双指尖轨迹"></canvas></div>
+      <div class="readings">
+        <div><small id="m1"></small><b id="v1"></b></div>
+        <div><small id="m2"></small><b id="v2"></b></div>
+        <div><small id="m3"></small><b id="v3"></b></div>
+      </div>
+    </section>
+    <section>
+      <div class="bar"><h2>B601-RS <span>虚拟机械臂</span></h2><button id="center" title="恢复默认视角">重置视角</button></div>
+      <div class="view"><canvas id="arm" aria-label="三维虚拟机械臂，可拖动旋转，滚轮缩放"></canvas></div>
+      <div class="readings">
+        <div><small>示教点位</small><b id="pose"></b></div>
+        <div><small>仿真末端 XYZ · mm</small><b id="tcp"></b></div>
+        <div><small>动作</small><b id="motion"></b></div>
+      </div>
+    </section>
+  </div>
+  <section class="timeline">
+    <div class="row"><strong><span id="countLabel">已命中</span> <b id="count">00</b> / 24</strong>
+    <p id="hint" role="status"></p></div>
+    <div id="steps"></div>
+  </section>
+  <footer><span>BayHack &nbsp; / &nbsp; reBot Arm B601-RS</span><span id="note">机械臂全程仿真 · 未连接真机</span></footer>
+</main>
+<script type="application/json" id="config"><!--DATA--></script>
+<!--SCRIPTS-->
+</body></html>

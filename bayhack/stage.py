@@ -1,0 +1,193 @@
+"""Local-only palm interaction with a simulated arm. No robot transport."""
+import argparse
+from contextlib import closing, contextmanager
+from hashlib import sha256
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+import secrets
+import sys
+import threading
+import time
+import webbrowser
+
+from .orbbec import add_orbbec_selection, capture_slot
+
+PACKAGE = Path(__file__).resolve().parent
+UI = PACKAGE / "stage_ui"
+PLAN = PACKAGE.parent / "examples/b601-virtual-teach-24.json"
+MODEL = PACKAGE.parent / ".runtime/hand-models/hand_landmarker.task"
+
+
+def render(camera=False):
+    """Build the same local UI for file:// and the loopback camera preview."""
+    plan = json.loads(PLAN.read_bytes())["points"]
+    replay = json.loads((UI / "simulation.json").read_bytes())
+    digest = sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()
+    if (replay["synthetic"] is not True or replay["plan_sha256"] != digest or
+            len(plan) != len(replay["samples"]) or len(plan) != 24):
+        raise ValueError("仿真回放与 24 点示教文件不匹配")
+    data = json.dumps(dict(plan=plan, replay=replay, camera=camera), allow_nan=False)
+    scripts = [PACKAGE / "teach_ui" / name for name in ("kinematics.js", "mesh.js", "scene.js")]
+    scripts.extend(UI / name for name in ("palm.js", "replay.js", "game.js", "app.js"))
+    content = (UI / "index.html").read_text(encoding="utf-8")
+    return (content.replace("@CONNECT@", "'self'" if camera else "'none'")
+            .replace("/*STYLE*/", (UI / "style.css").read_text(encoding="utf-8"))
+            .replace("<!--DATA-->", data.replace("<", r"\u003c"))
+            .replace("<!--SCRIPTS-->", "\n".join(
+                f"<script>\n{p.read_text(encoding='utf-8')}\n</script>" for p in scripts))).encode("utf-8")
+
+
+class Frames:
+    """One latest packet, never a backlog or an image file."""
+
+    def __init__(self):
+        self.latest = None
+        self.error = None
+        self.stop = threading.Event()
+
+    def collect(self, source):
+        try:
+            with closing(source) as stream:
+                for packet in stream:
+                    if self.stop.is_set():
+                        return
+                    self.latest = (packet["ms"], packet["id"],
+                                   json.dumps(packet, allow_nan=False).encode())
+            if not self.stop.is_set():
+                self.error = "相机流已结束"
+        except Exception as exc:
+            self.error = f"{type(exc).__name__} {exc}"
+
+    def read(self, previous):
+        latest = self.latest
+        if self.error:
+            return 503, json.dumps({"error": self.error}).encode()
+        if latest is None:
+            return 204, b""
+        stamp, frame_id, data = latest
+        if not 0 <= time.monotonic() * 1000 - stamp <= 400:
+            return 204, b""
+        if str(frame_id) == previous:
+            return 204, b""
+        return 200, data
+
+
+@contextmanager
+def preview(frames):
+    page = render(camera=True)
+    root = "/" + secrets.token_urlsafe(24) + "/"
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass  # Keep the temporary path out of access logs.
+
+        def do_GET(self):
+            if self.headers.get("Host") != f"127.0.0.1:{self.server.server_port}":
+                self.send_error(403)
+                return
+            if self.path == root:
+                status, mime, body = 200, "text/html", page
+            elif self.path == root + "frame":
+                status, body = frames.read(self.headers.get("X-Last-Frame"))
+                mime = "application/json"
+            else:
+                self.send_error(404)
+                return
+            self.send_response(status)
+            self.send_header("Content-Type", mime + "; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except (ConnectionError, TimeoutError):
+                pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        server.timeout = .25
+        yield server, f"http://127.0.0.1:{server.server_port}{root}"
+
+
+def show(url, no_open):
+    print(url, flush=True)
+    if not no_open:
+        try:
+            if webbrowser.open(url):
+                return
+        except (OSError, webbrowser.Error):
+            pass
+        print("请在本机浏览器打开上面的地址。", flush=True)
+
+
+def live(args):
+    from .stage_camera import camera_packets
+
+    if not args.model.is_file():
+        raise ValueError(f"缺少 {args.model}，请先运行 bash scripts/jetson.sh hand-setup")
+    frames = Frames()
+    packets = camera_packets(args.model, frames.stop, serial=args.orbbec_serial, ip=args.orbbec_ip)
+    worker = threading.Thread(target=frames.collect, args=(packets,), daemon=True)
+    with capture_slot(), preview(frames) as (server, url):
+        print("相机仅在本机预览，机械臂为仿真。结束后在此终端按 Ctrl+C 释放相机。")
+        worker.start()
+        try:
+            show(url, args.no_open)
+            started = time.monotonic()
+            while not frames.error:
+                server.handle_request()
+                last = started if frames.latest is None else frames.latest[0] / 1000
+                if time.monotonic() - last > (20 if frames.latest is None else 10):
+                    raise ValueError("持续缺少新鲜画面，请检查相机占用、USB 连接和推理负载。"
+                                     "可先用 python3 -m bayhack rgbd-check 排查。")
+            raise ValueError(frames.error)
+        finally:
+            frames.stop.set()
+            worker.join(timeout=4)
+            if worker.is_alive():
+                print("相机线程尚未退出，请确认设备已释放。", file=sys.stderr)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="python -m bayhack.stage", allow_abbrev=False,
+                                     description="比赛演示，机械臂仅仿真。默认生成离线单文件。")
+    parser.add_argument("--camera", action="store_true", help="用本机 Orbbec 和 MediaPipe 识别手掌")
+    parser.add_argument("--model", type=Path, default=MODEL, help="Hand Landmarker 模型")
+    parser.add_argument("--no-open", action="store_true", help="打印地址，不启动浏览器")
+    add_orbbec_selection(parser.add_mutually_exclusive_group())
+    args = parser.parse_args(argv)
+    if not args.camera and (args.orbbec_ip or args.orbbec_serial or args.model != MODEL):
+        parser.error("实拍选项需要 --camera")
+    try:
+        if args.camera:
+            live(args)
+        else:
+            path = PACKAGE.parent / "runs/bayhack-demo.html"
+            path.parent.mkdir(exist_ok=True)
+            data = render()
+            if path.exists() and path.read_bytes() != data:
+                # Preserve modified or older pages when regenerating the demo.
+                path = path.with_name("bayhack-demo-" + sha256(data).hexdigest()[:10] + ".html")
+            if path.exists():
+                if path.read_bytes() != data:
+                    raise ValueError(f"文件已存在且内容不同，请移开 {path}")
+            else:
+                with path.open("xb") as page:
+                    page.write(data)
+            show(path.as_uri(), args.no_open)
+    except KeyboardInterrupt:
+        return 130
+    except (OSError, ValueError, RuntimeError) as error:
+        print(f"演示未启动或已中断，{error}", file=sys.stderr)
+        if args.camera:
+            print("可用 python3 -m bayhack.stage 直接打开离线仿真。", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

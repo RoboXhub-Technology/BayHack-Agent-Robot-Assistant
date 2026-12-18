@@ -6,13 +6,38 @@ from uuid import uuid4
 import cv2
 import numpy as np
 
-from .handeye import SCHEMA, save_json
+from .handeye import MIN_FIT, MIN_VALIDATION, SCHEMA, save_json
 from .handeye_samples import Observation, StableSamples, new_pose
+from .orbbec import capture_slot
 from .rgbd import LatestRgbdFrames, RgbdCamera
 from .robot_tf import RobotTF
 from .sample_feedback import SampleFeedback
 
 WINDOW = "BayHack markerless hand-eye"
+QUICK_TOTAL = MIN_FIT + MIN_VALIDATION
+
+
+def _quick_progress(count):
+    return f"Fit {min(count, MIN_FIT)}/{MIN_FIT}   Validation {max(0, count-MIN_FIT)}/{MIN_VALIDATION}"
+
+
+def _quick_abort(key, shown):
+    if key in (27, ord("q"), ord("Q")):
+        return True
+    if not shown:
+        return False  # The first RGB-D poll can time out before the first imshow().
+    try:
+        return cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1
+    except cv2.error:
+        return True  # Some backends discard the window handle immediately on close.
+
+
+def _close_window(error_type, *_):
+    try:
+        cv2.destroyWindow(WINDOW)
+    except cv2.error:
+        if error_type is None:
+            raise  # On abort, preserve the original error, including Ctrl+C.
 
 
 class TipTracker:
@@ -51,16 +76,21 @@ class TipTracker:
 
 
 def capture_session(path, base_frame, tool_frame, *, ip=None, serial=None, gravity_channel=None,
-                    monitor_channel=None):
+                    monitor_channel=None, quick=False):
     if gravity_channel is not None:
         raise ValueError("--gravity-assist 已停用。官方启动会短暂失能，有坠落风险。")
-    if path.exists():
+    if quick and not monitor_channel:
+        raise ValueError("--quick 需要 --rs-monitor")
+    if path.exists() or path.is_symlink():
         raise FileExistsError(f"采样文件已存在 {path}，请给本次采样取新文件名")
     tracker, stable, feedback = TipTracker(), StableSamples(), SampleFeedback()
     split = "fit"
     last_frame_time = None
     with ExitStack() as stack:
         monitor = node = None
+        if quick:
+            # Detect a local preview before monitored_capture creates its safety latch.
+            stack.enter_context(capture_slot())
         if monitor_channel is not None:
             from .rs_guard import monitored_capture
 
@@ -75,11 +105,16 @@ def capture_session(path, base_frame, tool_frame, *, ip=None, serial=None, gravi
             cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
         except cv2.error as error:
             raise ValueError("现场采样需要支持窗口的 OpenCV，在 Jetson 桌面终端运行") from error
-        stack.callback(cv2.destroyWindow, WINDOW)
+        stack.push(_close_window)
         save_json(path, data)
         cv2.setMouseCallback(WINDOW, tracker.click)
-        print("只读采样。G/H 已停用，不会切换模式或回位。请勿推拉处于位置保持的机械臂。"
-              "依次点两个指尖，T 拟合，V 验证，R 重选，Q 退出。", flush=True)
+        notice = "只读采样。G/H 已停用，不会切换模式或回位。请勿推拉处于位置保持的机械臂。"
+        if quick:
+            print(f"{notice}依次点两个指尖。前 {MIN_FIT} 个姿态拟合，后 {MIN_VALIDATION} 个独立验证。"
+                  "请覆盖不同深度、高度和末端朝向。自动分组，T/V 无效，R 重选。"
+                  "采满后自动结束监测并求解。Q 或 Esc 提前中止会保留动作锁。", flush=True)
+        else:
+            print(notice + "依次点两个指尖，T 拟合，V 验证，R 重选，Q 退出。", flush=True)
         if monitor:
             print("监测中。P 只暂停或恢复记录。换姿态前先暂停，需使用已验收的独立工位流程。", flush=True)
         last_rgbd = last_tf = time.monotonic()
@@ -113,6 +148,8 @@ def capture_session(path, base_frame, tool_frame, *, ip=None, serial=None, gravi
                 candidate, prompt = feedback.evaluate(tips, camera.camera, frame, transform, stable,
                                                       data["samples"], ready=ready)
                 if candidate is not None:
+                    if quick:
+                        split = "fit" if len(data["samples"]) < MIN_FIT else "validation"
                     data["samples"].append({"split": split, "point_camera_m": candidate.camera_point.tolist(),
                                             "base_from_tool": candidate.base_from_tool.tolist(),
                                             "camera_timestamp_us": candidate.camera_stamp_us,
@@ -120,6 +157,13 @@ def capture_session(path, base_frame, tool_frame, *, ip=None, serial=None, gravi
                                             "tips_uv": candidate.tip_pixels})
                     save_json(path, data, replace=True)
                     print(f"{split} 样本 {len(data['samples'])} 已保存", flush=True)
+                    if quick:
+                        count = len(data["samples"])
+                        if count == MIN_FIT:
+                            print("拟合组已满。接下来请用未采过的姿态做独立验证。", flush=True)
+                        next_step = ("正在复检机械臂状态。" if count == QUICK_TOTAL else
+                                     "按 p 暂停，确认 PAUSED 后再通过已验收流程换姿。")
+                        print(f"{_quick_progress(count)}。{next_step}", flush=True)
                     last_notice = now
                 elif monitor and monitor.paused:
                     prompt = "PAUSED - P to recheck"
@@ -129,14 +173,27 @@ def capture_session(path, base_frame, tool_frame, *, ip=None, serial=None, gravi
                 view = frame.bgr.copy()
                 for x, y in tips:
                     cv2.circle(view, (round(x), round(y)), 5, (50, 210, 255), 2)
-                cv2.putText(view, f"{split}  samples {len(data['samples'])}  {prompt}",
+                count = len(data["samples"])
+                progress = _quick_progress(count) if quick else f"{split}  samples {count}"
+                cv2.putText(view, f"{progress}  {prompt}",
                             (12, 32), cv2.FONT_HERSHEY_SIMPLEX, .65, (40, 220, 245), 2)
-                cv2.putText(view, "T fit | V validation | R reselect | Q quit", (12, 62),
+                controls = ("Auto split | R reselect | Q abort" if quick else
+                            "T fit | V validation | R reselect | Q quit")
+                cv2.putText(view, controls, (12, 62),
                             cv2.FONT_HERSHEY_SIMPLEX, .6, (40, 220, 245), 1)
-                cv2.putText(view, "RS monitor | P pause/resume" if monitor else "Read only | G/H disabled",
-                            (12, 91), cv2.FONT_HERSHEY_SIMPLEX, .6, (40, 220, 245), 1)
+                hint = "RS monitor | P pause/resume" if monitor else "Read only | G/H disabled"
+                if quick:
+                    hint = "PAUSED | P after IDLE and still" if monitor.paused else "P to pause before pose change"
+                cv2.putText(view, hint, (12, 91), cv2.FONT_HERSHEY_SIMPLEX, .6, (40, 220, 245), 1)
                 cv2.imshow(WINDOW, view)
             key = cv2.waitKey(1) & 0xFF
+            if quick:
+                # Abort inside monitored_capture so its abnormal-exit latch is retained.
+                if _quick_abort(key, last_frame_time is not None):
+                    raise ValueError(f"快速采样中止，已保存 {len(data['samples'])}/{QUICK_TOTAL}，"
+                                     f"未求解，保留动作锁。样本见 {path}")
+                if len(data["samples"]) == QUICK_TOTAL:
+                    break
             if key in (27, ord("q")):
                 break
             if key in (ord("g"), ord("G"), ord("h"), ord("H")):
@@ -149,7 +206,9 @@ def capture_session(path, base_frame, tool_frame, *, ip=None, serial=None, gravi
                 tracker.tips.clear()
                 feedback.reset()
                 stable.update(None)
-            if key in (ord("t"), ord("v")):
+            if not quick and key in (ord("t"), ord("v")):
                 split = "fit" if key == ord("t") else "validation"
                 stable.update(None)
     print(f"采样保存到 {path}，共 {len(data['samples'])} 个样本")
+    if quick:
+        return data

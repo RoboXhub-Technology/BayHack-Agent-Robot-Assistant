@@ -3,6 +3,7 @@ from contextlib import contextmanager, redirect_stdout
 from fractions import Fraction
 from ipaddress import IPv4Address
 import os
+from pathlib import Path
 import sys
 import time
 
@@ -16,6 +17,25 @@ COLOR_FORMATS = {"MJPG", "RGB", "BGR", "RGBA", "BGRA", "YUYV", "YUY2", "UYVY", "
 def add_orbbec_selection(group):
     group.add_argument("--orbbec-ip", type=IPv4Address, help="Orbbec 网口相机的 IPv4 地址")
     group.add_argument("--orbbec-serial", help="连接多台 USB Orbbec 相机时指定序列号")
+
+
+@contextmanager
+def capture_slot():
+    """Keep the stage preview and quick capture mutually exclusive in this checkout."""
+    path = Path(__file__).resolve().parent.parent / ".runtime" / "stage-camera.lock"
+    path.parent.mkdir(exist_ok=True)
+    with path.open("a") as lock:
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (BlockingIOError, PermissionError) as error:
+            raise ValueError("相机预览或快速采样正在运行。若在演示，请在 stage 终端按 Ctrl+C 释放相机。") from error
+        yield
 
 
 def frame_to_bgr(frame):

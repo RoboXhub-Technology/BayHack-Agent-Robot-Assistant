@@ -252,6 +252,13 @@ def synthetic_data(seed=10):
             "session_id": f"synthetic-{seed}", "camera": {"synthetic": True}, "samples": rows}
 
 
+def _save_report(path, report):
+    save_json(path, report)
+    print(json.dumps({key: report[key] for key in ("fit", "validation", "rejected_fit_rows",
+                                                  "geometry_ok", "validation_passed")}, indent=2))
+    return 0 if report["validation_passed"] else 3
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -261,6 +268,8 @@ def main(argv=None):
     capture.add_argument("--tool-frame", default="gripper_end")
     capture.add_argument("--gravity-assist", metavar="CAN", help=argparse.SUPPRESS)
     capture.add_argument("--rs-monitor", metavar="CAN", help="只读监测 B601-RS，例如 can2，无重力切换")
+    capture.add_argument("--quick", action="store_true",
+                         help=f"须配合 --rs-monitor，采满 {MIN_FIT} 个拟合和 {MIN_VALIDATION} 个验证姿态后自动求解")
     add_orbbec_selection(capture.add_mutually_exclusive_group())
     synthetic = sub.add_parser("synthetic", help="生成可复现的标定测试数据")
     synthetic.add_argument("--out", type=Path, required=True)
@@ -278,12 +287,23 @@ def main(argv=None):
     if args.command == "capture":
         if args.gravity_assist is not None:
             parser.error("--gravity-assist 已停用。官方启动会短暂失能，有坠落风险。请停机检查，勿用旧版重试。")
+        if args.quick and args.rs_monitor is None:
+            parser.error("--quick 需要 --rs-monitor，例如 --rs-monitor can2")
         if args.rs_monitor is not None and not re.fullmatch(r"can[0-9]+", args.rs_monitor):
             parser.error("--rs-monitor 需要实际 SocketCAN 名称，例如 can2")
+        if args.quick:
+            target = args.out.with_name(args.out.stem + "-calibration.json")
+            if target.exists() or target.is_symlink():
+                raise FileExistsError(f"标定报告已存在 {target}，请给本次采样取新文件名")
         from .handeye_capture import capture_session
 
-        capture_session(args.out, args.base_frame, args.tool_frame, ip=args.orbbec_ip, serial=args.orbbec_serial,
-                        monitor_channel=args.rs_monitor)
+        data = capture_session(args.out, args.base_frame, args.tool_frame, ip=args.orbbec_ip,
+                               serial=args.orbbec_serial, monitor_channel=args.rs_monitor, quick=args.quick)
+        if args.quick:
+            # Only solve once the monitor's final checks and teardown have succeeded.
+            result = _save_report(target, solve(data))
+            print(f"标定报告保存到 {target}，独立验证{'通过' if result == 0 else '未通过'}。")
+            return result
     elif args.command == "synthetic":
         save_json(args.out, synthetic_data())
     else:
@@ -292,10 +312,7 @@ def main(argv=None):
         else:
             report = solve(read_json(args.samples), tip_offset_m=args.tip_offset_m,
                            inlier_mm=args.inlier_mm, validation_p95_mm=args.validation_p95_mm)
-        save_json(args.out, report)
-        print(json.dumps({key: report[key] for key in ("fit", "validation", "rejected_fit_rows",
-                                                    "geometry_ok", "validation_passed")}, indent=2))
-        return 0 if report["validation_passed"] else 3
+        return _save_report(args.out, report)
     return 0
 
 

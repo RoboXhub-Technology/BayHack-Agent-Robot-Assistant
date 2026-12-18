@@ -1,0 +1,256 @@
+(() => {
+  "use strict";
+  const $ = id => document.getElementById(id);
+  const {plan, replay, camera} = JSON.parse($("config").textContent);
+  const {Round, radius} = StageGame;
+  const canvas = $("palm"), scene = RSScene.create($("arm"), ()=>{});
+  scene.zoom(1.13);
+  const total = plan.length;
+  const poses = plan.map(p=>RSKinematics.fk(p.q));
+  const mix = (a,b,f) => a.map((v,j)=>v+(b[j]-v)*f);
+  const ease = x => (3-2*x)*x*x;
+  const pad = x => String(x).padStart(2,"0");
+  const mm = n => Number.isFinite(n) ? Math.round(n)+" mm" : "—";
+  const xy = pair => pair ? pair.slice(0,2).map(v=>Math.round(v*100)).join(", ")+" %" : "—";
+  const text = (id,str) => { if ($(id).textContent!==str) $(id).textContent = str; };
+  const bones = [[0,.165],[-.059,.110],[-.10,.066],[-.144,.025],[-.176,-.04],
+    [-.07,-.04],[-.083,-.124],[-.09,-.18],[-.091,-.225],[-.018,-.054],[-.02,-.149],
+    [-.018,-.215],[-.016,-.257],[.037,-.046],[.049,-.129],[.055,-.192],[.058,-.226],
+    [.081,-.025],[.103,-.081],[.117,-.129],[.125,-.158]];
+  const steps = plan.map(p=>{
+    const dot = document.createElement("span");
+    dot.title = p.name;
+    return $("steps").appendChild(dot);
+  });
+  const modes = {
+    auto:["掌心接力","掌心在圆内停留，虚拟机械臂切换到下一个点位。","模拟手掌","AUTO"],
+    pointer:["掌心接力","移动鼠标或按住触屏，将掌心带入圆内并稍作停留。","手动体验","POINTER"],
+    live:["掌心接力","在相机前举起一只手，掌心移到圆内并保持片刻。","相机实拍","RGB-D"],
+    replay:["双指尖标定回放","24 个仿真姿态，前 18 个拟合，后 6 个独立验证。","指尖跟踪","SIM  /  640 × 480"]
+  };
+  const tabs = [...document.querySelectorAll("nav button")];
+  const home = [.32,.58];
+  let mode, round, elapsed, since, index, doneAt, prior, pointer, paused, depth = false;
+  let generation = 0;
+  let latest = null, lastPacket = 0, lastShown = 0, liveError = "", trail = [], aspect = 4/3;
+  let lastPose = null, lastCount = -1;
+  function size() {
+    const w = Math.min($("view").clientWidth,$("view").clientHeight*aspect);
+    canvas.style.width = w+"px";
+    canvas.style.height = w/aspect+"px";
+  }
+  new ResizeObserver(size).observe($("view"));
+  function discardFrame() {
+    generation++;
+    latest = null;
+    lastShown = lastPacket;
+    round.clear();
+  }
+  document.addEventListener("visibilitychange",()=>{if (mode==="live") discardFrame();});
+  function reset(next) {
+    mode = next;
+    paused = false;
+    if (mode!=="live") depth = false;
+    round = new Round(total, depth);
+    trail = [];
+    pointer = home;
+    prior = home;
+    elapsed = since = index = 0;
+    doneAt = null;
+    discardFrame();
+    lastPose = null;
+    lastCount = -1;
+    aspect = 4/3;
+    size();
+    for (const button of tabs) button.setAttribute("aria-pressed",button.dataset.mode===mode);
+    canvas.classList.toggle("manual",mode==="pointer");
+    ["title","subtitle","source","modeTag"].forEach((id,i)=>text(id,modes[mode][i]));
+    const replaying = mode==="replay";
+    const labels = replaying ? ["样本分组","指尖中点深度","残差"] :
+      mode==="live" ? ["掌心位置","掌心深度","手腕深度"] : ["掌心位置","手腕位置","停留进度"];
+    labels.forEach((v,i)=>text("m"+(i+1),v));
+    $("save").hidden = replaying;
+    $("save").disabled = true;
+    $("depth").hidden = mode!=="live";
+    $("depth").setAttribute("aria-pressed",String(depth));
+    text("depth",depth ? "深度 ±40 mm" : "二维模式");
+    text("countLabel",replaying ? "仿真采样" : "已命中");
+    text("pause","暂停");
+    text("note",camera ? "仅虚拟机械臂 · 退出时请在终端按 Ctrl+C 释放相机" :
+      replaying ? "仿真误差仅用于算法演示 · 不代表真机精度" : "机械臂全程仿真 · 未连接真机");
+  }
+  for (const button of tabs) {
+    if (button.dataset.mode==="live") button.hidden = !camera;
+    button.onclick = ()=>reset(button.dataset.mode);
+  }
+  $("reset").onclick = ()=>reset(mode);
+  $("pause").onclick = ()=>{
+    paused = !paused;
+    discardFrame();
+    text("pause",paused?"继续":"暂停");
+    if (paused) text("hint","演示已暂停");
+  };
+  $("depth").onclick = ()=>{ depth=!depth; reset("live"); };
+  $("depth").title = "切换二维与深度判定，重新开始本轮";
+  $("center").onclick = ()=>{scene.setView("iso");scene.zoom(1.13);};
+  $("full").onclick = async ()=>{
+    try {
+      if (document.fullscreenElement) await document.exitFullscreen();
+      else await document.documentElement.requestFullscreen();
+    } catch { text("full","请按 F11"); }
+  };
+  $("save").onclick = ()=>{
+    const records = round.samples.map((s,i)=>({...s,point:plan[i].name,
+      ms:s.ms-round.samples[0].ms}));
+    const data = {format:"bayhack.palm-hits.v1",input:mode,synthetic:mode!=="live",virtual_arm:true,
+      calibration:false,units:"normalized xy, optical z in mm, ms since first hit",
+      reference_z_mm:round.reference, depth_tolerance_mm:depth ? 40 : null, records};
+    const url = URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:"application/json"}));
+    const a = document.createElement("a");
+    a.href=url;
+    a.download="bayhack-"+mode+"-hits.json";
+    a.click();
+    setTimeout(()=>URL.revokeObjectURL(url),2000);
+  };
+  function move(e) {
+    if (mode!=="pointer") return;
+    const rect=canvas.getBoundingClientRect();
+    pointer=[(e.clientX-rect.left)/rect.width,(e.clientY-rect.top)/rect.height];
+  }
+  canvas.onpointermove=move;
+  canvas.onpointerdown=e=>{canvas.setPointerCapture(e.pointerId); move(e);};
+  canvas.onpointerleave=canvas.onpointercancel=()=>{pointer=null;};
+
+  // Poll only the latest local image. Repeated frames never accrue dwell time.
+  async function poll() {
+    if (mode==="live" && !paused && !document.hidden) {
+      const request = generation;
+      const controller = new AbortController();
+      const timer = setTimeout(()=>controller.abort(),1200);
+      try {
+        const start = performance.now();
+        const response = await fetch("frame",{cache:"no-store",signal:controller.signal,
+          headers:{"X-Last-Frame":String(lastPacket)}});
+        if (!response.ok) throw new Error();
+        if (response.status===200) {
+          const packet = await response.json();
+          const image = new Image();
+          image.src="data:image/jpeg;base64,"+packet.jpg;
+          await image.decode();
+          if (generation===request && packet.id>lastPacket && packet.delay+performance.now()-start<400) {
+            lastPacket=packet.id;
+            latest={...packet,image,arrival:start};
+            liveError="";
+          }
+        }
+      } catch {
+        if (generation===request) {
+          latest=null;
+          liveError="相机连接中断，请检查终端。可切换到自动演示。";
+        }
+      } finally {clearTimeout(timer);}
+    }
+    setTimeout(poll,35);
+  }
+
+  function showArm(f) {
+    const pose = !index || f===1 ? poses[index] :
+      RSKinematics.fk(mix(plan[index-1].q,plan[index].q,f));
+    if (lastPose!==pose) {
+      scene.update(pose,{sweep:poses,playing:true,moving:true});
+      lastPose=pose;
+      text("tcp",pose.tcp.map(v=>Math.round(v)).join("  "));
+      text("pose",plan[index].name);
+    }
+    text("motion",f<1 ? "换姿中" : "已到位");
+  }
+  function showCount(count) {
+    if (lastCount===count) return;
+    lastCount=count;
+    text("count",pad(count));
+    steps.forEach((dot,i)=>{dot.className=i<count?"done":i===count?"active":"";});
+    $("save").disabled=!count;
+  }
+  function playback(age, f) {
+    const {samples,fit_count,p95_mm}=replay;
+    const row=samples[index], validation=index>=fit_count;
+    paintReplay(canvas,{samples,index,progress:f,time:elapsed/1000});
+    text("v1",validation?"独立验证":"拟合");
+    text("v2",f===1?mm(row.z):"—");
+    text("v3",f===1?row.error.toFixed(2)+" mm":"—");
+    const count=index+Number(age>=1050);
+    showCount(count);
+    text("hint",count===total?"仿真完成 · 独立验证 P95 "+p95_mm.toFixed(2)+" mm · 即将重播":
+      (validation?"独立验证":"拟合采样")+" · 仿真点位 "+pad(index+1)+" / 24");
+    if (age>=1580 && index<total-1) {index++; since=elapsed;}
+    else if (age>=5400) reset(mode);
+  }
+  function interaction(now,age,f) {
+    let palm=null, wrist=null, points=null, image=null, stamp=elapsed, fresh=true, hint;
+    if (mode==="live") {
+      const packet=latest && now-latest.arrival<400 ? latest : null;
+      if (packet) {
+        if (aspect!==packet.width/packet.height) {aspect=packet.width/packet.height;size();}
+        ({palm,wrist,points,image}=packet);
+        stamp=packet.ms;
+        fresh=lastShown!==packet.id;
+        lastShown=packet.id;
+      } else {
+        fresh=false;
+        round.clear();
+        hint=liveError || "等待新鲜画面，请检查相机和模型。";
+      }
+    } else {
+      palm=mode==="pointer"?pointer:mix(prior,round.target,ease(Math.min(1,age/1620)));
+      if (palm) {
+        points=bones.map(([x,y])=>[palm[0]+x/aspect,palm[1]+y]);
+        wrist=points[0];
+      }
+    }
+    if (fresh && palm) {
+      trail.push(palm);
+      if (trail.length>25) trail.shift();
+    } else if (!palm) trail=[];
+    const hit = fresh && f===1 && round.observe(stamp,palm,wrist,aspect);
+    if (hit && round.completed) doneAt=elapsed;
+    if (hit && !round.completed) {
+      prior=palm;
+      index++;
+      since=elapsed;
+    }
+    const done=round.completed;
+    paintPalm(canvas,{image,points,palm,wrist,target:round.target,radius,progress:round.progress,
+      hit:round.hit,completed:done,virtual:mode!=="live",trail,time:elapsed/1000});
+    text("v1",xy(palm));
+    text("v2",mode==="live"?mm(palm?.[2]):xy(wrist));
+    text("v3",mode==="live"?mm(wrist?.[2]):Math.round((done?1:round.progress)*100)+" %");
+    if (done) hint=mode==="auto"?"24 个目标全部命中 · 即将重播":"本轮完成，可导出命中数据或重来。";
+    else if (!hint && !palm) hint=mode==="live"?"请将一只完整的手放入画面。":"请将指针移入左侧画面。";
+    else if (palm && depth && !Number.isFinite(palm[2])) hint="掌心深度无效，请调整距离或切换到二维模式。";
+    else if (palm && depth && round.reference!==null && Math.abs(palm[2]-round.reference)>40) {
+      hint=(palm[2]>round.reference?"靠近相机":"远离相机")+" · 参考深度 "+mm(round.reference)+" ±40 mm";
+    }
+    if (!hint) hint=round.hit?"保持掌心不动…":f<1?"虚拟机械臂正在换姿":"将掌心移入金色圆环";
+    if (depth && round.reference!==null && !hint.includes("深度")) hint+=" · Z "+mm(round.reference)+" ±40 mm";
+    text("hint",hint);
+    showCount(round.samples.length);
+    if (mode==="auto" && done && elapsed-doneAt>3200) reset(mode);
+  }
+  let previous=0;
+  function draw(now) {
+    requestAnimationFrame(draw);
+    const dt=now-previous;
+    if (dt<30) return;
+    previous=now;
+    if (paused || document.hidden) return;
+    elapsed+=Math.min(100,dt);
+    const age=elapsed-since;
+    const progress=index===0?1:ease(Math.min(1,age/800));
+    showArm(progress);
+    if (mode==="replay") playback(age,progress);
+    else interaction(now,age,progress);
+  }
+  reset(camera?"live":"auto");
+  if (camera) poll();
+  requestAnimationFrame(draw);
+})();
