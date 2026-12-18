@@ -9,6 +9,12 @@
 - [板端排障、离线搬运、跑分方法和真机接入条件](docs/debug.md)
 - [权重版本和 SHA-256](bayhack/models.lock.json)
 
+## B601-RS 离线图形示教器
+
+在仓库根目录运行 `python3 -m bayhack.teach`，浏览器会打开三维示教器。可以调节六个关节和夹爪、保存点位、播放序列并导出 JSON。无桌面时加 `--no-open`，将生成的 `runs/b601-teach.html` 复制到另一台电脑即可打开。
+
+**请保持机械臂停机和动作锁定。** 示教器不连接真机，不启动服务，无需 ROS、CAN、相机、手眼标定或模型权重。[图文操作指南与点位格式](docs/teach.md)
+
 ## 1. 在 Jetson 准备仓库
 
 目标基线为 JetPack 6.2.3、Jetson Linux 36.5.2、Ubuntu 22.04、CUDA 12.6、系统 Python 3.10。已有配套的 JetPack 6.x 环境可先检查。不要在 Jetson 上混装桌面版显卡驱动。首次调试无需机械臂供电。

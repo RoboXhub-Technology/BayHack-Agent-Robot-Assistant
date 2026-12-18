@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; connect-src 'none'; base-uri 'none'; object-src 'none'; form-action 'none'">
+<title>BayHack · B601-RS 离线示教器</title>
+<!--STYLE-->
+</head>
+<body>
+<header>
+  <div class="brand">
+    <svg viewBox="0 0 36 36" width="36" height="36" aria-hidden="true">
+      <rect width="36" height="36" rx="10" fill="#087e75"/>
+      <path d="M8 27h11M12 26l-1-12 9-5 5 8M23 20l-1-3 5-2 2 3" fill="none" stroke="white" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+      <circle cx="11" cy="14" r="3" fill="#087e75" stroke="#fff" stroke-width="2.3"/>
+      <circle cx="20" cy="9" r="2.2" fill="#aaf0ce"/>
+    </svg>
+    <strong>BayHack</strong>
+    <span class="divider"></span>
+    <h1>机械臂示教器</h1>
+    <span class="model">B601-RS</span>
+  </div>
+  <div class="header-actions">
+    <span class="offline" title="仅模拟。无 ROS 或 CAN 连接，无法使能或控制真机。"><i data-icon="shield"></i>离线模拟</span>
+    <button id="help" class="icon" title="操作说明" aria-label="操作说明"><i data-icon="help"></i></button>
+    <span class="divider"></span>
+    <button id="import"><i data-icon="upload"></i>导入<i data-icon="down"></i></button>
+    <button id="export" class="ink"><i data-icon="download"></i>导出点位</button>
+    <input type="file" id="file" accept=".json,application/json" hidden>
+  </div>
+</header>
+<main>
+  <section class="stage panel" aria-label="三维姿态预览">
+    <canvas id="arm" aria-label="B601-RS 三维预览，拖动旋转，滚轮缩放，按住 Shift 拖动平移"></canvas>
+    <div class="views group" aria-label="视角">
+      <button data-view="iso" aria-pressed="true"><i data-icon="cube"></i>立体</button>
+      <button data-view="front">正视</button>
+      <button data-view="side">侧视</button>
+      <button data-view="top">俯视</button>
+    </div>
+    <div class="toolstack">
+      <button class="icon" id="fit" title="恢复默认视角" aria-label="恢复默认视角"><i data-icon="fit"></i></button>
+      <button class="icon" id="zoomIn" title="放大" aria-label="放大"><i data-icon="plus"></i></button>
+      <button class="icon" id="zoomOut" title="缩小" aria-label="缩小"><i data-icon="minus"></i></button>
+      <button class="icon" id="trace" title="显示点位间末端轨迹" aria-label="显示点位间末端轨迹" aria-pressed="false"><i data-icon="path"></i></button>
+    </div>
+    <div id="warning" hidden>模型低于基座平面</div>
+    <div class="xyz" title="gripper_end 相对 base_link 的坐标，不含柔性指尖偏移">
+      <span class="xyz-label"><i data-icon="cross"></i>末端</span>
+      <span><b>X</b><output id="x"></output></span>
+      <span><b>Y</b><output id="y"></output></span>
+      <span><b>Z</b><output id="z"></output></span>
+      <small>mm</small>
+    </div>
+    <div class="gesture"><i data-icon="mouse"></i>拖动旋转 · 滚轮缩放</div>
+  </section>
+  <section class="joint panel">
+    <div class="row heading">
+      <h2><i data-icon="sliders"></i>关节调节</h2>
+      <div id="unit" class="group"><button aria-pressed="true" data-unit="deg">角度 °</button><button data-unit="rad">弧度 rad</button></div>
+    </div>
+    <div class="row stepbar">
+      <span>微调步长</span>
+      <div id="steps"></div>
+      <button id="reset" class="text-btn" title="恢复初始预览姿态，不改变点位"><i data-icon="reset"></i>重置</button>
+    </div>
+    <div id="joints"></div>
+    <div class="save-box">
+      <button id="add" class="primary"><i data-icon="plus"></i>保存当前点位</button>
+      <button id="update" title="用当前姿态更新所选点位" hidden>更新所选</button>
+    </div>
+  </section>
+  <section class="sequence panel">
+    <div class="row heading">
+      <h2><i data-icon="list"></i>点位序列 <span id="count"></span></h2>
+      <span id="example">示例</span>
+      <button class="icon" id="listMenu" title="序列操作" aria-label="序列操作"><i data-icon="more"></i></button>
+      <div class="spacer"></div>
+      <span id="time"></span>
+      <button class="icon" id="loop" aria-pressed="false" title="循环预览" aria-label="循环预览"><i data-icon="loop"></i></button>
+      <button id="stop" class="icon" aria-label="结束预览" title="结束预览" hidden><i data-icon="stop"></i></button>
+      <button id="play"><i data-icon="play"></i>播放预览</button>
+    </div>
+    <div id="points" aria-label="点位列表"></div>
+    <div id="progress" hidden><span></span></div>
+  </section>
+</main>
+<footer><span><i data-icon="info"></i>仅预览运动学姿态，不连接真机，不检测碰撞或验证路径安全。</span><span id="dirty"></span></footer>
+<div id="menu" hidden></div>
+<div id="notice" role="status" hidden></div>
+<dialog id="modal" aria-labelledby="modalTitle">
+  <div class="row"><h2 id="modalTitle"></h2><button class="icon" id="dismiss" aria-label="关闭"><i data-icon="close"></i></button></div>
+  <div id="content"></div>
+  <div id="error" role="alert"></div>
+  <div class="buttons"><button id="cancel">取消</button><button id="ok" class="primary">确定</button></div>
+</dialog>
+<noscript>需要在桌面浏览器中允许本地 JavaScript。</noscript>
+<!--SCRIPTS-->
+</body>
+</html>
