@@ -10,6 +10,7 @@ from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
 
 from bayhack import rs
+from bayhack.rs_demo import plan_demo
 from bayhack.rs_ros import ACTION_TYPES, Driver, build_goal, snapshot, verify_result
 
 
@@ -229,6 +230,28 @@ class TransportTests(unittest.TestCase):
         _, endpoint, goal = build_goal(motion)
         self.assertEqual(endpoint, "/rebotarm/gripper/command")
         self.assertEqual(goal.command.position, 2.3)
+
+    def test_wrist_action_payload_omits_out_of_range_gripper_feedback(self):
+        start = (*self.moves["inspect_pose"].start[:6], -0.45)
+        motion = plan_demo("wrist", start)
+        self.driver.state = lambda: state(start)
+        self.handle.get_result_async.return_value = completed(
+            NS(status=4, result=NS(error_code=0, error_string="")))
+        report = self.driver.execute(self.channel, self.codes, motion, verify_motion=True)
+        self.assertTrue(report["verified"])
+        self.assertEqual(report["final_rad"][6], start[6])
+        target = self.action.send_goal_async.call_args.args[0].trajectory.points[0]
+        self.assertEqual(target.positions, list(motion.end[:6]))
+
+    def test_gripper_motion_cancels_on_out_of_range_feedback(self):
+        arm = self.moves["inspect_pose"].start[:6]
+        motion = rs.Motion("close_gripper", (*arm, 0.3), (*arm, 0.0), None)
+        self.driver.state = Mock(side_effect=[state(motion.start), state((*arm, -0.03))])
+        self.driver.ros = Mock()
+        self.handle.get_result_async.return_value = NS(done=lambda: False)
+        with self.assertRaisesRegex(ValueError, "核对夹爪零位"):
+            self.driver.execute(self.channel, self.codes, motion)
+        self.cancel.call_async.assert_called_once()
 
     def test_wrong_channel_or_duplicate_source(self):
         with self.assertRaises(ValueError):

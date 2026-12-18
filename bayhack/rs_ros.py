@@ -5,7 +5,7 @@ import os
 import time
 import uuid
 
-from .rs import JOINTS, MOTORS, TOLERANCE, State, require
+from .rs import JOINTS, MOTORS, TOLERANCE, State, check_gripper_feedback, require
 
 DRIVER = "reBotArmController"
 PREFIX = "/rebotarm/"
@@ -208,6 +208,8 @@ class Driver:
         def watch():
             state = self.state()
             state.check(codes, moving=not motion.gripper)
+            if motion.gripper:
+                check_gripper_feedback(state.positions[6])
             for q, a, b, tol in zip(state.positions, motion.start, motion.end,
                                     (0.05,) * 6 + (0.12,)):
                 require(min(a, b) - tol <= q <= max(a, b) + tol, "反馈偏离示教区间")

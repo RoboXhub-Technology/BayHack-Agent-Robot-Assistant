@@ -2,7 +2,7 @@
 from contextlib import nullcontext
 import re
 
-from .rs import LIMITS, MOTORS, Motion, confirm, operator_lock, pose, require
+from .rs import LIMITS, MOTORS, Motion, check_gripper_feedback, confirm, operator_lock, pose, require
 from .rs_ros import Driver
 
 # MotorBridge maps RobStride mode_state 2 to ENABLED. See operator.md.
@@ -10,11 +10,12 @@ RUN_CODES = (2,) * len(MOTORS)
 
 
 def plan_demo(name, positions):
-    start = pose(list(positions))
+    start = pose(list(positions), gripper_feedback_only=True)
     end = list(start)
     if name == "wrist":
         index, step, seconds = 5, 0.12, 4
     elif name == "gripper":
+        check_gripper_feedback(start[6])
         index, step, seconds = 6, 0.30, None
     else:
         raise ValueError(f"未知演示 {name}")
@@ -40,12 +41,16 @@ def run_demo(name, channel, *, execute=False):
                     f"官方控制器使用 {actual_channel}，请核对 --channel {channel}")
             state = driver.state()
             state.check(RUN_CODES)
-            stable = driver.fresh_settled(RUN_CODES, state.positions, 1)
-            motion = plan_demo(name, stable.positions)
+            if execute:
+                if name == "gripper":
+                    check_gripper_feedback(state.positions[6])
+                state = driver.fresh_settled(RUN_CODES, state.positions, 1)
+            motion = plan_demo(name, state.positions)
 
         if not execute:
             return {"demo": name, "mode": "preview", "channel": channel, "motor_order": MOTORS,
-                    "codes": stable.codes, **motion.summary()}
+                    "codes": state.codes, "stationary_now": state.settled(state.positions),
+                    "velocities_rad_s": state.velocities, **motion.summary()}
 
         confirm(motion, channel)
         # Collect fresh samples after the operator has had time to confirm.

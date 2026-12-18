@@ -1,4 +1,5 @@
 import contextlib
+from dataclasses import replace
 import io
 import json
 from unittest import TestCase
@@ -47,6 +48,9 @@ class DemoExecutionTests(TestCase):
         self.executor.execute.return_value = {"verified": True}
 
     def test_default_is_read_only(self):
+        wrist_reference = replace(self.state, positions=(*START[:6], -0.45),
+                                  velocities=(0.0, 0.2, 0.0, 0.0, 0.0, 0.0, 0.0))
+        self.reader.state.return_value = wrist_reference
         output = io.StringIO()
         with patch("bayhack.rs_demo.Driver", return_value=contextlib.nullcontext(self.reader)), \
                 patch("bayhack.rs_demo.confirm") as confirm, patch("bayhack.rs_demo.operator_lock") as lock, \
@@ -54,7 +58,10 @@ class DemoExecutionTests(TestCase):
             self.assertEqual(main(["demo", "wrist"]), 0)
         result = json.loads(output.getvalue())
         self.assertEqual(result["mode"], "preview")
-        self.assertEqual(result["start_rad"], list(START))
+        self.assertEqual(result["start_rad"], list(wrist_reference.positions))
+        self.assertEqual(result["end_rad"][-1], -0.45)
+        self.assertFalse(result["stationary_now"])
+        self.reader.fresh_settled.assert_not_called()
         self.reader.execute.assert_not_called()
         confirm.assert_not_called()
         lock.assert_not_called()
@@ -94,4 +101,15 @@ class DemoExecutionTests(TestCase):
             with self.assertRaisesRegex(ValueError, "未确认"):
                 run_demo("wrist", "can2", execute=True)
         driver.assert_called_once()
+        self.reader.execute.assert_not_called()
+
+    def test_gripper_outside_limits_cannot_enter_confirmation(self):
+        self.reader.state.return_value = replace(self.state, positions=(*START[:6], -0.45))
+        with patch("bayhack.rs_demo.Driver", return_value=contextlib.nullcontext(self.reader)), \
+                patch("bayhack.rs_demo.confirm") as confirm, \
+                patch("bayhack.rs_demo.operator_lock", return_value=contextlib.nullcontext()):
+            for execute in (False, True):
+                with self.subTest(execute=execute), self.assertRaisesRegex(ValueError, "核对夹爪零位"):
+                    run_demo("gripper", "can2", execute=execute)
+        confirm.assert_not_called()
         self.reader.execute.assert_not_called()

@@ -137,6 +137,10 @@ bash scripts/test_rs_arm.sh inspect_pose --preview
 
 动作优先沿正方向。接近上限时沿负方向微调，夹爪这时会微闭。预览和执行确认都会显示方向、起点和终点。保持空载并清空运动范围，特别是指尖附近。每条命令独立确认，只发送一次 Action，到位后保持目标姿态。
 
+腕轴轨迹只发送六轴目标。夹爪角度按实际反馈显示，执行期间继续检查夹爪是否保持原位。夹爪动作要求夹爪反馈和目标均处于 RS 配置区间 `[0, 5] rad`。如果夹爪回读越界，先按厂家流程核对夹爪零位和限位配置。
+
+预览中的 `stationary_now` 基于当前一组反馈。为 `false` 时可查看 `velocities_rad_s`。执行前会另外检查连续三组反馈，速度绝对值须 ≤ 0.05 rad/s。
+
 演示要求七路 RobStride 电机状态码为 `2`、控制器处于 `IDLE` 且反馈有效。操作员确认后，程序重新订阅反馈并核对刚才显示的起点。`verified: true` 和 `final_rad` 表示软件收到成功结果与到位反馈。RobStride 状态码描述电机模式，故障码由 MotorBridge 单独维护。[MotorBridge 状态与故障码映射](https://github.com/motorbridge/motorbridge/blob/v0.6.1/motor_abi/src/state_ffi.rs)
 
 ## 接口依据

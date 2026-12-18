@@ -28,12 +28,21 @@ def require(ok, message):
         raise ValueError(message)
 
 
-def pose(values):
+def pose(values, *, gripper_feedback_only=False):
     require(isinstance(values, list) and len(values) == 7, "需要六轴和夹爪电机共七个 rad 值")
     for name, value, (low, high) in zip(MOTORS, values, LIMITS):
+        if name == "gripper" and gripper_feedback_only:
+            require(type(value) in (float, int) and math.isfinite(value), "夹爪反馈无效")
+            continue
         require(type(value) in (float, int) and low <= value <= high,
                 f"{name} 超出范围 [{low}, {high}] 或数值非法")
     return tuple(float(x) for x in values)
+
+
+def check_gripper_feedback(position):
+    low, high = LIMITS[-1]
+    require(low <= position <= high,
+            f"夹爪反馈 {position:.3f} rad 超出配置范围 [{low}, {high}]。请核对夹爪零位与控制器限位")
 
 
 @dataclass(frozen=True)
@@ -104,7 +113,8 @@ class State:
         require(self.state == "IDLE" or (moving and self.state == "TRAJ_RUNNING"),
                 f"控制器状态不允许执行 {self.state}")
         require(self.codes == codes, f"实时电机状态码与工位不一致 {self.codes}")
-        pose(list(self.positions))
+        # A six-axis trajectory uses the gripper only as observed feedback.
+        pose(list(self.positions), gripper_feedback_only=True)
         require(len(self.velocities) == 7 and all(math.isfinite(v) for v in self.velocities),
                 "速度反馈异常")
 
@@ -116,6 +126,7 @@ class State:
         self.check(codes)
         require(self.settled(motion.start), "机械臂未静止或偏离示教起点")
         if motion.gripper:
+            check_gripper_feedback(self.positions[6])
             d = motion.end[6] - self.positions[6]
             require(0 < (d if motion.name == "open_gripper" else -d) <= 0.5,
                     "实测夹爪位移方向或幅度异常")
