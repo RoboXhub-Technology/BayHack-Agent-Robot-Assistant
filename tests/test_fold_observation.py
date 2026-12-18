@@ -69,6 +69,7 @@ class FoldObservationTests(unittest.TestCase):
         self.assertEqual(axes["gripper"]["within_seeed_zero_goal_count"], 11)
         output = obs.format_observation(report)
         self.assertIn("反向", output)
+        self.assertIn("无法单独评估此时的速度", output)
         self.assertIn("不能代替 preflight", output)
 
     def test_observe_both_sides_without_reinterpreting_the_motion_gate(self):
@@ -96,8 +97,89 @@ class FoldObservationTests(unittest.TestCase):
         self.assertEqual(axes["joint3"]["count"], 11)
         self.assertEqual(axes["joint1"]["outside_fold_count"], 1)
         self.assertEqual(axes["joint1"]["peak_abs_velocity_rad_s"], .4)
+        self.assertEqual(axes["joint1"]["velocity_over_limit_count"], 1)
+        self.assertEqual(report["home_feedback"]["fresh_groups"], 10)
         self.assertTrue(axes["joint1"]["span_exceeded"])
         self.assertTrue(report["position_window_still_at_end"])
+
+    def test_joint_counts_separate_gripper_and_speed_on_the_same_group(self):
+        closed = replace(BASE, positions=(*ZERO[:6], -.00115))
+        fast = (0., -.050001, *ZERO[2:])
+        limit = (.05, -.05, *ZERO[2:])
+        # The first four snapshots are still building the position window.
+        states = [BASE]*4 + [closed, replace(closed, velocities=fast), replace(BASE, velocities=fast),
+                             replace(BASE, velocities=limit), closed, replace(closed, velocities=fast), BASE]
+        report = self.observe(self.rows(states))
+        h = report["home_feedback"]
+        self.assertEqual(h["speed_limit_rad_s"], .05)
+        self.assertEqual((h["fresh_groups"], h["position_still_groups"]), (10, 7))
+        self.assertEqual([h[k] for k in ("gripper_only", "speed_only", "both", "neither")], [2, 1, 2, 2])
+        self.assertEqual(h["in_bounds_still_groups"], 0)
+        self.assertEqual(report["axes"]["joint1"]["velocity_over_limit_count"], 0)
+        self.assertEqual(report["axes"]["joint2"]["velocity_over_limit_count"], 3)
+        self.assertIn("两者同组出现 2 组", obs.format_observation(report))
+        self.assertFalse(report["motion_authorized"])
+
+    def test_multiple_fast_motors_count_once_per_group_after_an_in_bounds_window(self):
+        # J3 and J4 are within their joint limits, but outside the unfolded route's start tolerance.
+        state = replace(BASE, positions=(0., 0., .024929, -.113518, 0., 0., .08),
+                        velocities=(.05, -.10, 0., 0., 0., -.05, .050001))
+        report = self.observe(self.rows([state]*11), registered=False)
+        h = report["home_feedback"]
+        self.assertEqual(h["speed_only"], 7)
+        self.assertEqual(h["in_bounds_still_groups"], 6)
+        self.assertEqual(h["speed_over_in_bounds_groups"], 6)
+        self.assertEqual(list(h["speed_over_in_bounds_by_motor"].values()), [0, 6, 0, 0, 0, 0, 6])
+        self.assertEqual(report["axes"]["joint4"]["outside_fold_count"], 11)
+        self.assertIn("joint2 6，gripper 6", obs.format_observation(report))
+        self.assertFalse(report["motion_authorized"])
+
+    def test_partial_out_of_bounds_update_breaks_the_window_without_adding_a_group(self):
+        for axis in (1, 6):
+            with self.subTest(axis=axis):
+                self.now = 0
+                updates = list(self.rows([BASE]*11))
+                stamps = list(updates[5][2])
+                stamps[axis] += 50_000_000
+                positions = list(ZERO)
+                positions[axis] = -.00115
+                partial = replace(BASE, positions=tuple(positions))
+                updates[6:6] = [(.55, partial, tuple(stamps)), (.56, partial, tuple(stamps))]
+                report = self.observe(updates)
+                h = report["home_feedback"]
+                self.assertEqual(h["fresh_groups"], 10)
+                self.assertEqual(h["neither"], 7)
+                # Only t=.5 and t=1.0 have a full, uninterrupted in-range window.
+                self.assertEqual(h["in_bounds_still_groups"], 2)
+                self.assertEqual(h["speed_over_in_bounds_groups"], 0)
+                self.assertEqual(sum(a["outside_joint_limits_count"] for a in report["axes"].values()), 1)
+
+    def test_no_still_groups_never_implies_all_checks_passed(self):
+        states = [replace(BASE, positions=(.02*(i % 2), *ZERO[1:])) for i in range(11)]
+        report = self.observe(self.rows(states))
+        h = report["home_feedback"]
+        self.assertEqual(h["position_still_groups"], 0)
+        self.assertEqual(h["neither"], 0)
+        self.assertEqual(h["in_bounds_still_groups"], 0)
+        self.assertIn("其中位置稳定 0 组", obs.format_observation(report))
+        self.assertFalse(report["motion_authorized"])
+
+    def test_individual_callbacks_require_all_motors_to_refresh_after_a_gripper_violation(self):
+        closed = replace(BASE, positions=(*ZERO[:6], -.00115))
+        updates = list(self.rows([closed]*6))
+        stamps = list(updates[-1][2])
+        for i in range(6, 11):
+            for axis in range(7):
+                stamps[axis] += 100_000_000
+                state = closed if i == 6 and axis < 6 else BASE
+                updates.append((i/10, state, tuple(stamps)))
+        # At .6 only the gripper is new since the last invalid snapshot. Seven
+        # fresh readings arrive at .7, leaving just .3 s in the observation.
+        h = self.observe(updates)["home_feedback"]
+        self.assertEqual(h["fresh_groups"], 10)
+        self.assertEqual(h["gripper_only"], 2)
+        self.assertEqual(h["neither"], 5)
+        self.assertEqual(h["in_bounds_still_groups"], 0)
 
     def test_stale_missing_or_reversed_stamps_never_create_a_complete_report(self):
         initial = (1_000_000_000,)*7

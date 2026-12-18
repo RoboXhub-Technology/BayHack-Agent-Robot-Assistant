@@ -173,6 +173,10 @@ python -m bayhack.handeye verify runs/handeye-calibration.json runs/stage-check-
 
 监测采样可读取 `[-0.5, 5] rad` 的夹爪反馈。回位流程会下发闭爪目标，因此对夹爪反馈的要求更严格。负值或大于 0.08 rad 时，请停止回位并核查零位和夹爪状态。即使肉眼看起来已经停稳，速度读数波动也可能让预检拒绝执行。请核查读数，勿强行掰动关节、修改限位或反复试到通过。
 
+**预检被拒绝时，先看哪一项触发。** 夹爪超差时会显示六位小数，如 `-0.001150 rad`。复检位置偏移时会列出电机名、相对参考位置的带符号偏差及容差。末次速度超限时会列出所有超限电机和当时的带符号速度。判断使用未舍入的原始值，报告不追加读数。夹爪检查先于末次速度检查，遇到夹爪超差时不能据此判断速度是否正常。
+
+若控制器正常在线且工位已隔离，用 `python -m bayhack.auto_capture observe-fold --channel can2 --seconds 10` 做一次[只读联合统计](rs-auto-capture.md#折叠位不符时单独观察静止反馈)。位置稳定但速度频繁超限时，先核实控制器的速度反馈及机械臂实际状态。观测不会申请回位，也不会挑选合格的读数用于执行。
+
 软件无法验证工位联锁或回零路径是否安全。固定版驱动的 [error_codes](https://github.com/Seeed-Projects/reBotArmController_ROS2/blob/4a2b31b569d7856ea310b90f24f7de82374dbc75/src/rebotarmcontroller/rebotarmcontroller/hardware_manager.py#L166) 可能始终为空。七路模式码、ROS 时间戳和总线流量也无法独立排除单电机故障或过温。现场须先检查驱动告警和温度。
 
 **一旦请求发出，关闭客户端不能取消回位。** 预检只返回 `mode=preview`。实际请求后还要收到服务成功、新的 `IDLE` 状态和七路稳定反馈，确认六轴均在零位 0.01 rad 以内才会报告 `verified: true`。回位中断、超时或结果不明时，控制器仍可能在运动。请按现场安全流程处理，保留动作锁，不要重试。

@@ -10,7 +10,7 @@ import secrets
 import sys
 import time
 
-from .rs import ENABLED_CODES, SITE, TOLERANCE, check_gripper_feedback, operator_lock, require
+from .rs import ENABLED_CODES, MOTORS, SITE, TOLERANCE, check_gripper_feedback, operator_lock, require
 from .rs_ros import Driver
 
 LATCH = SITE.with_suffix(".inhibit")
@@ -90,6 +90,14 @@ class StationaryPositions:
                                         for current, first in zip(stamps, self.started))
 
 
+def position_errors(positions, target, label):
+    """Describe deviations from a named reference using already checked readings."""
+    for name, actual, expected, tolerance in zip(MOTORS, positions, target, TOLERANCE):
+        delta = actual - expected
+        if abs(delta) > tolerance:
+            yield f"{name} 位置偏差（实测 - {label}）{delta:+.6f} rad，容差 ±{tolerance:g} rad"
+
+
 def stationary(driver, *, home=False, reference=None, at_zero=False):
     """Require a full window of fresh, valid readings. Never wait out a fault."""
     window = StationaryPositions(driver.feedback_stamps())
@@ -102,8 +110,9 @@ def stationary(driver, *, home=False, reference=None, at_zero=False):
         nonlocal state
         state = driver.state()
         check_idle(state, home=home)
-        require(all(abs(a - b) <= tol for a, b, tol in zip(state.positions, initial, TOLERANCE)),
-                "关节位置偏离复检起点")
+        if not all(abs(a - b) <= tol for a, b, tol in zip(state.positions, initial, TOLERANCE)):
+            details = position_errors(state.positions, initial, "复检起点")
+            raise ValueError("关节位置偏离复检起点，按未舍入的反馈值判定。\n" + "\n".join(details))
         if at_zero:
             require(all(abs(q) < .01 for q in state.positions[:6]), "六轴尚未实际回到零位")
         return window.update(state.positions, driver.feedback_stamps())

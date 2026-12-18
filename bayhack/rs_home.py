@@ -5,8 +5,9 @@ import sys
 import time
 
 from .can_diag import adapters, healthy_link, read_link, usb_devices
-from .rs import ENABLED_CODES, TOLERANCE, check_gripper_feedback, operator_lock, require
-from .rs_guard import LATCH, check_channel, check_idle, latch, require_unlocked, stationary
+from .rs import (ENABLED_CODES, MOTORS, SETTLED_SPEED_RAD_S, TOLERANCE,
+                 check_gripper_feedback, operator_lock, require)
+from .rs_guard import LATCH, check_channel, check_idle, latch, position_errors, require_unlocked, stationary
 from .rs_ros import CONTROLLER_MISSING, DRIVER, PREFIX, Driver, has_unique_controller
 
 HOME = PREFIX + "safe_home"
@@ -54,6 +55,18 @@ def confirm_home(positions, channel):
     require(input() == token and time.monotonic() - started <= 15, "未确认或确认已过期")
 
 
+def _preflight_error(latest, settled, reference):
+    """Explain the rejected snapshot without polling ROS again."""
+    lines = ["回位前复检未通过，未发送回位请求。以下按未舍入的反馈值判定。"]
+    for name, velocity in zip(MOTORS, latest.velocities):
+        if abs(velocity) > SETTLED_SPEED_RAD_S:
+            lines.append(f"{name} 速度 {velocity:+.6f} rad/s，绝对值上限 {SETTLED_SPEED_RAD_S:g} rad/s")
+    lines.extend(position_errors(latest.positions, settled.positions, "静止窗口末次位置"))
+    if reference is not None:
+        lines.extend(position_errors(latest.positions, reference, "确认前位置"))
+    return "\n".join(lines)
+
+
 def preflight(driver, channel, *, reference=None, adapter=None):
     from std_srvs.srv import Trigger
 
@@ -69,8 +82,8 @@ def preflight(driver, channel, *, reference=None, adapter=None):
     check_service(driver)
     latest = driver.state()
     check_idle(latest, home=True)
-    require(latest.settled(settled.positions) and (reference is None or latest.settled(reference)),
-            "回位前速度过高或位置有变化")
+    if not (latest.settled(settled.positions) and (reference is None or latest.settled(reference))):
+        raise ValueError(_preflight_error(latest, settled, reference))
     require(client.service_is_ready(), f"回位服务已离线 {HOME}")
     return latest.positions, client, after
 

@@ -115,6 +115,60 @@ class HomeTests(unittest.TestCase):
         self.confirm.assert_not_called()
         self.client.call_async.assert_not_called()
 
+    def test_preview_lists_all_excess_speeds_even_with_stable_positions(self):
+        self.feedback = replace(self.feedback, velocities=(.05, -.213629, .140387, -.05, 0., 0., -.051))
+        with redirect_stderr(StringIO()) as notice:
+            self.assertEqual(rs.main(["safe-home", "--channel", "can2"]), 1)
+        text = notice.getvalue()
+        self.assertIn("joint2 速度 -0.213629 rad/s，绝对值上限 0.05 rad/s", text)
+        self.assertIn("joint3 速度 +0.140387 rad/s", text)
+        self.assertIn("gripper 速度 -0.051000 rad/s", text)
+        self.assertNotIn("joint1", text)
+        self.assertNotIn("joint4", text)
+        self.assertNotIn("位置偏差", text)
+        self.confirm.assert_not_called()
+        self.client.call_async.assert_not_called()
+        self.latch.assert_not_called()
+
+    def test_final_recheck_distinguishes_both_position_references_without_rereading(self):
+        # Mock only the completed windows to inject a different last snapshot.
+        # Joint 1 moved from the prompt pose, joint 4 from the latest window.
+        window = replace(self.feedback, positions=(.02, .15, .12, .02, 0., 0., 0.))
+        latest = replace(self.feedback, positions=(.03, .15, .12, -.01, 0., 0., 0.),
+                         velocities=(0., 0., 0., 0., .051, 0., 0.))
+        self.driver.state.side_effect = [self.feedback, latest]
+        with patch.object(rs_home, "stationary", side_effect=[self.feedback, window]):
+            with self.assertRaises(ValueError) as failure:
+                rs_home.run_home("can2", execute=True)
+        text = str(failure.exception)
+        self.assertIn("joint1 位置偏差（实测 - 确认前位置）+0.030000 rad，容差 ±0.025 rad", text)
+        self.assertIn("joint4 位置偏差（实测 - 静止窗口末次位置）-0.030000 rad，容差 ±0.025 rad", text)
+        self.assertEqual(text.count("位置偏差"), 2)
+        self.assertIn("joint5 速度 +0.051000 rad/s", text)
+        self.assertEqual(self.driver.state.call_count, 2)
+        self.confirm.assert_called_once()
+        self.client.call_async.assert_not_called()
+        self.latch.assert_not_called()
+
+    def test_either_position_reference_alone_blocks_homing_at_zero_speed(self):
+        window = replace(self.feedback, positions=(.02, *START[1:]))
+        for offset, label in ((.03, "确认前位置"), (-.01, "静止窗口末次位置")):
+            with self.subTest(label=label), patch.object(rs_home, "stationary", return_value=window):
+                self.driver.state.side_effect = [replace(self.feedback, positions=(offset, *START[1:]))]
+                with self.assertRaises(ValueError) as failure:
+                    rs_home.preflight(self.driver, "can2", reference=START)
+                self.assertIn(f"joint1 位置偏差（实测 - {label}）", str(failure.exception))
+                self.assertEqual(str(failure.exception).count("位置偏差"), 1)
+                self.assertNotIn("速度", str(failure.exception))
+        self.client.call_async.assert_not_called()
+
+    def test_preview_accepts_exact_speed_and_position_limits(self):
+        self.driver.state.side_effect = [replace(self.feedback, positions=(.025, *START[1:6], .08),
+                                                 velocities=(.05, -.05, 0., 0., 0., 0., -.05))]
+        with patch.object(rs_home, "stationary", return_value=self.feedback):
+            self.assertEqual(rs_home.run_home("can2")["mode"], "preview")
+        self.client.call_async.assert_not_called()
+
     def test_single_request_after_confirm_and_fresh_checks(self):
         def accepted(positions, channel):
             self.assertEqual((tuple(positions), channel), (START, "can2"))
@@ -170,6 +224,26 @@ class HomeTests(unittest.TestCase):
             self.feedback, positions=(self.stamp * 1e-9 * .2, *START[1:]))
         self.assert_blocked()
 
+    def test_stationary_window_reports_every_axis_outside_start_tolerance_immediately(self):
+        moved = replace(self.feedback, positions=(.026, .15, .12, -.032, .025, 0., .08))
+        self.driver.state.side_effect = [self.feedback, moved]
+        with self.assertRaises(ValueError) as failure:
+            rs_home.run_home("can2", execute=True)
+        text = str(failure.exception)
+        self.assertIn("joint1 位置偏差（实测 - 复检起点）+0.026000 rad，容差 ±0.025 rad", text)
+        self.assertIn("joint4 位置偏差（实测 - 复检起点）-0.032000 rad，容差 ±0.025 rad", text)
+        self.assertEqual(text.count("位置偏差"), 2)
+        self.assertEqual(self.driver.state.call_count, 2)
+        self.confirm.assert_not_called()
+        self.client.call_async.assert_not_called()
+
+    def test_negative_gripper_preview_keeps_six_decimal_places(self):
+        self.feedback = replace(self.feedback, positions=(*START[:6], -.00076699))
+        with redirect_stderr(StringIO()) as notice:
+            self.assertEqual(rs.main(["safe-home", "--channel", "can2"]), 1)
+        self.assertIn("夹爪反馈 -0.000767 rad 超出配置范围 [0, 0.08]", notice.getvalue())
+        self.client.call_async.assert_not_called()
+
     def test_stale_feedback(self):
         self.driver.state.side_effect = ValueError("joint1 反馈过期")
         self.assert_blocked()
@@ -182,8 +256,11 @@ class HomeTests(unittest.TestCase):
         def moved(*_):
             self.feedback = replace(self.feedback, positions=(.1, *START[1:]))
         self.confirm.side_effect = moved
-        self.assert_blocked()
+        with self.assertRaises(ValueError) as failure:
+            rs_home.run_home("can2", execute=True)
+        self.assertIn("joint1 位置偏差（实测 - 复检起点）+0.100000 rad", str(failure.exception))
         self.confirm.assert_called_once()
+        self.client.call_async.assert_not_called()
 
     def test_wrong_channel(self):
         self.driver.identity.return_value = "can0"

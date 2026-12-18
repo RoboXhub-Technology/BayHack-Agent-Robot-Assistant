@@ -20,6 +20,7 @@ LIMITS = ((-2.8, 2.8), (0, 3.14), (0, 3.14), (-1.57, 1.57),
 SITE = Path.home() / ".config" / "bayhack" / "b601-rs.json"
 EXAMPLE = Path(__file__).resolve().parents[1] / "skills/rebot-b601-rs/references/example.json"
 TOLERANCE = (0.025,) * 6 + (0.08,)
+SETTLED_SPEED_RAD_S = 0.05
 # MotorBridge maps RobStride mode_state 2 to ENABLED.
 ENABLED_CODES = (2,) * len(MOTORS)
 AVAILABLE = STEPS + ("inspect_pose", "retreat")
@@ -55,7 +56,7 @@ def pose(values, *, gripper_feedback_only=False):
 def check_gripper_feedback(position, limits=LIMITS[-1]):
     low, high = limits
     require(low <= position <= high,
-            f"夹爪反馈 {position:.3f} rad 超出配置范围 [{low}, {high}]。请核对夹爪零位与控制器限位")
+            f"夹爪反馈 {position:.6f} rad 超出配置范围 [{low}, {high}]。请核对夹爪零位与控制器限位")
 
 
 @dataclass(frozen=True)
@@ -132,7 +133,7 @@ class State:
         pose(list(self.positions), gripper_feedback_only=True)
 
     def settled(self, target):
-        return (all(abs(v) <= 0.05 for v in self.velocities)
+        return (all(abs(v) <= SETTLED_SPEED_RAD_S for v in self.velocities)
                 and all(abs(x - y) <= margin for x, y, margin in zip(self.positions, target, TOLERANCE)))
 
     def check_start(self, motion, codes):

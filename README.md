@@ -145,6 +145,7 @@ python3 -m unittest discover -s tests -p 'test_rs*.py' -v
 | 操作 | 限制 |
 | --- | --- |
 | `python -m bayhack.rs unlock --channel can2` | 操作员在现场手输本次验证码。只读复检状态和静止反馈，通过后解除本机动作锁，不发运动指令。 |
+| `python -m bayhack.auto_capture observe-fold --channel can2 --seconds 10` | [只读排查](docs/rs-auto-capture.md#折叠位不符时单独观察静止反馈)。按电机统计速度超限次数，检查夹爪超差和速度超限是否在同一组反馈中出现。无需相机。 |
 | `python -m bayhack.rs safe-home --channel can2` | 默认只读预检。核对 PCAN、MIT 模式、`IDLE`、七路状态码均为 2、夹爪反馈在 `[0, 0.08] rad` 内及关节停稳。最后一组七路速度绝对值均须 ≤ 0.05 rad/s，静止时读数波动也可能导致拒绝。 |
 | 经现场单独授权才可为上述 `safe-home` 命令加 `--execute` | 操作员确认本次闭爪和六轴回零，复检与确认前一致后，仅请求一次官方服务。超时或异常不得重试。 |
 
