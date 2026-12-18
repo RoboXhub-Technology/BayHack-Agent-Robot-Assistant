@@ -127,6 +127,10 @@ python3 -m bayhack.rs demo gripper
 
 前一条预览腕轴转动 `0.12 rad`，后一条预览夹爪电机调整 `0.30 rad`。执行时给所选命令加 `--execute`，现场核对净空与目标方向，再手输确认码。每次动作结束后保持该次目标姿态。[演示运行步骤](skills/rebot-b601-rs/references/operator.md#6-运行内置空载演示)
 
+## 7. 手部交互与手眼标定
+
+新增 Gemini 336L 彩深对齐、双指尖标定采集和 MediaPipe 手掌/腕部预览。固定相机外参可用采样文件离线求解，并用新采样快速复验。虚拟交互目标支持像素半径和深度容差。工具读取相机与 ROS TF，真机运动继续使用第 6 节的已验收动作。[Jetson 标定与手部交互步骤](docs/hand-interaction.md)
+
 ## 开发和回归
 
 ```bash

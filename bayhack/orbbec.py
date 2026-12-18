@@ -55,7 +55,7 @@ def _capture_frame():
                          "请检查 USB 3 链路、Orbbec udev 规则和其他取流进程。") from exc
 
 
-def _capture(sdk):
+def open_usb_pipeline(sdk):
     sdk.Context.set_logger_to_console(sdk.OBLogLevel.WARNING)
     sdk.Context.set_logger_to_file(sdk.OBLogLevel.NONE, "")
     context = sdk.Context()
@@ -69,7 +69,11 @@ def _capture(sdk):
                          "关闭其他取流程序并尝试用 USB 3 数据线直连。")
     if count_devices > 1:
         raise ValueError("--orbbec 需要只连接一台 Orbbec 相机。")
-    pipeline = sdk.Pipeline(devices.get_device_by_index(0))
+    return context, sdk.Pipeline(devices.get_device_by_index(0))
+
+
+def _capture(sdk):
+    context, pipeline = open_usb_pipeline(sdk)
     profiles = pipeline.get_stream_profile_list(sdk.OBSensorType.COLOR_SENSOR)
     config = sdk.Config()
     config.enable_stream(profiles.get_default_video_stream_profile())
