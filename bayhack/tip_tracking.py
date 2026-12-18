@@ -56,14 +56,14 @@ class TipTracker:
         self._reason = reason + "，请重新选点"
         return TipResult((), None, False, self._reason, 0.)
 
-    def update(self, bgr, depth_m, camera, timestamp, *, seeds=None):
+    def update(self, bgr, depth_m, camera, timestamp, *, seeds=None, fixed=False):
         """Return camera-frame XYZ in metres. Confidence is the weaker template match."""
         if seeds is not None:
             self.reset()
         elif self._previous is None:
             return TipResult((), None, False, self._reason, 0.)
-        if not math.isfinite(timestamp) or (
-                self._timestamp is not None and not 0 < timestamp - self._timestamp <= MAX_GAP_S):
+        if not math.isfinite(timestamp) or (self._timestamp is not None and (
+                timestamp <= self._timestamp or (not fixed and timestamp - self._timestamp > MAX_GAP_S))):
             return self._lost("帧时间异常或间隔过长")
         if (not isinstance(bgr, np.ndarray) or bgr.dtype != np.uint8 or bgr.ndim != 3 or bgr.shape[2] != 3
                 or min(bgr.shape[:2]) < PATCH + 2 or bgr.shape[:2] != (camera.height, camera.width)
@@ -77,6 +77,12 @@ class TipTracker:
                 return self._lost("选点坐标无效")
             if pixels.shape != (2, 2) or not np.isfinite(pixels).all():
                 return self._lost("需要两组有效的像素坐标")
+        elif fixed:
+            # Only for a verified stationary hold. Recheck the exact two pixels
+            # against their original templates, never search across a gap in motion.
+            if gray.shape != self._previous.shape:
+                return self._lost("图像分辨率已变化")
+            pixels = self._pixels
         else:
             if gray.shape != self._previous.shape:
                 return self._lost("图像分辨率已变化")
@@ -121,7 +127,7 @@ class TipTracker:
             self._spacing = spacing
         elif abs(spacing - self._spacing) > max(.006, .12 * self._spacing):
             return self._lost("双指三维间距变化过大")
-        elif np.linalg.norm(xyz - self._points, axis=1).max() > MAX_STEP_M:
+        elif np.linalg.norm(xyz - self._points, axis=1).max() > (.004 if fixed else MAX_STEP_M):
             return self._lost("指尖三维位置突变")
         self._depth_gap = False
         self._points = xyz.copy()

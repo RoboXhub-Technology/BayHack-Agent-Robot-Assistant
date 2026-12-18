@@ -59,6 +59,10 @@ class RobotTF:
     def read(self, host_epoch_s=None):
         for _ in range(8):
             self.ros.spin_once(self.node, timeout_sec=0.0)
+        return self.lookup(host_epoch_s)
+
+    def lookup(self, host_epoch_s=None):
+        """Read the buffer directly when the shared node has already been spun."""
         try:
             msg = self.buffer.lookup_transform(self.base_frame, self.tool_frame, self.time())
         except self.exception:

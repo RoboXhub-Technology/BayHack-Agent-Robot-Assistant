@@ -76,9 +76,11 @@ def _view(points):
 class Simulator:
     synthetic = True
 
-    def __init__(self, plan):
+    def __init__(self, plan, *, tracking_count=None):
         self.plan = plan
-        self.camera, self._r, self._t = _view(plan)
+        # A simulated post-capture fold deliberately closes the two tips.
+        self.tracking_count = len(plan) if tracking_count is None else tracking_count
+        self.camera, self._r, self._t = _view(plan[:self.tracking_count])
         self.profile = {"synthetic": True, "serial": "VIRTUAL-B601", "K": self.camera.matrix.tolist(),
                         "distortion": [0]*5, "color": [WIDTH, HEIGHT, RATE, "SIM"]}
         self._clock = 0
@@ -125,7 +127,7 @@ class Simulator:
         tool = links[-1]
         xyz = _tips(tool, q[6])
         uv = np.rint(self._project(xyz)).astype(int)
-        if (np.any(uv < 12) or np.any(uv >= (WIDTH-12, HEIGHT-12))
+        if self._index < self.tracking_count and (np.any(uv < 12) or np.any(uv >= (WIDTH-12, HEIGHT-12))
                 or np.linalg.norm(uv[0]-uv[1]) < 20):
             raise ValueError("虚拟相机无法同时观测两个指尖，请调整点位或固定开度")
         image = self._background.copy()
@@ -151,6 +153,8 @@ class Simulator:
         rod(tuple(roots[0]), tuple(roots[1]), 12, green)
         for a, b in zip(roots, uv):
             rod(tuple(a), tuple(b), 10, (101, 88, 75))
+        if self._index >= self.tracking_count:
+            return image, depth, tool, ()
         centers = tuple((int(x), int(y)) for x, y in uv)
         for i, (x, y) in enumerate(centers):
             cv2.rectangle(image, (x-9, y-9), (x+9, y+9), dark, -1)

@@ -1,6 +1,8 @@
 # Orbbec 手部交互与无标记外参标定
 
-基线为 Jetson AGX Orin、固定在工位外侧的 Gemini 336L 或 Femto Mega、B601-RS 和 ROS 2 Humble。手眼标定全程不发送机械臂控制命令。手掌匹配只推进屏幕里的虚拟目标。
+基线为 Jetson AGX Orin、固定在工位外侧的 Gemini 336L 或 Femto Mega、B601-RS 和 ROS 2 Humble。本文的 `handeye capture` 全程不发送机械臂控制命令。手掌匹配只推进屏幕里的虚拟目标。
+
+需要按 `s` 启动有实际运动的动作组，请另看[自动采样与折叠](rs-auto-capture.md)。该入口单独验收路径，正常完成后会空载闭爪和折叠。
 
 ## 坠落风险与停机处理
 

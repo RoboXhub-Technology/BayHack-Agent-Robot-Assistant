@@ -1,0 +1,133 @@
+"""离线细分标定草案。仅显式选择官方折叠姿态时，才追加空载闭爪和六轴归零路径。"""
+from itertools import count
+import math
+import re
+from typing import Sequence
+
+from .calibration_plan import Waypoint, validate_calibration
+from .sequence_plan import _waypoints
+
+
+def _checked(points):
+    if not isinstance(points, Sequence) or any(not isinstance(p, Waypoint) for p in points):
+        raise ValueError("采样路径须为 Waypoint 序列")
+    try:
+        parsed = _waypoints([vars(p) for p in points], "采样路径")
+    except TypeError as error:
+        raise ValueError("采样路径点位字段无效") from error
+    if any(p.name != raw.name for p, raw in zip(parsed, points)):
+        raise ValueError("采样点位名称首尾不能包含空白")
+    return parsed
+
+
+def _distance(a, b):
+    return max(abs(x - y) for x, y in zip(a[:6], b[:6]))
+
+
+def _split(start, end):
+    """每段等角度插值，原换姿时间均摊后向上取整，避免加快原计划。"""
+    a, b = start.q, end.q
+    distance = _distance(a, b)
+    n = max(math.ceil(distance / .24), math.ceil(start.seconds / 8))
+    while True:
+        # 在原始端点之间逐点计算。浮点差值可能略超阈值，按实际结果复核。
+        path = [a]
+        for i in range(1, n):
+            q = tuple(x + (y - x) * (i / n) for x, y in zip(a[:6], b[:6]))
+            path.append((*q, a[6]))
+        path.append(b)
+        steps = [_distance(x, y) for x, y in zip(path, path[1:])]
+        if min(steps) == 0:
+            raise ValueError(f"{start.name} 到 {end.name} 出现六轴位移为零的子段")
+        peak = max(steps)
+        if peak <= .24:
+            break
+        n += 1
+    seconds = max(2, math.ceil(start.seconds / n))
+    while peak / seconds > .08 or (peak + .025) / seconds > .10:
+        seconds += 1
+    return seconds, path[1:-1]
+
+
+def _labels(prefix, reserved):
+    for i in count(1):
+        name = f"{prefix}-{i:04d}"
+        if name not in reserved:
+            yield name
+
+
+def _official_fold(last, reserved):
+    if "folded" in reserved:
+        raise ValueError("采样点不能与收尾末点 folded 重名")
+    if not any(last.q):
+        raise ValueError("最后一个采样点已在全零姿态，无法再添加独立的折叠段")
+    # 先保持末次采样的六轴角度。闭爪步骤的 3 秒只供估时，实际到位看反馈。
+    opening = last.q[6]
+    steps = math.ceil(opening / .35)
+    labels = _labels("close", reserved)
+    for i in range(1, steps + 1):
+        if i == steps and not any(last.q[:6]):
+            break
+        yield Waypoint(next(labels), (*last.q[:6], opening * (steps-i) / steps), 3.)
+    yield Waypoint("folded", (0.,) * 7, 2.)
+
+
+def build_draft(points, fit_count, channel, camera_serial, *, official_fold=False):
+    """仅输出 commissioned=False 的评审草案。每点 seconds 计入出发段。"""
+    if not isinstance(channel, str) or not re.fullmatch(r"can[0-9]+", channel):
+        raise ValueError("请指定 SocketCAN 通道")
+    if (not isinstance(camera_serial, str) or not camera_serial or not camera_serial.isprintable()
+            or re.search(r"\s", camera_serial)):
+        raise ValueError("需要无空白字符的相机序列号 camera_serial")
+    if type(official_fold) is not bool:
+        raise ValueError("official_fold 必须是布尔值")
+    points = _checked(points)
+    validate_calibration(points, fit_count)
+    if any(p.q[6] != points[0].q[6] for p in points):
+        raise ValueError("采样和过渡点的夹爪开度须保持不变")
+    names = {p.name for p in points}
+    route = points + tuple(_official_fold(points[-1], names)) if official_fold else points
+    generated = _labels("via", names)
+    rows = [{"name": p.name, "q": list(p.q), "seconds": max(2, min(8, math.ceil(p.seconds)))}
+            for p in route]
+    via, tail = [], []
+    for i, (start, end) in enumerate(zip(route, route[1:])):
+        if start.q[6] != end.q[6]:
+            rows[i]["seconds"] = 3
+            tail.append(rows[i+1])
+            continue
+        seconds, middle = _split(start, end)
+        rows[i]["seconds"] = seconds
+        group = [{"name": next(generated), "q": list(q), "seconds": seconds} for q in middle]
+        if i < len(points) - 1:
+            via.append(group)
+        else:
+            tail.extend(group)
+            tail.append(rows[i+1])
+    if len(tail) > 60 or len(points) + sum(map(len, via)) + len(tail) > 512:
+        raise ValueError("细分后收尾路径超过 60 点或整条路径超过 512 点")
+    return {"format": "bayhack.rs.calibration-route", "version": 1, "model": "B601-RS",
+            "units": "rad", "channel": channel, "camera_serial": camera_serial,
+            "commissioned": False, "fit_count": fit_count, "points": rows[:len(points)],
+            "via": via, "return_to_fold": tail}
+
+
+def summarize(draft):
+    """六轴轨迹时长与闭爪估时分列。停稳、采样、到达首点的时间均不计入。"""
+    points, tail = draft["points"], draft["return_to_fold"]
+    legs = [[start, *group] for start, group in zip(points[:-1], draft["via"], strict=True)]
+    pair_seconds = [sum(row["seconds"] for row in leg) for leg in legs]
+    finish = [points[-1], *tail]
+    path = [row for leg in legs for row in leg] + finish
+    steps = [_distance(a["q"], b["q"]) for a, b in zip(path, path[1:])]
+    closing = [a for a, b in zip(finish, tail) if a["q"][6] != b["q"][6]]
+    gripper_estimate = sum(row["seconds"] for row in closing)
+    return {"segments": len(steps), "sampling_segments": len(steps) - len(tail),
+            "fold_segments": len(tail), "pair_seconds": pair_seconds,
+            "gripper_segments": len(closing), "gripper_estimate_seconds": gripper_estimate,
+            "fold_arm_segments": len(tail) - len(closing),
+            "over_10s": sum(s > 10 for s in pair_seconds), "sampling_seconds": sum(pair_seconds),
+            "fold_seconds": sum(row["seconds"] for row in finish[:-1]) - gripper_estimate,
+            "fold_missing": not tail,
+            "max_step_rad": max(steps),
+            "max_avg_rad_s": max(d / row["seconds"] for d, row in zip(steps, path))}

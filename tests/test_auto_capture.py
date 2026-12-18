@@ -1,0 +1,216 @@
+"""CLI separation and synthetic transport checks. No devices or network required."""
+from contextlib import ExitStack, contextmanager, redirect_stdout, redirect_stderr
+from io import StringIO
+import hashlib
+import json
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+import numpy as np
+
+from bayhack import auto_capture as auto
+from bayhack.calibration_plan import EXAMPLE
+from bayhack.rgbd import Camera
+from bayhack.sequence_plan import load_site
+
+
+PLAN = EXAMPLE.with_name("b601-virtual-teach-24.json")
+
+
+class AutoCaptureTests(unittest.TestCase):
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.use = stack.enter_context
+        self.temp = Path(self.use(tempfile.TemporaryDirectory()))
+        self.site = self.temp / "local.json"
+        self.out = self.temp / "samples.json"
+        self.draft = self.temp / "candidate.json"
+        self.use(patch.object(auto, "SITE_PLAN", self.site))
+        self.use(patch.object(auto, "operator_lock", ExitStack))
+        self.use(patch.object(auto, "require_unlocked"))
+        self.driver = self.use(patch.object(auto, "Driver", side_effect=AssertionError))
+        self.camera = self.use(patch.object(auto, "RgbdCamera", side_effect=AssertionError))
+        self.port = self.use(patch.object(auto, "ActionPort", side_effect=AssertionError))
+        self.use(redirect_stdout(StringIO()))
+        self.errors = self.use(redirect_stderr(StringIO()))
+        self.args = ["run", "--channel", "can2", "--execute", "--out", str(self.out)]
+
+    def draft_plan(self):
+        self.assertEqual(auto.main(["draft", "--plan", str(PLAN), "--channel", "can2",
+                                    "--camera-serial", "Test-01", "--official-fold",
+                                    "--out", str(self.draft)]), 0)
+        return json.loads(self.draft.read_text(encoding="utf-8"))
+
+    def test_virtual_files_and_uncommissioned_drafts_cannot_open_devices(self):
+        draft = self.draft_plan()
+        self.assertFalse(draft["commissioned"])
+        for path in (PLAN, self.draft):
+            self.site.write_bytes(path.read_bytes())
+            self.assertEqual(auto.main(self.args), 1)
+        self.camera.assert_not_called()
+        self.driver.assert_not_called()
+        self.port.assert_not_called()
+        self.assertFalse(self.out.exists())
+
+    def test_register_needs_a_local_confirmation_and_does_not_move(self):
+        draft = self.draft_plan()
+        args = ["register", "--channel", "can2", "--draft", str(self.draft)]
+        self.use(patch.object(auto.sys.stdin, "isatty", return_value=True))
+        self.use(patch.object(auto.sys.stderr, "isatty", return_value=True))
+        with patch("builtins.input", return_value=""):
+            self.assertEqual(auto.main(args), 1)
+            self.assertFalse(self.site.exists())
+        token = "ACCEPT-" + hashlib.sha256(json.dumps(draft, sort_keys=True).encode()).hexdigest()[:12]
+        with patch("builtins.input", return_value=token):
+            self.assertEqual(auto.main(args), 0)
+            self.assertEqual(auto.main(args), 1)
+        self.assertEqual(len(load_site(self.site, "can2").all_points), 141)
+        self.assertFalse(json.loads(self.draft.read_text(encoding="utf-8"))["commissioned"])
+        self.assertFalse(self.camera.called or self.driver.called or self.port.called)
+
+    def test_editing_a_registered_duration_or_changing_only_the_flag_blocks_live_use(self):
+        draft = self.draft_plan()
+        draft["commissioned"] = True
+        auto.save_json(self.site, draft)
+        self.assertEqual(auto.main(self.args), 1)
+        draft["accepted_sha256"] = auto.draft_digest(draft)
+        draft["points"][0]["seconds"] += 1
+        auto.save_json(self.site, draft, replace=True)
+        self.assertEqual(auto.main(self.args), 1)
+        self.assertIn("内容与现场登记不符", self.errors.getvalue())
+        self.assertFalse(self.camera.called or self.driver.called or self.port.called)
+
+    def test_require_execute_and_no_headless_start_or_arbitrary_plan(self):
+        for args in (self.args[:3]+self.args[4:], self.args+["--check"],
+                     self.args+["--plan", str(PLAN)], self.args+["--gravity-assist", "can2"],
+                     ["preflight", "--channel", "can2", "--execute"]):
+            with self.assertRaises(SystemExit):
+                auto.main(args)
+        self.assertFalse(self.camera.called or self.driver.called or self.port.called)
+
+    def test_existing_report_or_samples_block_new_run(self):
+        auto.save_json(self.out, {})
+        self.assertEqual(auto.main(self.args), 1)
+        self.assertIn("已存在", self.errors.getvalue())
+        auto.save_json(self.temp/"more-calibration.json", {})
+        self.assertEqual(auto.main(self.args[:-1]+[str(self.temp/"more.json")]), 1)
+        self.assertFalse(self.camera.called)
+
+    def rig(self):
+        self.use(patch.object(auto.sys.stdin, "isatty", return_value=True))
+        self.use(patch.object(auto.sys.stderr, "isatty", return_value=True))
+        self.use(patch.object(auto, "interrupts", ExitStack))
+        draft = self.draft_plan()
+        auto.save_json(self.site, {**draft, "commissioned": True, "accepted_sha256": auto.draft_digest(draft)})
+        self.closed = []
+        self.devices = {}
+
+        @contextmanager
+        def resource(name):
+            try:
+                yield self.devices[name]
+            finally:
+                self.closed.append(name)
+
+        for name in ("RgbdCamera", "LatestRgbdFrames", "Driver", "RobotTF", "SequenceArm", "Window"):
+            self.devices[name] = Mock()
+            self.use(patch.object(auto, name, side_effect=lambda *a, name=name, **kw: resource(name)))
+        self.devices["RgbdCamera"].profile = {"serial": "Test-01"}
+        self.devices["LatestRgbdFrames"].read.return_value = SimpleNamespace(host_epoch_s=20.)
+        self.devices["RobotTF"].lookup.return_value = (20_000_000_000, auto.fk(draft["points"][0]["q"]))
+
+    def test_live_preflight_creates_no_action_client_or_output(self):
+        self.rig()
+        self.assertEqual(auto.main(["preflight", "--channel", "can2"]), 0)
+        self.port.assert_not_called()
+        self.devices["SequenceArm"].arm.assert_not_called()
+        self.devices["SequenceArm"].send_next.assert_not_called()
+        self.assertFalse(self.out.exists())
+
+    def test_wrong_camera_rejected_before_driver_or_actions(self):
+        self.rig()
+        self.devices["RgbdCamera"].profile = {"serial": "other"}
+        self.assertEqual(auto.main(self.args), 1)
+        self.assertEqual(self.closed, ["RgbdCamera"])
+        self.port.assert_not_called()
+
+    def test_cancel_before_s_and_priority_over_camera_teardown(self):
+        self.rig()
+        self.port.side_effect = None
+        self.devices["Window"].key.side_effect = KeyboardInterrupt
+        self.assertEqual(auto.main(self.args), 130)
+        self.assertEqual(self.closed[0], "SequenceArm")
+        self.devices["SequenceArm"].arm.assert_not_called()
+        self.devices["SequenceArm"].send_next.assert_not_called()
+        self.assertFalse(self.out.exists())
+
+    def test_queued_cancel_beats_next_motion(self):
+        self.rig()
+        self.port.side_effect = None
+        with patch.object(auto, "CaptureSequence") as cls:
+            seq = cls.return_value
+            seq.state, seq.step.return_value = "sample", 1
+            self.devices["Window"].key.side_effect = [255, KeyboardInterrupt]
+            self.assertEqual(auto.main(self.args), 130)
+            self.devices["SequenceArm"].send_next.assert_not_called()
+            self.assertEqual(self.closed[0], "SequenceArm")
+
+    def test_expired_image_and_disk_io_deadline_prevent_dispatch(self):
+        frame = SimpleNamespace(received_at=1.)
+        with self.assertRaisesRegex(ValueError, "图像"):
+            auto.check_dispatch(1.22, 1.14, 11., frame, False)
+        with self.assertRaisesRegex(ValueError, "10 秒"):
+            auto.check_dispatch(1.1, 1.05, 1.08, frame, False)
+        auto.check_dispatch(1.1, 1.05, 11., None, True)
+
+    def test_s_runs_one_whole_route_with_a_single_pair_of_clicks(self):
+        self.rig()
+        self.port.side_effect = None
+        route = load_site(self.site, "can2")
+        path = route.all_points
+        arm, window = self.devices["SequenceArm"], self.devices["Window"]
+        arm.poll.return_value = arm.holding = True
+        arm.finish.return_value = path[-1].q
+        self.devices["RgbdCamera"].camera = Camera(128, 96, np.array(
+            [[480., 0, 64.], [0, 480., 48.], [0, 0, 1.]]), np.zeros(5))
+        image = np.random.default_rng(42).integers(0, 256, (96, 128, 3), dtype=np.uint8)
+        depth = np.full((96, 128), .8)
+        clock = SimpleNamespace(now=0.)
+        self.use(patch.object(auto, "time", SimpleNamespace(monotonic=lambda: clock.now)))
+        sequences = []
+        original = auto.CaptureSequence
+        def capture(*args):
+            sequences.append(original(*args))
+            return sequences[0]
+        self.use(patch.object(auto, "CaptureSequence", side_effect=capture))
+
+        def read():
+            clock.now += .08
+            self.assertLess(clock.now, 50)
+            return auto.Frame(image, depth, round(clock.now*1e6), clock.now, clock.now)
+
+        self.devices["LatestRgbdFrames"].read.side_effect = read
+        self.devices["RobotTF"].lookup.side_effect = lambda t: (
+            round(t*1e9), auto.fk(path[arm.send_next.call_count].q))
+        def press():
+            seq = sequences[0]
+            if seq.state == "select":
+                seq.click((40, 48))
+                seq.click((80, 48))
+                return 255
+            if seq.state == "ready":
+                return ord("s")
+            return 255
+        window.key.side_effect = press
+        args = SimpleNamespace(command="run", channel="can2", out=self.out, execute=True)
+        seq = auto.live(args)
+        arm.arm.assert_called_once()
+        arm.finish.assert_called_once()
+        self.assertEqual([call.args[0] for call in arm.send_next.call_args_list], list(range(1, 141)))
+        self.assertEqual([s["name"] for s in seq.samples], [p.name for p in route.points])
+        self.assertEqual([s["split"] for s in seq.samples], ["fit"]*18+["validation"]*6)
+        self.assertTrue(json.loads(self.out.read_text(encoding="utf-8"))["sequence_complete"])
