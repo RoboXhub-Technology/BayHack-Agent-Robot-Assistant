@@ -7,7 +7,8 @@ import tempfile
 import unittest
 
 from bayhack.calibration_plan import EXAMPLE, Waypoint, parse_plan
-from bayhack.sequence_plan import SITE_PLAN, Route, audit, draft_digest, load_site
+from bayhack.sequence_plan import (SITE_PLAN, Route, audit, draft_digest, load_site, read_route_file,
+                                   validate_route, validate_site)
 
 
 class AuditTests(unittest.TestCase):
@@ -69,6 +70,18 @@ class AuditTests(unittest.TestCase):
         path = (replace(start, q=(*start.q[:6], grip)), closed, folded)
         self.assertIn("0.40", audit(path, fold_start=1)["violations"][0])
 
+    def test_approach_boundary_and_opening_limit(self):
+        start = Waypoint("start-folded", (0.,)*7, 3)
+        first = Waypoint("首点", (0.,)*6 + (.4,), 2)
+        self.assertEqual(audit([start, first], sample_start=1)["violations"], [])
+        for invalid in (-1, 0, 2, True, 1., "1", None):
+            with self.subTest(index=invalid):
+                self.assertTrue(audit([start, first], sample_start=invalid)["violations"])
+        past = replace(first, q=(0.,)*6 + (math.nextafter(.4, 1.),))
+        self.assertIn("0.40", audit([start, past], sample_start=1)["violations"][0])
+        report = audit([start, first, replace(start, name="folded")], sample_start=2, fold_start=2)
+        self.assertIn("sample_start", report["violations"][0])
+
 
 class SiteTests(unittest.TestCase):
     def setUp(self):
@@ -100,6 +113,7 @@ class SiteTests(unittest.TestCase):
         self.assertEqual([p.name for p in route.points], [row["name"] for row in self.rows])
         self.assertEqual([p.name for p in route.return_to_fold], [row["name"] for row in self.fold])
         self.assertEqual(route.via, ((),)*13)
+        self.assertEqual((route.approach, route.sample_start), ((), 0))
         self.assertEqual(route.all_points, route.points + route.return_to_fold)
         self.assertEqual(route.fold_start, 14)
         self.assertEqual(route.return_to_fold[-1].q, (0.,)*7)
@@ -107,6 +121,69 @@ class SiteTests(unittest.TestCase):
             route.fit_count = 11
         with self.assertRaises(TypeError):
             route.points[0] = route.points[1]
+
+    def approach(self):
+        target = self.rows[0]["q"][:6]
+        rows = [dict(name=f"展开{i}", q=[*(q*i/10 for q in target), 0.], seconds=3)
+                for i in range(10)]
+        rows[0]["name"] = "start-folded"
+        rows.extend(dict(name=f"张爪{i}", q=[*target, .3*i], seconds=3) for i in range(7))
+        return rows
+
+    def test_read_and_validate_one_snapshot_including_approach_and_via(self):
+        via = [[dict(name="过渡", q=[-2., .1, .2, 0, 0, 0, 2.1], seconds=2)]] + [[]]*12
+        data = dict(self.data, commissioned=False, approach=self.approach(), via=via)
+        self.path.write_text(json.dumps(data), encoding="utf-8")
+        snapshot = read_route_file(self.path)
+        with self.assertRaisesRegex(ValueError, "现场独立验收"):
+            validate_site(snapshot, "can2")
+        checked = dict(snapshot, commissioned=True, accepted_sha256=draft_digest(snapshot))
+        route = validate_site(checked, "can2")
+        self.assertEqual((route.sample_start, route.fold_start), (17, 32))
+        self.assertEqual(route.all_points[:17], route.approach)
+        self.assertEqual(route.all_points[17:20], (route.points[0], route.via[0][0], route.points[1]))
+        self.assertEqual(route.all_points[32:], route.return_to_fold)
+        self.assertEqual(audit(route.all_points, sample_start=17, fold_start=32)["violations"], [])
+        checked["approach"][2]["seconds"] = 4
+        with self.assertRaisesRegex(ValueError, "内容与现场登记不符"):
+            validate_site(checked, "can2")
+        self.assertEqual(route.approach[2].seconds, 3)
+
+    def test_approach_requires_all_zero_start_and_valid_unique_waypoints(self):
+        data = dict(self.data, commissioned=False)
+        for invalid in ([], None, {}, self.approach()[1:], self.approach()[:3]):
+            with self.subTest(approach=invalid), self.assertRaises(ValueError):
+                validate_route(dict(data, approach=invalid), "can2")
+        for axis in range(7):
+            rows = self.approach()
+            rows[0]["q"][axis] = .00001
+            with self.subTest(axis=axis), self.assertRaisesRegex(ValueError, "全零"):
+                validate_route(dict(data, approach=rows), "can2")
+        for change, reason in ((dict(name="点1"), "重复"), (dict(name="folded"), "重复"),
+                               (dict(seconds=2.5), "整秒"), (dict(seconds=2), "平均速度"),
+                               (dict(q=[-2.9]+[0]*6), "joint1"), (dict(extra=0), "approach")):
+            rows = self.approach()
+            rows[1].update(change)
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, reason):
+                validate_route(dict(data, approach=rows), "can2")
+        with self.assertRaisesRegex(ValueError, "512"):
+            validate_route(dict(data, approach=self.approach(), via=[[self.rows[0]]*37]*13), "can2")
+
+    def test_approach_rejects_detours_reversals_and_overlapping_actions(self):
+        data = dict(self.data, commissioned=False)
+        # A small off-line excursion on J2 still respects monotonicity on all six axes.
+        for i, axis, delta, reason in ((2, 1, .001, "绕路"), (2, 4, .001, "绕路"),
+                                        (8, 6, .05, "夹爪必须保持零位"),
+                                        (10, 6, .05, "禁止同时"), (12, 0, .05, "须保持不动"),
+                                        (12, 6, -.31, "递增"), (-1, 6, -.11, "0.40")):
+            rows = self.approach()
+            rows[i]["q"][axis] += delta
+            with self.subTest(i=i, axis=axis), self.assertRaisesRegex(ValueError, reason):
+                validate_route(dict(data, approach=rows), "can2")
+        rows = self.approach()
+        rows.insert(3, dict(name="往回", q=[x*.9 for x in rows[2]["q"]], seconds=3))
+        with self.assertRaisesRegex(ValueError, "反向"):
+            validate_route(dict(data, approach=rows), "can2")
 
     def test_fold_requires_named_all_zero_terminal_no_inferred_segments(self):
         for invalid in ([], None, self.fold[:1], self.fold[-1:], self.fold[-2:],

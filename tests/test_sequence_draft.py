@@ -7,8 +7,8 @@ import tempfile
 import unittest
 
 from bayhack.calibration_plan import EXAMPLE, Waypoint, parse_plan
-from bayhack.sequence_draft import build_draft, summarize
-from bayhack.sequence_plan import audit, load_site
+from bayhack.sequence_draft import build_draft, summarize, with_approach
+from bayhack.sequence_plan import audit, load_site, validate_route
 
 
 class DraftTests(unittest.TestCase):
@@ -88,6 +88,78 @@ class DraftTests(unittest.TestCase):
         report = summarize(draft)
         self.assertEqual(report["pair_seconds"], [2, 3, 8, 10, 12, 32] + [2]*7)
         self.assertEqual(report["over_10s"], 2)
+
+    def test_from_fold_preserves_the_original_route_and_accounts_for_all_segments(self):
+        samples = parse_plan(EXAMPLE.with_name("b601-virtual-teach-24.json").read_text(encoding="utf-8"))
+        base = self.draft(points=samples, fit_count=18, official_fold=True)
+        snapshot = json.dumps(base)
+        draft = with_approach(base)
+        self.assertEqual(draft, self.draft(points=samples, fit_count=18, official_fold=True, from_fold=True))
+        self.assertEqual({k: v for k, v in draft.items() if k != "approach"}, base)
+        self.assertIs(draft["commissioned"], False)
+        self.assertNotIn("approach_segments", summarize(base))
+        route = validate_route(draft, "can2")
+        self.assertEqual((route.sample_start, route.fold_start, len(route.all_points)), (19, 140, 160))
+        self.assertEqual(route.all_points[0].name, "start-folded")
+        self.assertEqual(route.all_points[0].q, (0.,)*7)
+        self.assertEqual(route.all_points[19].q, samples[0].q)
+        for i, (a, b) in enumerate(zip(route.approach, route.all_points[1:])):
+            if i < 7:
+                self.assertEqual(b.q[6], 0.)
+                for x, y, z in zip(a.q[:6], b.q[:6], samples[0].q[:6]):
+                    self.assertAlmostEqual(y, z*(i+1)/7)
+                    self.assertLessEqual(abs(y-x), .24)
+                    self.assertLessEqual((abs(y-x)+.025)/a.seconds, .10)
+            else:
+                self.assertEqual(a.q[:6], samples[0].q[:6])
+                self.assertEqual(a.q[:6], b.q[:6])
+                self.assertAlmostEqual(b.q[6]-a.q[6], .30)
+                self.assertLessEqual(b.q[6]-a.q[6]+.08, .40)
+        report = summarize(draft)
+        self.assertEqual((report["segments"], report["sampling_segments"], report["fold_segments"]),
+                         (159, 120, 20))
+        self.assertEqual((report["approach_segments"], report["approach_arm_segments"],
+                          report["approach_seconds"]), (19, 7, 21))
+        self.assertEqual((report["approach_gripper_segments"], report["approach_gripper_estimate_seconds"]),
+                         (12, 36))
+        self.assertEqual(report["pair_seconds"], summarize(base)["pair_seconds"])
+        draft["points"][0]["q"][2] = .7
+        self.assertEqual(json.dumps(base), snapshot)
+
+    def test_upgrade_requires_complete_uncommissioned_old_draft(self):
+        base = self.draft(official_fold=True)
+        for invalid in (None, {}, self.draft(), with_approach(base), dict(base, approach=[]),
+                        dict(base, commissioned=True), dict(base, commissioned=0),
+                        dict(base, accepted_sha256="hash"), dict(base, extra=True),
+                        dict(base, fit_count=13), dict(base, channel="usb")):
+            with self.subTest(data=invalid), self.assertRaises(ValueError):
+                with_approach(invalid)
+        del base["via"]  # Earlier direct-only plans had no via key.
+        expanded = with_approach(base)
+        self.assertNotIn("via", expanded)
+        self.assertEqual(summarize(expanded)["sampling_segments"], 13)
+        self.assertTrue(validate_route(expanded, "can2").approach)
+
+    def test_optional_approach_is_independent_of_folding_and_handles_zero_axes(self):
+        only_arm = [replace(p, q=(*p.q[:6], 0.)) for p in self.samples]
+        draft = self.draft(points=only_arm, from_fold=True)
+        self.assertFalse(draft["return_to_fold"])
+        self.assertEqual(summarize(draft)["approach_gripper_segments"], 0)
+        self.samples[0] = replace(self.samples[0], q=(0.,)*6+(3.6,))
+        self.samples[1] = replace(self.samples[1], name="approach-0001")
+        draft = self.draft(official_fold=True, from_fold=True)
+        self.assertEqual(summarize(draft)["approach_arm_segments"], 0)
+        route = validate_route(draft, "can2")
+        self.assertEqual((route.sample_start, route.approach[0].name), (12, "start-folded"))
+        self.samples[0] = replace(self.samples[0], name="start-folded")
+        with self.assertRaisesRegex(ValueError, "重名"):
+            self.draft(from_fold=True)
+        only_arm[0] = replace(only_arm[0], q=(0.,)*7)
+        with self.assertRaisesRegex(ValueError, "全零"):
+            self.draft(points=only_arm, from_fold=True)
+        for invalid in (1, "true", None):
+            with self.subTest(flag=invalid), self.assertRaises(ValueError):
+                self.draft(from_fold=invalid)
 
     def test_explicit_official_fold_only_after_the_original_24_points(self):
         original = EXAMPLE.with_name("b601-virtual-teach-24.json").read_text(encoding="utf-8")

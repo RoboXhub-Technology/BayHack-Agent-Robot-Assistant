@@ -17,7 +17,7 @@
 
 在桌面终端运行 `python3 -m bayhack.calibrate`，可用内置点位或示教器导出的 JSON 演练双指尖跟踪、自动采样和独立验证。[图形化标定与录制回放](docs/auto-calibration.md)
 
-**[独立的 B601-RS 自动采样与折叠入口](docs/rs-auto-capture.md)** 支持先离线演练原 24 点，再生成分段草案。真机要求工位验收和现场值守。仅 `bayhack.auto_capture run --execute` 会在选好双指尖并按 `s` 后请求真实运动，包含空载闭爪和六轴折叠。原 `handeye capture --rs-monitor` 仍然只读。
+**[B601-RS 自动展开、采样与折叠](docs/rs-auto-capture.md)** 支持先离线演练原 24 点，再生成分段草案。真机要求工位验收和现场值守。使用 `bayhack.auto_capture run --execute` 和含展开段的工位文件时，按 `a` 会从闭爪折叠位自动展开和张爪。停稳后点击两指尖，按 `s` 开始自动采样、空载闭爪和六轴折叠。原 `handeye capture --rs-monitor` 仍然只读。
 
 ## 1. 在 Jetson 准备仓库
 

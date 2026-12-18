@@ -1,5 +1,6 @@
 """Exercise the acquisition state machine with textured RGB-D arrays and a virtual clock."""
 from contextlib import ExitStack, redirect_stdout
+from dataclasses import replace
 from io import StringIO
 import json
 from pathlib import Path
@@ -41,6 +42,65 @@ class SequenceCaptureTests(unittest.TestCase):
 
     def read(self):
         return json.loads(self.out.read_text(encoding="utf-8"))
+
+    def folded(self):
+        first = self.seq.route.points[0]
+        approach = (Waypoint("start-folded", (0.,)*7, 3.),
+                    Waypoint("closed", (*first.q[:6], 0.), 3.),
+                    Waypoint("half-open", (*first.q[:6], .3), 3.))
+        route = replace(self.seq.route, approach=approach)
+        self.seq = CaptureSequence(route, self.seq.camera, {}, self.out, synthetic=True)
+
+    def test_from_fold_needs_fresh_authorization_and_never_tracks_before_first_sample_pose(self):
+        self.folded()
+        for kwargs in (dict(no_frame=True), dict(send_ready=False), dict(pose=1), dict(arrived=False)):
+            self.tick(**kwargs)
+            self.assertFalse(self.seq.can_unfold)
+            with self.assertRaises(ValueError):
+                self.seq.unfold(self.now)
+        self.tick()
+        self.seq.click(self.tips[0])
+        self.assertFalse(self.out.exists())
+        self.assertFalse(self.seq.tips)
+        self.assertTrue(self.seq.can_unfold)
+        with self.assertRaises(ValueError):
+            self.seq.start(self.now)
+        self.assertEqual(self.seq.unfold(self.now), 1)
+        self.assertFalse(self.read()["samples"])
+        with self.assertRaises(ValueError):
+            self.seq.unfold(self.now)
+        with patch.object(self.seq.tracker, "update", side_effect=AssertionError):
+            for index in (1, 2, 3):
+                self.assertEqual(self.seq.index, index)
+                self.seq.click(self.tips[0])
+                self.seq.reset()
+                self.assertIsNone(self.tick(arrived=False))
+                self.assertIsNone(self.tick(no_frame=True))
+                self.assertIsNone(self.tick(send_ready=False))
+                self.assertIsNone(self.tick(pose=0))
+                self.assertEqual(self.tick(), index+1 if index < 3 else None)
+            self.assertIsNone(self.tick(dt=12.))
+        self.assertEqual(self.seq.state, "select")
+        self.assertEqual(self.read()["samples"], [])
+        self.start()
+        self.assertEqual(self.sample(), 4)
+        self.assertEqual(self.read()["samples"][0]["name"], "P1")
+
+    def test_approach_timeout_or_write_failure_never_skips_to_sampling(self):
+        self.folded()
+        self.tick()
+        with patch("bayhack.sequence_capture.save_json", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                self.seq.unfold(self.now)
+        self.assertEqual(self.seq.index, 0)
+        self.tick()
+        self.assertEqual(self.seq.unfold(self.now), 1)
+        self.assertIsNone(self.tick(dt=9.9, no_frame=True))
+        with self.assertRaisesRegex(ValueError, "展开.*超时"):
+            self.tick(dt=.11)
+        self.assertEqual(self.emitted, [])
+        self.assertFalse(self.read()["sequence_complete"])
+        self.assertFalse(self.read()["samples"])
 
     def measured(self, index):
         # A small offset distinguishes the measured TF from the commanded FK.

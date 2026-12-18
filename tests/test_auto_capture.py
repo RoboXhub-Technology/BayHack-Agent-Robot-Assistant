@@ -84,6 +84,62 @@ class AutoCaptureTests(unittest.TestCase):
         self.assertIn("内容与现场登记不符", self.errors.getvalue())
         self.assertFalse(self.camera.called or self.driver.called or self.port.called)
 
+    def test_existing_site_upgrade_keeps_verified_tail_and_original_backup(self):
+        source = self.draft_plan()
+        original = {**source, "commissioned": True, "accepted_sha256": auto.draft_digest(source)}
+        auto.save_json(self.site, original)
+        candidate = self.temp / "expanded.json"
+        generate = ["add-approach", "--channel", "can2", "--out", str(candidate)]
+        self.assertEqual(auto.main(generate), 0)
+        base = json.loads(candidate.read_text(encoding="utf-8"))
+        self.assertEqual({k: v for k, v in base.items() if k != "approach"}, source)
+        self.assertEqual(len(base["approach"]), 19)
+        self.use(patch.object(auto.sys.stdin, "isatty", return_value=True))
+        self.use(patch.object(auto.sys.stderr, "isatty", return_value=True))
+        register = ["register", "--channel", "can2", "--draft", str(candidate)]
+        self.assertEqual(auto.main(register), 1)
+        args = [*register, "--upgrade"]
+        with patch("builtins.input", return_value=""):
+            self.assertEqual(auto.main(args), 1)
+        self.assertEqual(json.loads(self.site.read_text(encoding="utf-8")), original)
+        modified = dict(base, camera_serial="Test-02")
+        auto.save_json(candidate, modified, replace=True)
+        with patch("builtins.input", side_effect=AssertionError):
+            self.assertEqual(auto.main(args), 1)
+        self.assertIn("不能更改", self.errors.getvalue())
+        auto.save_json(candidate, base, replace=True)
+        with patch("builtins.input", return_value="ACCEPT-"+auto.draft_digest(base)[:12]):
+            self.assertEqual(auto.main(args), 0)
+            self.assertEqual(auto.main(args), 1)
+        self.assertEqual(load_site(self.site, "can2").sample_start, 19)
+        backup = self.site.with_suffix(".before-approach.json")
+        self.assertEqual(json.loads(backup.read_text(encoding="utf-8")), original)
+        self.assertFalse(self.camera.called or self.driver.called or self.port.called)
+
+    def test_simulation_snaps_only_initial_valid_clicks_and_real_camera_keeps_exact_pixel(self):
+        route = auto.simulated_route(auto.load_plan(PLAN, 18), 18)
+        sim = auto.Simulator(route.all_points, tracking_count=route.fold_start)
+        frame = sim.read()
+        (x, y), (u, v) = frame.centers
+        seq = auto.CaptureSequence(route, sim.camera, sim.profile, self.out, synthetic=True)
+        window = auto.Window(seq)
+        with patch.object(auto.cv2, "imshow"):
+            window.display(frame, frame.timestamp, frame.centers)
+        click = auto.cv2.EVENT_LBUTTONDOWN
+        window.click(click, x+12, y)
+        self.assertEqual(seq.tips, [])
+        window.click(click, x, y-4)
+        window.click(click, x+1, y+1)
+        self.assertEqual(seq.tips, [(x, y)])
+        window.click(click, u, v)
+        self.assertEqual(seq.tips, list(frame.centers))
+        seq = auto.CaptureSequence(route, sim.camera, {}, self.out)
+        window = auto.Window(seq)
+        with patch.object(auto.cv2, "imshow"):
+            window.display(frame, frame.timestamp, frame.centers)
+        window.click(click, x, y-4)
+        self.assertEqual(seq.tips, [(x, y-4)])
+
     def test_require_execute_and_no_headless_start_or_arbitrary_plan(self):
         for args in (self.args[:3]+self.args[4:], self.args+["--check"],
                      self.args+["--plan", str(PLAN)], self.args+["--gravity-assist", "can2"],
@@ -100,11 +156,13 @@ class AutoCaptureTests(unittest.TestCase):
         self.assertEqual(auto.main(self.args[:-1]+[str(self.temp/"more.json")]), 1)
         self.assertFalse(self.camera.called)
 
-    def rig(self):
+    def rig(self, from_fold=False):
         self.use(patch.object(auto.sys.stdin, "isatty", return_value=True))
         self.use(patch.object(auto.sys.stderr, "isatty", return_value=True))
         self.use(patch.object(auto, "interrupts", ExitStack))
         draft = self.draft_plan()
+        if from_fold:
+            draft = auto.with_approach(draft)
         auto.save_json(self.site, {**draft, "commissioned": True, "accepted_sha256": auto.draft_digest(draft)})
         self.closed = []
         self.devices = {}
@@ -125,6 +183,16 @@ class AutoCaptureTests(unittest.TestCase):
 
     def test_live_preflight_creates_no_action_client_or_output(self):
         self.rig()
+        self.assertEqual(auto.main(["preflight", "--channel", "can2"]), 0)
+        self.port.assert_not_called()
+        self.devices["SequenceArm"].arm.assert_not_called()
+        self.devices["SequenceArm"].send_next.assert_not_called()
+        self.assertFalse(self.out.exists())
+
+    def test_preflight_with_approach_checks_folded_tf_without_requesting_motion(self):
+        self.rig(from_fold=True)
+        poses = iter([auto.fk([0.]*7)])
+        self.devices["RobotTF"].lookup.side_effect = lambda t: (20_000_000_000, next(poses))
         self.assertEqual(auto.main(["preflight", "--channel", "can2"]), 0)
         self.port.assert_not_called()
         self.devices["SequenceArm"].arm.assert_not_called()
@@ -168,7 +236,13 @@ class AutoCaptureTests(unittest.TestCase):
         auto.check_dispatch(1.1, 1.05, 11., None, True)
 
     def test_s_runs_one_whole_route_with_a_single_pair_of_clicks(self):
-        self.rig()
+        self.whole_route(from_fold=False)
+
+    def test_a_unfolds_then_s_starts_sampling_after_user_selection(self):
+        self.whole_route(from_fold=True)
+
+    def whole_route(self, *, from_fold):
+        self.rig(from_fold)
         self.port.side_effect = None
         route = load_site(self.site, "can2")
         path = route.all_points
@@ -198,7 +272,16 @@ class AutoCaptureTests(unittest.TestCase):
             round(t*1e9), auto.fk(path[arm.send_next.call_count].q))
         def press():
             seq = sequences[0]
+            if seq.state == "parked":
+                self.assertFalse(arm.send_next.called)
+                return ord("a")
+            if seq.state == "approach":
+                self.assertFalse(arm.begin_sampling.called)
+                self.assertFalse(seq.samples)
+                return ord("s")  # ignored during approach
             if seq.state == "select":
+                self.assertEqual(arm.send_next.call_count, route.sample_start)
+                self.assertFalse(arm.begin_sampling.called)
                 seq.click((40, 48))
                 seq.click((80, 48))
                 return 255
@@ -209,8 +292,9 @@ class AutoCaptureTests(unittest.TestCase):
         args = SimpleNamespace(command="run", channel="can2", out=self.out, execute=True)
         seq = auto.live(args)
         arm.arm.assert_called_once()
+        self.assertEqual(arm.begin_sampling.call_count, int(from_fold))
         arm.finish.assert_called_once()
-        self.assertEqual([call.args[0] for call in arm.send_next.call_args_list], list(range(1, 141)))
+        self.assertEqual([call.args[0] for call in arm.send_next.call_args_list], list(range(1, len(path))))
         self.assertEqual([s["name"] for s in seq.samples], [p.name for p in route.points])
         self.assertEqual([s["split"] for s in seq.samples], ["fit"]*18+["validation"]*6)
         self.assertTrue(json.loads(self.out.read_text(encoding="utf-8"))["sequence_complete"])

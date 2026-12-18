@@ -29,13 +29,13 @@ class CaptureSequence:
         self.targets = [fk(point.q) for point in self.path]
         self.sample_names = {p.name for p in route.points}
         self.fold_start = route.fold_start
-        self.state, self.index = "select", 0
+        self.state, self.index = ("parked" if route.sample_start else "select"), 0
         self.tips, self.tracker, self.stable = [], TipTracker(), StableSamples()
         self.result = self.deadline = self.last_ok = None
-        self.can_start = False
+        self.can_start = self.can_unfold = False
         self.last_device = self.last_tf = -1
         self.epoch = None
-        self.notice = "Click both tips"
+        self.notice = "Checking folded pose" if route.sample_start else "Click both tips"
         self.data = {"schema": SCHEMA, "units": "m", "camera": dict(profile),
                      "base_frame": "base_link", "tool_frame": "gripper_end",
                      "source": "simulation" if synthetic else "rs-sequence", "synthetic": synthetic,
@@ -44,6 +44,8 @@ class CaptureSequence:
                      "sequence_complete": False}
         if synthetic:
             self.data["camera"]["synthetic"] = True
+        if route.sample_start:
+            self.data["approach"] = [asdict(p) for p in route.approach]
 
     @property
     def samples(self):
@@ -62,10 +64,21 @@ class CaptureSequence:
             self.tips.append(pixel)
             self.notice = "Click second tip"
 
-    def start(self, now):
-        require(self.state == "ready" and self.can_start and self.last_ok is not None
-                and 0 <= now-self.last_ok <= MAX_FRAME_AGE_S, "首点未确认或图像已过期")
+    def unfold(self, now):
+        require(self.state == "parked" and self.can_unfold and self.index == 0
+                and self.route.sample_start > 0 and 0 <= now-self.last_ok <= MAX_FRAME_AGE_S,
+                "尚未确认折叠位或图像已过期")
+        # Reserve the output before requesting any movement, including unfolding.
         save_json(self.out, self.data)
+        self.can_unfold = False
+        return self._move(now)
+
+    def start(self, now):
+        require(self.index == self.route.sample_start and self.state == "ready"
+                and self.can_start and self.last_ok is not None
+                and 0 <= now-self.last_ok <= MAX_FRAME_AGE_S, "首点未确认或图像已过期")
+        if not self.route.sample_start:
+            save_json(self.out, self.data)
         self._begin_sample(now)
 
     def _begin_sample(self, now):
@@ -77,10 +90,47 @@ class CaptureSequence:
 
     def _move(self, now):
         self.index += 1
-        self.state = "fold" if self.index >= self.fold_start else "move"
         self.deadline = now+MOVE_TIMEOUT
-        self.notice = "Closing / folding" if self.state == "fold" else "Moving - tracking only"
+        if self.index <= self.route.sample_start:
+            opening = self.path[self.index].q[6] != self.path[self.index-1].q[6]
+            self.state, self.notice = "approach", "Opening gripper" if opening else "Unfolding - gripper closed"
+        elif self.index >= self.fold_start:
+            self.state, self.notice = "fold", "Closing / folding"
+        else:
+            self.state, self.notice = "move", "Moving - tracking only"
         return self.index
+
+    def _approach_step(self, now, frame, transform, ready):
+        """Check feedback and camera timing without tracking closed fingers."""
+        self.can_unfold = False
+        if self.state == "parked":
+            self.notice = "Checking folded pose + RGB-D + TF"
+        if frame is None or not 0 <= now-frame.received_at <= MAX_FRAME_AGE_S:
+            return
+        require(frame.device_us >= self.last_device, "相机时间戳倒退")
+        if frame.device_us == self.last_device:
+            return
+        self.last_device = frame.device_us
+        if transform is None or frame.host_epoch_s is None:
+            return
+        stamp, matrix = transform
+        require(stamp >= self.last_tf, "TF 时间戳倒退")
+        if stamp == self.last_tf:
+            return
+        self.last_tf = stamp
+        if (not ready or abs(stamp*1e-9-frame.host_epoch_s) > .15
+                or not matches(matrix, self.targets[self.index])):
+            return
+        if self.state == "parked":
+            self.can_unfold = True
+            self.last_ok = frame.received_at
+            self.notice = "Folded - A to unfold and open"
+        elif self.index < self.route.sample_start:
+            return self._move(now)
+        else:
+            self.state, self.deadline = "select", None
+            self.notice = "Click both tips"
+            print(f"展开完成，已到达「{self.path[self.index].name}」并停稳。请点击两指尖，锁定后按 s 采样。", flush=True)
 
     def _track(self, frame):
         seeds = None
@@ -129,8 +179,10 @@ class CaptureSequence:
         if self.state == "ready":
             self.notice = "Waiting for fresh RGB-D + TF"
         if self.deadline is not None:
-            phase = {"sample": "相机采样", "move": "换姿子段", "fold": "折叠子段"}[self.state]
+            phase = {"approach": "展开子段", "sample": "相机采样", "move": "换姿子段", "fold": "折叠子段"}[self.state]
             require(now < self.deadline, f"{self.path[self.index].name} {phase}超时（10 秒）")
+        if self.state in ("parked", "approach"):
+            return self._approach_step(now, frame, transform, arrived and send_ready)
         if self.state == "fold":
             if arrived and send_ready:
                 if self.index == len(self.path)-1:
