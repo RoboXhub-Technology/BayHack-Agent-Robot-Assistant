@@ -19,7 +19,7 @@ PLAN = PACKAGE.parent / "examples/b601-virtual-teach-24.json"
 MODEL = PACKAGE.parent / ".runtime/hand-models/hand_landmarker.task"
 
 
-def render(camera=False):
+def render(camera=False, *, color_only=False):
     """Build the same local UI for file:// and the loopback camera preview."""
     plan = json.loads(PLAN.read_bytes())["points"]
     replay = json.loads((UI / "simulation.json").read_bytes())
@@ -27,9 +27,9 @@ def render(camera=False):
     if (replay["synthetic"] is not True or replay["plan_sha256"] != digest or
             len(plan) != len(replay["samples"]) or len(plan) != 24):
         raise ValueError("仿真回放与 24 点示教文件不匹配")
-    data = json.dumps(dict(plan=plan, replay=replay, camera=camera), allow_nan=False)
+    data = json.dumps(dict(plan=plan, replay=replay, camera=camera, colorOnly=color_only), allow_nan=False)
     scripts = [PACKAGE / "teach_ui" / name for name in ("kinematics.js", "mesh.js", "scene.js")]
-    scripts.extend(UI / name for name in ("palm.js", "replay.js", "game.js", "app.js"))
+    scripts.extend(UI / name for name in ("palm.js", "replay.js", "game.js", "live.js", "app.js"))
     content = (UI / "index.html").read_text(encoding="utf-8")
     return (content.replace("@CONNECT@", "'self'" if camera else "'none'")
             .replace("/*STYLE*/", (UI / "style.css").read_text(encoding="utf-8"))
@@ -74,11 +74,15 @@ class Frames:
 
 
 @contextmanager
-def preview(frames):
-    page = render(camera=True)
+def preview(frames, *, color_only=False):
+    page = render(camera=True, color_only=color_only)
     root = "/" + secrets.token_urlsafe(24) + "/"
 
     class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"  # Reuse the local connection between frames.
+        disable_nagle_algorithm = True  # Do not delay the JPEG after sending the headers.
+        timeout = 3
+
         def log_message(self, *_):
             pass  # Keep the temporary path out of access logs.
 
@@ -97,6 +101,9 @@ def preview(frames):
             self.send_response(status)
             self.send_header("Content-Type", mime + "; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
+            if self.path == root + "frame" and status == 200:
+                # Same monotonic clock as ms and hand_ms, including time spent waiting for a poll.
+                self.send_header("X-Preview-Ms", str(int(time.monotonic() * 1000)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("Referrer-Policy", "no-referrer")
             self.send_header("Cross-Origin-Resource-Policy", "same-origin")
@@ -130,10 +137,13 @@ def live(args):
     if not args.model.is_file():
         raise ValueError(f"缺少 {args.model}，请先运行 bash scripts/jetson.sh hand-setup")
     frames = Frames()
-    packets = camera_packets(args.model, frames.stop, serial=args.orbbec_serial, ip=args.orbbec_ip)
+    packets = camera_packets(args.model, frames.stop, serial=args.orbbec_serial, ip=args.orbbec_ip,
+                             color_only=args.color_only)
     worker = threading.Thread(target=frames.collect, args=(packets,), daemon=True)
-    with capture_slot(), preview(frames) as (server, url):
+    with capture_slot(), preview(frames, color_only=args.color_only) as (server, url):
         print("相机仅在本机预览，机械臂为仿真。结束后在此终端按 Ctrl+C 释放相机。")
+        if args.color_only:
+            print("仅开启彩色流，使用二维命中判定，无深度数据。")
         worker.start()
         try:
             show(url, args.no_open)
@@ -142,8 +152,9 @@ def live(args):
                 server.handle_request()
                 last = started if frames.latest is None else frames.latest[0] / 1000
                 if time.monotonic() - last > (20 if frames.latest is None else 10):
-                    raise ValueError("持续缺少新鲜画面，请检查相机占用、USB 连接和推理负载。"
-                                     "可先用 python3 -m bayhack rgbd-check 排查。")
+                    hint = ("请检查相机占用和 USB 连接。" if args.color_only else
+                            "可用 python3 -m bayhack.stage --camera --color-only 排查彩深同步问题。")
+                    raise ValueError("持续缺少新鲜画面。" + hint)
             raise ValueError(frames.error)
         finally:
             frames.stop.set()
@@ -156,11 +167,12 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="python -m bayhack.stage", allow_abbrev=False,
                                      description="比赛演示，机械臂仅仿真。默认生成离线单文件。")
     parser.add_argument("--camera", action="store_true", help="用本机 Orbbec 和 MediaPipe 识别手掌")
+    parser.add_argument("--color-only", action="store_true", help="只开彩色流，避免等待深度帧，仅用于二维演示")
     parser.add_argument("--model", type=Path, default=MODEL, help="Hand Landmarker 模型")
     parser.add_argument("--no-open", action="store_true", help="打印地址，不启动浏览器")
     add_orbbec_selection(parser.add_mutually_exclusive_group())
     args = parser.parse_args(argv)
-    if not args.camera and (args.orbbec_ip or args.orbbec_serial or args.model != MODEL):
+    if not args.camera and (args.color_only or args.orbbec_ip or args.orbbec_serial or args.model != MODEL):
         parser.error("实拍选项需要 --camera")
     try:
         if args.camera:

@@ -1,5 +1,6 @@
 """Offline stage camera tests. No SDK, real MediaPipe model or device needed."""
 from base64 import b64decode
+from concurrent.futures import wait
 from contextlib import contextmanager
 from dataclasses import replace
 import json
@@ -69,17 +70,21 @@ class StageCameraTests(unittest.TestCase):
         return self.queue.pop(0)
 
     def packets(self, **kw):
-        return list(stage_camera.camera_packets(MODEL, self.stop, **kw))
+        # Test each observation regardless of CPU scheduling. Slow inference
+        # and bounded waiting are exercised separately with a blocked detector.
+        with patch.object(stage_camera, "wait", lambda jobs, timeout: wait(jobs, timeout=3)):
+            return list(stage_camera.camera_packets(MODEL, self.stop, **kw))
 
     def test_jpeg_and_detection_have_same_orientation_and_depth_uses_native_pixels(self):
         packet, = self.packets(serial="CAM-01")
-        self.camera.assert_called_once_with(serial="CAM-01", ip=None)
+        self.camera.assert_called_once_with(serial="CAM-01", ip=None, preview=True, color_only=False)
         self.frames.assert_called_once_with(self.source.read)
         self.source.read.assert_not_called()
         self.assertEqual(self.options.call_args.kwargs["num_hands"], 2)
         self.assertEqual(self.options.call_args.kwargs["running_mode"], "video")
         self.assertEqual(self.order, ["+detector", "+camera", "+frames", "-frames", "-camera", "-detector"])
         self.assertEqual((packet["id"], packet["ms"], packet["width"], packet["height"]), (1, 12000, 800, 450))
+        self.assertEqual(packet["hand_ms"], packet["ms"])
         self.assertAlmostEqual(packet["delay"], 20.)
         self.assertEqual(len(packet["points"]), 21)
         self.assertEqual(packet["palm"], [.5, .5, 500.])
@@ -99,8 +104,8 @@ class StageCameraTests(unittest.TestCase):
     def test_missing_depth_retains_2d_and_small_image_is_not_enlarged(self):
         self.source.camera = replace(self.source.camera, width=320, height=180)
         self.queue = [replace(self.frame, bgr=self.frame.bgr[:180, :320], depth_m=None)]
-        packet, = self.packets(ip="192.0.2.1")
-        self.camera.assert_called_once_with(ip="192.0.2.1", serial=None)
+        packet, = self.packets(ip="192.0.2.1", color_only=True)
+        self.camera.assert_called_once_with(ip="192.0.2.1", serial=None, preview=True, color_only=True)
         self.assertEqual((packet["width"], packet["height"]), (320, 180))
         self.assertEqual(packet["palm"], [.5, .5, None])
         self.assertEqual(packet["wrist"], [.25, .5, None])
@@ -139,6 +144,50 @@ class StageCameraTests(unittest.TestCase):
             return SimpleNamespace(hand_landmarks=[self.hand])
         self.detect.side_effect = slow
         self.assertEqual(self.packets(), [])
+        self.assertEqual(self.order[-3:], ["-frames", "-camera", "-detector"])
+
+    def test_video_survives_slow_hand_detection_without_retimestamping_or_queuing_it(self):
+        release, started = Event(), Event()
+        def blocked(*_):
+            started.set()
+            if not release.wait(3):
+                raise TimeoutError("Video blocked on detector")
+            return SimpleNamespace(hand_landmarks=[self.hand])
+
+        self.detect.side_effect = blocked
+        self.queue = [replace(self.frame, device_us=1000+i, received_at=12.+.03*i) for i in range(4)]
+        stream = stage_camera.camera_packets(MODEL, self.stop)
+        try:
+            with patch.object(stage_camera, "wait", wraps=wait) as waits:
+                first = next(stream)
+                self.assertTrue(started.wait(1))
+                self.now = 12.05
+                second = next(stream)
+                self.assertEqual(self.detect.call_count, 1)
+                self.assertEqual([first["id"], second["id"]], [1, 2])
+                for packet in (first, second):
+                    self.assertTrue(packet["jpg"])
+                    self.assertIsNone(packet["hand_ms"])
+                    self.assertIsNone(packet["palm"])
+                task, = waits.call_args.args[0]
+                release.set()
+                task.result(timeout=2)
+                started.clear()
+                release.clear()
+                self.now = 12.08
+                third = next(stream)
+                self.assertTrue(started.wait(1))
+                self.assertEqual(self.detect.call_args.args[1], third["ms"])
+                self.assertEqual(third["hand_ms"], first["ms"])
+                self.assertEqual(third["palm"], [.5, .5, 500.])
+                self.now = 12.18
+                fourth = next(stream)
+                self.assertTrue(fourth["jpg"])
+                self.assertIsNone(fourth["hand_ms"])
+                self.assertIsNone(fourth["palm"])
+        finally:
+            release.set()
+            stream.close()
         self.assertEqual(self.order[-3:], ["-frames", "-camera", "-detector"])
 
     def test_early_close_stop_and_inference_error_release_resources(self):

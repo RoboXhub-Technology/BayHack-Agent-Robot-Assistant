@@ -62,6 +62,17 @@ class StageTests(unittest.TestCase):
             self.assertIn("hand-setup", errors.getvalue())
             self.assertIn("离线仿真", errors.getvalue())
 
+    def test_color_only_is_explicit_and_limited_to_camera_preview(self):
+        with patch.object(stage, "live") as live, redirect_stderr(StringIO()):
+            with self.assertRaises(SystemExit):
+                stage.main(["--color-only"])
+            live.assert_not_called()
+            self.assertEqual(stage.main(["--camera"]), 0)
+            self.assertFalse(live.call_args.args[0].color_only)
+            self.assertEqual(stage.main(["--camera", "--color-only"]), 0)
+            self.assertTrue(live.call_args.args[0].color_only)
+        self.assertIn('"colorOnly": true', stage.render(camera=True, color_only=True).decode())
+
     @unittest.skipUnless(shutil.which("node"), "optional Node.js tests")
     def test_hand_game(self):
         subprocess.run(["node", str(Path(__file__).with_name("stage_game.cjs"))], check=True, timeout=10)

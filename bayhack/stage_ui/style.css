@@ -35,7 +35,9 @@ i{border-radius:100%;width:8px;height:8px;background:#44eac0;box-shadow:0 0 0 4p
 #modeTag{color:#97b9c9;font:600 12px ui-monospace,Consolas,monospace;letter-spacing:.08em}
 #center{font-size:13px;border:0;color:var(--green);padding:4px 8px}
 .view{height:clamp(260px,min(calc(100dvh - 436px),34vw),570px);justify-content:center;overflow:hidden;background:#f1f5f8}
-#view{background:#051726}
+#view{background:#051726;position:relative}
+#signal{position:absolute;bottom:8%;color:#fff3d4;background:#13212aed;border:1px solid #ffcc7355;
+  padding:7px 15px;border-radius:20px;pointer-events:none;font-size:14px}
 canvas{display:block;touch-action:none}
 #arm{width:100%;height:100%;cursor:grab}
 #arm:active{cursor:grabbing}

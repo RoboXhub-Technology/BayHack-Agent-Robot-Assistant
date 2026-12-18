@@ -75,7 +75,7 @@ class Camera:
 @dataclass(frozen=True)
 class Frame:
     bgr: np.ndarray
-    depth_m: np.ndarray
+    depth_m: np.ndarray | None  # None only for explicit color-preview fallback.
     device_us: int
     received_at: float
     host_epoch_s: float | None
@@ -131,34 +131,49 @@ class LatestRgbdFrames:
 
 
 class RgbdCamera:
-    def __init__(self, *, ip=None, serial=None):
+    """Require aligned depth by default. Only stage preview may use color alone."""
+    def __init__(self, *, ip=None, serial=None, preview=False, color_only=False):
+        if type(preview) is not bool or type(color_only) is not bool:
+            raise ValueError("preview 和 color_only 需为布尔值")
+        if color_only and not preview:
+            raise ValueError("仅预览模式可以单独开启彩色流")
         self.ip = ip
         self.serial = serial
+        self.preview = preview
+        self.color_only = color_only
 
     def __enter__(self):
         with ExitStack() as stack:
             sdk, self.pipeline = stack.enter_context(open_pipeline(ip=self.ip, serial=self.serial))
             info = self.pipeline.get_device().get_device_info()
-            color, depth = rgbd_profiles(sdk, self.pipeline, info)
+            if self.color_only:
+                color, depth = color_profiles(sdk, self.pipeline, info)[0], None
+            else:
+                color, depth = rgbd_profiles(sdk, self.pipeline, info)
             self.camera = Camera.from_profile(color)
             self.device_name = info.get_name()
             self.profile = {"serial": info.get_serial_number(), "firmware": info.get_firmware_version(),
-                            "d2c": "software", "color": stream_info(color), "depth": stream_info(depth),
+                            "d2c": None if self.color_only else "software", "color": stream_info(color),
+                            "depth": None if self.color_only else stream_info(depth),
                             "K": self.camera.matrix.tolist(), "distortion": self.camera.distortion.tolist()}
             self.decoder = ColorDecoder(color.get_format().name)
             config = sdk.Config()
             config.enable_stream(color)
-            config.enable_stream(depth)
-            # Inter-frame codecs need all color packets, even when depth is missing.
-            modes = sdk.OBFrameAggregateOutputMode
-            config.set_frame_aggregate_output_mode(modes.COLOR_FRAME_REQUIRE if self.decoder.interframe
-                                                   else modes.FULL_FRAME_REQUIRE)
-            self.aligner = sdk.AlignFilter(sdk.OBStreamType.COLOR_STREAM)
-            self.aligner.set_match_target_resolution(True)
+            if not self.color_only:
+                config.enable_stream(depth)
+                # Inter-frame codecs and preview also need unmatched color packets.
+                modes = sdk.OBFrameAggregateOutputMode
+                allow_color = self.preview or self.decoder.interframe
+                config.set_frame_aggregate_output_mode(modes.COLOR_FRAME_REQUIRE if allow_color
+                                                       else modes.FULL_FRAME_REQUIRE)
+                self.aligner = sdk.AlignFilter(sdk.OBStreamType.COLOR_STREAM)
+                self.aligner.set_match_target_resolution(True)
             self.pipeline.start(config)
             stack.callback(self.pipeline.stop)
-            self.pipeline.enable_frame_sync()
+            if not self.color_only:
+                self.pipeline.enable_frame_sync()
             self.last_input_us = self.last_output_us = -1
+            self.last_depth_us = -1
             self.pending = OrderedDict()
             self.resources = stack.pop_all()
         return self
@@ -181,34 +196,60 @@ class RgbdCamera:
         host_stamp = color.get_system_timestamp_us() * 1e-6
         host_age = abs(time.time() - host_stamp)
         host_epoch = host_stamp if host_age < 60 else None
-        depth = pair.get_depth_frame()
-        if (depth and stamp > self.last_output_us and abs(stamp - depth.get_timestamp_us()) <= MAX_SKEW_US
-                and (host_epoch is None or host_age <= MAX_FRAME_AGE_S)):
-            self.pending[stamp] = (pair, received_at, host_epoch)
-            if len(self.pending) > 8:
-                self.pending.popitem(last=False)
+        depth = None if self.color_only else pair.get_depth_frame()
+        if stamp > self.last_output_us and (host_epoch is None or host_age <= MAX_FRAME_AGE_S):
+            depth_us = depth.get_timestamp_us() if depth else None
+            matched = depth_us is not None and abs(stamp - depth_us) <= MAX_SKEW_US
+            # The decoder can emit a previous color packet. Keep its own
+            # arrival and pair under its PTS. A repeated preview PTS must
+            # not make an older packet fresh or give it new depth.
+            keep = stamp not in self.pending if self.preview else matched
+            if keep:
+                self.pending[stamp] = (pair if matched else None, depth_us, received_at, host_epoch)
+                if len(self.pending) > 8:
+                    self.pending.popitem(last=False)
 
         for decoded_stamp, image in reversed(self.decoder.decode(color)):
             candidate = self.pending.pop(decoded_stamp, None)
             if candidate is None or decoded_stamp <= self.last_output_us:
                 continue
-            saved_pair, arrival, epoch = candidate
+            saved_pair, depth_us, arrival, epoch = candidate
             if (time.monotonic() - arrival > MAX_FRAME_AGE_S
                     or (epoch is not None and abs(time.time() - epoch) > MAX_FRAME_AGE_S)):
                 continue
-            frame = self._aligned_frame(saved_pair, image, decoded_stamp, arrival, epoch)
+            if self.preview:
+                frame = self._preview_frame(saved_pair, depth_us, image, decoded_stamp, arrival, epoch)
+            else:
+                frame = self._aligned_frame(saved_pair, image, decoded_stamp, arrival, epoch)
             if frame is not None:
                 self.last_output_us = decoded_stamp
                 return frame
         return None
+
+    def _preview_frame(self, pair, depth_us, image, stamp, arrival, epoch):
+        if image.shape != (self.camera.height, self.camera.width, 3) or image.dtype != np.uint8:
+            raise ValueError("预览彩色图格式或尺寸与相机配置不符")
+        if pair is not None and depth_us > self.last_depth_us:
+            frame = self._aligned_frame(pair, image, stamp, arrival, epoch)
+            if (time.monotonic() - arrival > MAX_FRAME_AGE_S
+                    or (epoch is not None and abs(time.time() - epoch) > MAX_FRAME_AGE_S)):
+                return None
+            if frame is not None:
+                self.last_depth_us = depth_us
+                return frame
+        return Frame(image, None, stamp, arrival, epoch)
 
     def _aligned_frame(self, pair, image, stamp, received_at, host_epoch):
         aligned = self.aligner.process(pair)
         if not aligned:
             return None
         aligned = aligned.as_frame_set()
+        if self.preview and not aligned:
+            return None
         depth = aligned.get_depth_frame()
         if not depth:
+            return None
+        if self.preview and depth.get_timestamp_us() != pair.get_depth_frame().get_timestamp_us():
             return None
         shape = (self.camera.height, self.camera.width)
         if image.shape[:2] != shape or (depth.get_height(), depth.get_width()) != shape:

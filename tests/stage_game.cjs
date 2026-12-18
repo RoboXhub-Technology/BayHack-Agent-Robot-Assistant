@@ -45,3 +45,46 @@ assert.equal(depth.progress,0);
 hit(1110,460);
 assert.equal(hit(1250,540),true);
 assert.equal(depth.samples.length,1);
+
+// Video can run faster than hand detection. Never assign new dwell time to
+// a repeated result or feed visually stabilized coordinates back into scoring.
+require("../bayhack/stage_ui/live.js");
+const preview = new StagePreview();
+let sequence = 0;
+const frame = (ms, hand_ms, x=.65, queued=0) => {
+  const image = {frame:++sequence};
+  preview.push({id:sequence,ms,hand_ms,delay:5,palm:[x,.42,510],wrist:[x,.61,530]},image,
+    ms+queued+5,ms+queued+8,ms+queued);
+  return preview.read(ms+queued+10);
+};
+assert.equal(preview.read(0).state,"starting");
+const first = frame(1000,1000);
+assert.equal(first.raw.hand_ms,1000);
+assert.equal(preview.read(1020).raw,null);
+const repeated = frame(1030,1000);
+assert.equal(repeated.raw,null);
+assert.notEqual(repeated.image,first.image);
+const shifted = frame(1060,1030,.66);
+assert.equal(shifted.raw.hand_ms,1030);
+assert.equal(shifted.raw.palm[0],.66);
+assert.ok(shifted.overlay.palm[0]>.65 && shifted.overlay.palm[0]<.66);
+assert.equal(frame(1090,1040,.68,220).raw,null); // detector age includes time on server
+assert.equal(frame(1330,null).raw,null);
+const visible = frame(1360,1350);
+assert.equal(visible.raw.hand_ms,1350);
+preview.error();
+assert.equal(preview.read(1380).image,visible.image);
+assert.equal(preview.read(1400).state,"hold");
+assert.equal(preview.read(1410).raw,undefined);
+assert.equal(frame(1420,1350).raw,null);
+const recovered = frame(1450,1450);
+const held = preview.read(2080);
+assert.equal(held.state,"hold");
+assert.equal(held.image,recovered.image);
+assert.equal(held.overlay,undefined);
+assert.equal(preview.read(3500).state,"lost");
+assert.equal(preview.read(3501).image,undefined);
+assert.equal(frame(3510,3510).state,"live");
+preview.reset();
+assert.equal(preview.read(3520).image,undefined);
+assert.equal(frame(3530,3510).raw,null);

@@ -222,7 +222,13 @@
     c.save();
     c.lineCap = c.lineJoin = "round";
     if (data.virtual) c.drawImage(grid(canvas,w,h,u),0,0);
-    else if (data.image?.naturalWidth) c.drawImage(data.image,0,0,w,h);
+    else if (data.image?.naturalWidth) {
+      c.drawImage(data.image,0,0,w,h);
+      if (data.opacity<1) {
+        c.fillStyle = "rgba(4,20,35,"+(1-data.opacity)+")";
+        c.fillRect(0,0,w,h);
+      }
+    }
     else {
       c.fillStyle = "#041423";
       c.fillRect(0,0,w,h);

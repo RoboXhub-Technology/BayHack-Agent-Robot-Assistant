@@ -84,7 +84,7 @@ class PreviewTests(unittest.TestCase):
         with patch.object(stage, "render", return_value=b"page") as render, \
                 patch.object(stage, "time", SimpleNamespace(monotonic=lambda: 10.)), \
                 stage.preview(frames) as (server, url):
-            render.assert_called_once_with(camera=True)
+            render.assert_called_once_with(camera=True, color_only=False)
             local = urlsplit(url)
             self.assertEqual(server.server_address, ("127.0.0.1", local.port))
             self.assertEqual(local.hostname, "127.0.0.1")
@@ -101,6 +101,8 @@ class PreviewTests(unittest.TestCase):
                     if status in (200, 204, 503):
                         mime = "text/html" if path == local.path else "application/json"
                         self.assertEqual(response.headers.get_content_type(), mime)
+                        if status == 200 and mime == "application/json":
+                            self.assertEqual(response.getheader("X-Preview-Ms"), "10000")
                         self.assertEqual(response.getheader("Cache-Control"), "no-store")
                         self.assertEqual(response.getheader("Referrer-Policy"), "no-referrer")
                         self.assertEqual(response.getheader("Cross-Origin-Resource-Policy"), "same-origin")

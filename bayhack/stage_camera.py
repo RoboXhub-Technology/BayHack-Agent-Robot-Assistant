@@ -1,5 +1,6 @@
 """Single-hand camera packets for the stage display, independent of the robot."""
 from base64 import b64encode
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import ExitStack
 import math
 from pathlib import Path
@@ -28,11 +29,11 @@ def _landmarks(hands, camera, depth):
     return points, location(*palm, radius=4), location(*points[0], radius=3)
 
 
-def camera_packets(model: Path, stop: Event, *, serial=None, ip=None):
-    """Yield fresh, unmirrored JPEG frames and optional normalized 2D/optical-Z measurements.
+def camera_packets(model: Path, stop: Event, *, serial=None, ip=None, color_only=False):
+    """Yield fresh JPEGs with separately timestamped 2D/optical-Z measurements.
 
-    No frame is emitted during a stall. Consumers stopping early should close
-    the generator so the reader thread is joined before the camera closes.
+    Only one inference may be in flight. Its color, depth and timestamp always
+    come from the same observation. New video never gives an old hand a new ID.
     """
     if stop.is_set():
         return
@@ -59,17 +60,28 @@ def camera_packets(model: Path, stop: Event, *, serial=None, ip=None):
         detector = stack.enter_context(vision.HandLandmarker.create_from_options(options))
         if stop.is_set():
             return
-        capture = stack.enter_context(RgbdCamera(serial=serial, ip=ip))
+        capture = stack.enter_context(RgbdCamera(serial=serial, ip=ip, preview=True, color_only=color_only))
         frames = stack.enter_context(LatestRgbdFrames(capture.read))
+        worker = stack.enter_context(ThreadPoolExecutor(max_workers=1, thread_name_prefix="stage-hand"))
         camera = capture.camera
         width = min(camera.width, 800)
         height = round(camera.height * width / camera.width)
         last_device_us = last_ms = -1
         packet_id = 0
+        job = observation = None
+
+        def detect(view, frame, stamp):
+            image = mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(view, cv2.COLOR_BGR2RGB))
+            result = detector.detect_for_video(image, stamp)
+            hand = _landmarks(result.hand_landmarks, camera, frame.depth_m)
+            return stamp, frame.received_at, frame.host_epoch_s, hand
+
         while not stop.is_set():
             frame = frames.read()
             if stop.is_set():
                 return
+            if job is not None and job.done():
+                observation, job = job.result(), None
             if (frame is None or not math.isfinite(frame.device_us) or frame.device_us <= last_device_us
                     or not 0 <= time.monotonic() - frame.received_at <= MAX_FRAME_AGE_S):
                 continue
@@ -82,15 +94,15 @@ def camera_packets(model: Path, stop: Event, *, serial=None, ip=None):
             view = frame.bgr
             if width < camera.width:
                 view = cv2.resize(view, (width, height), interpolation=cv2.INTER_AREA)
-            image = mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(view, cv2.COLOR_BGR2RGB))
-            result = detector.detect_for_video(image, ms)
-            if stop.is_set():
-                return
-            points, palm, wrist = _landmarks(result.hand_landmarks, camera, frame.depth_m)
+            if job is None:
+                job = worker.submit(detect, view, frame, ms)
             ok, jpeg = cv2.imencode(".jpg", view, [cv2.IMWRITE_JPEG_QUALITY, 82])
             if not ok:
                 raise ValueError("比赛画面 JPEG 编码失败")
             jpg = b64encode(jpeg).decode("ascii")
+            # Overlap JPEG and detection. Never stall video for a slow CPU pass.
+            if wait([job], timeout=.008).done:
+                observation, job = job.result(), None
             elapsed = time.monotonic() - frame.received_at
             if stop.is_set():
                 return
@@ -98,6 +110,14 @@ def camera_packets(model: Path, stop: Event, *, serial=None, ip=None):
                 continue
             if frame.host_epoch_s is not None and not abs(time.time() - frame.host_epoch_s) <= .20:
                 continue
+            hand_ms = points = palm = wrist = None
+            if observation is not None:
+                stamp, arrival, epoch, hand = observation
+                if (0 <= time.monotonic()-arrival <= MAX_FRAME_AGE_S and
+                        (epoch is None or abs(time.time()-epoch) <= .20)):
+                    hand_ms = stamp
+                    points, palm, wrist = hand
             packet_id += 1
             yield {"id": packet_id, "jpg": jpg, "width": width, "height": height, "ms": ms,
-                   "points": points, "palm": palm, "wrist": wrist, "delay": elapsed * 1000}
+                   "hand_ms": hand_ms, "points": points, "palm": palm, "wrist": wrist,
+                   "delay": elapsed * 1000}
