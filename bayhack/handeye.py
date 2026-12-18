@@ -10,6 +10,8 @@ import tempfile
 
 import numpy as np
 
+from .orbbec import add_orbbec_selection
+
 SCHEMA = 1
 MIN_FIT = 10
 MIN_VALIDATION = 4
@@ -256,6 +258,7 @@ def main(argv=None):
     capture.add_argument("--out", type=Path, required=True)
     capture.add_argument("--base-frame", default="base_link")
     capture.add_argument("--tool-frame", default="gripper_end")
+    add_orbbec_selection(capture.add_mutually_exclusive_group())
     synthetic = sub.add_parser("synthetic", help="生成可复现的标定测试数据")
     synthetic.add_argument("--out", type=Path, required=True)
     fit = sub.add_parser("solve", help="拟合外参并独立验证")
@@ -271,7 +274,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.command == "capture":
         from .handeye_capture import capture_session
-        capture_session(args.out, args.base_frame, args.tool_frame)
+        capture_session(args.out, args.base_frame, args.tool_frame, ip=args.orbbec_ip, serial=args.orbbec_serial)
     elif args.command == "synthetic":
         save_json(args.out, synthetic_data())
     else:

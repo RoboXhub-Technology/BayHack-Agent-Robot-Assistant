@@ -109,13 +109,13 @@ def _observe(tips, camera, frame, tf):
                        transform, [list(map(float, p)) for p in tips])
 
 
-def capture_session(path, base_frame, tool_frame):
+def capture_session(path, base_frame, tool_frame, *, ip=None, serial=None):
     if path.exists():
         raise FileExistsError(f"采样文件已存在 {path}，请给本次采样取新文件名")
     tracker, stable = TipTracker(), StableSamples()
     split = "fit"
     last_frame_time = None
-    with RobotTF(base_frame, tool_frame) as tf, RgbdCamera() as camera:
+    with RobotTF(base_frame, tool_frame) as tf, RgbdCamera(ip=ip, serial=serial) as camera:
         data = {"schema": SCHEMA, "units": "m", "camera": camera.profile, "samples": [],
                 "base_frame": base_frame, "tool_frame": tool_frame, "session_id": uuid4().hex}
         try:

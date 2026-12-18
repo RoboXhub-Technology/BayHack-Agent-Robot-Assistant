@@ -9,6 +9,7 @@ import sys
 import cv2
 
 from .client import LocalModel
+from .orbbec import add_orbbec_selection
 from .planning import Observation, pick_to_tray
 from .vision import data_uri, pixel_box, read_frame, save
 
@@ -20,6 +21,8 @@ def arguments(argv):
     sub.add_parser("smoke", help="用真实模型测试已知目标和不存在的目标")
     demo = sub.add_parser("demo", help="离线测试图和模拟臂，不需要模型")
     demo.add_argument("--out", type=Path)
+    rgbd = sub.add_parser("rgbd-check", help="检查 Orbbec 彩深同步、对齐和有效深度")
+    add_orbbec_selection(rgbd.add_mutually_exclusive_group())
     for name, help_text in [
         ("capture", "保存单帧，无需模型"), ("ask", "单图问答"),
         ("plan", "定位目标并预览取放"), ("bench", "重复同一张图的定位请求")]:
@@ -27,7 +30,8 @@ def arguments(argv):
         source = cmd.add_mutually_exclusive_group(required=True)
         source.add_argument("--image", type=Path, help="本地图片")
         source.add_argument("--camera", type=int, help="OpenCV 相机编号，Linux 对应 /dev/videoN")
-        source.add_argument("--orbbec", action="store_true", help="用 Orbbec SDK v2 读取彩色帧")
+        source.add_argument("--orbbec", action="store_true", help="从单台 USB Orbbec 相机读取彩色帧")
+        add_orbbec_selection(source)
         source.add_argument("--sample", action="store_true", help="使用内置几何图案")
         cmd.add_argument("--max-side", type=int, default=960, help="等比缩放长边，默认 960")
         if name == "ask":
@@ -88,6 +92,10 @@ def benchmark(client, uri, target, runs):
 
 
 def execute(args):
+    if args.command == "rgbd-check":
+        from .rgbd import check_rgbd
+
+        return check_rgbd(ip=args.orbbec_ip, serial=args.orbbec_serial)
     if args.command == "health":
         return LocalModel().health()
     if args.command == "smoke":

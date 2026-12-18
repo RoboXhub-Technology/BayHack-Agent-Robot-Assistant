@@ -23,7 +23,7 @@ def camera_frame(index):
         if not device.isOpened():
             hint = ""
             if backend == cv2.CAP_V4L2:
-                hint = "用 v4l2-ctl --list-devices 核对彩色节点。Gemini 336L 可用 --orbbec。"
+                hint = "用 v4l2-ctl --list-devices 核对彩色节点。Orbbec USB 相机可用 --orbbec。"
             raise ValueError(f"无法打开相机 {index}，请检查权限、占用和设备编号。{hint}")
         device.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
         device.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
@@ -37,15 +37,17 @@ def camera_frame(index):
 
 
 def read_frame(args):
+    ip = getattr(args, "orbbec_ip", None)
+    serial = getattr(args, "orbbec_serial", None)
     if args.image is not None:
         data = np.fromfile(args.image, dtype=np.uint8)
         frame = cv2.imdecode(data, cv2.IMREAD_COLOR) if data.size else None
         if frame is None:
             raise ValueError(f"无法解码图片 {args.image}")
-    elif getattr(args, "orbbec", False):
+    elif getattr(args, "orbbec", False) or ip is not None or serial is not None:
         from .orbbec import orbbec_frame
 
-        frame = orbbec_frame()
+        frame = orbbec_frame(ip=ip, serial=serial)
     elif args.camera is not None:
         if args.camera < 0:
             raise ValueError("相机编号必须为非负整数")

@@ -97,7 +97,7 @@ python -m pip install "numpy==1.26.4" "opencv-python==4.11.0.86" "pyorbbecsdk2==
 python -m pip check
 ```
 
-一次连接一台 Orbbec 相机。`capture` 单独验证设备和 RGB 输出。后续可以对同一帧问答，或直接用 `ask --orbbec` 取一张新图。
+单台 USB Orbbec 直接用 `--orbbec`。连接多台时，改用 `--orbbec-serial` 并填写目标相机的序列号。`capture` 单独验证设备和 RGB 输出。后续可以对同一帧问答，或直接用 `ask --orbbec` 取一张新图。
 
 ```bash
 frame="runs/gemini-$(date +%Y%m%d-%H%M%S).jpg"
@@ -115,6 +115,24 @@ python "$orbbec_setup"
 ```
 
 若仍失败，保留 `capture` 的完整报错，并记录 `lsusb -t`、`v4l2-ctl --list-devices` 和 SDK 版本。若能打开设备但彩色帧超时，用 Orbbec Viewer 单开 Color 流检查出图，再关闭 Viewer 重试。
+
+### Orbbec Femto Mega
+
+复用 `bash scripts/jetson.sh hand-setup` 创建的环境。Femto Mega 的 SDK v2 固件要求为 1.3.0 或以上。Linux USB 连接时，SDK 会为 Femto Mega 选 V4L2，为 Gemini 336L 选 LibUVC。网口连接时，先用 Orbbec Viewer 确认相机的 IPv4 地址以及 Jetson 可达性，关闭 Viewer 后再取流。[SDK v2 设备和固件兼容性](https://orbbec.github.io/pyorbbecsdk/source/1_overview/Introduction.html#v2-main-branch) · [Orbbec 网口代码示例](https://github.com/orbbec/pyorbbecsdk/blob/v2-main/examples/beginner/08_net_device.py)
+
+```bash
+source .runtime/hand-venv/bin/activate
+
+# 单台 USB 相机
+python -m bayhack rgbd-check
+python -m bayhack capture --orbbec --out runs/femto-usb.jpg
+
+# 网口相机。示例 IP 换成实测地址
+python -m bayhack rgbd-check --orbbec-ip 192.168.1.10
+python -m bayhack capture --orbbec-ip 192.168.1.10 --out runs/femto-net.jpg
+```
+
+`rgbd-check` 输出设备名、序列号、实际彩色和深度模式、对齐后有效深度像素比例以及深度中位数（mm）。检查时让桌面和物体落在深度相机视野内。若 RGB 正常而彩深对齐超时，用 Viewer 核对 Color 与 Depth 能否同时出图，再记录相机固件和连接方式。网口压缩彩色流的解码由 SDK 的 PyAV 依赖提供。
 
 ## 可重复的时延与质量对比
 

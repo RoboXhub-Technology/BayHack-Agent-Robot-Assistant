@@ -1,11 +1,17 @@
-"""Gemini RGB-D frames aligned to the native color image, in meters."""
+"""Capture Orbbec RGB-D frames aligned to the native color image, in meters."""
+from collections import OrderedDict
+from contextlib import ExitStack
 from dataclasses import dataclass
 import time
 
 import cv2
 import numpy as np
 
-from .orbbec import frame_to_bgr, open_usb_pipeline
+from .orbbec import ColorDecoder, color_profiles, open_pipeline, sdk_to_stderr, stream_info, video_profiles
+
+DEPTH_FORMATS = {"Y16", "Z16"}
+MAX_SKEW_US = 25_000
+MAX_FRAME_AGE_S = 0.15
 
 
 @dataclass(frozen=True)
@@ -75,76 +81,125 @@ class Frame:
 
 
 class RgbdCamera:
+    def __init__(self, *, ip=None, serial=None):
+        self.ip = ip
+        self.serial = serial
+
     def __enter__(self):
-        try:
-            import pyorbbecsdk as sdk
-        except ImportError as error:
-            raise ValueError("请使用装有 pyorbbecsdk2 的 Gemini Python 环境") from error
-        self.sdk = sdk
-        self.context, self.pipeline = open_usb_pipeline(sdk)
-        self.last_us = -1
-        color_list = self.pipeline.get_stream_profile_list(sdk.OBSensorType.COLOR_SENSOR)
-        depth_list = self.pipeline.get_stream_profile_list(sdk.OBSensorType.DEPTH_SENSOR)
-        color = color_list.get_default_video_stream_profile()
-        depth = depth_list.get_default_video_stream_profile()
-        if depth.get_fps() != color.get_fps():
-            depth = depth_list.get_video_stream_profile(depth.get_width(), depth.get_height(),
-                                                        depth.get_format(), color.get_fps())
-        self.camera = Camera.from_profile(color)
-        info = self.pipeline.get_device().get_device_info()
-        self.profile = {"serial": info.get_serial_number(), "firmware": info.get_firmware_version(),
-                        "d2c": "software", "color": self._stream_info(color), "depth": self._stream_info(depth),
-                        "K": self.camera.matrix.tolist(), "distortion": self.camera.distortion.tolist()}
-        config = sdk.Config()
-        config.enable_stream(color)
-        config.enable_stream(depth)
-        self.aligner = sdk.AlignFilter(sdk.OBStreamType.COLOR_STREAM)
-        self.pipeline.start(config)
-        try:
+        with ExitStack() as stack:
+            sdk, self.pipeline = stack.enter_context(open_pipeline(ip=self.ip, serial=self.serial))
+            info = self.pipeline.get_device().get_device_info()
+            color, depth = rgbd_profiles(sdk, self.pipeline, info)
+            self.camera = Camera.from_profile(color)
+            self.device_name = info.get_name()
+            self.profile = {"serial": info.get_serial_number(), "firmware": info.get_firmware_version(),
+                            "d2c": "software", "color": stream_info(color), "depth": stream_info(depth),
+                            "K": self.camera.matrix.tolist(), "distortion": self.camera.distortion.tolist()}
+            self.decoder = ColorDecoder(color.get_format().name)
+            config = sdk.Config()
+            config.enable_stream(color)
+            config.enable_stream(depth)
+            # Inter-frame codecs need all color packets, even when depth is missing.
+            modes = sdk.OBFrameAggregateOutputMode
+            config.set_frame_aggregate_output_mode(modes.COLOR_FRAME_REQUIRE if self.decoder.interframe
+                                                   else modes.FULL_FRAME_REQUIRE)
+            self.aligner = sdk.AlignFilter(sdk.OBStreamType.COLOR_STREAM)
+            self.aligner.set_match_target_resolution(True)
+            self.pipeline.start(config)
+            stack.callback(self.pipeline.stop)
             self.pipeline.enable_frame_sync()
-        except BaseException:
-            self.pipeline.stop()
-            raise
+            self.last_input_us = self.last_output_us = -1
+            self.pending = OrderedDict()
+            self.resources = stack.pop_all()
         return self
 
-    @staticmethod
-    def _stream_info(stream):
-        return [stream.get_width(), stream.get_height(), stream.get_fps(), stream.get_format().name]
-
-    def __exit__(self, *_):
-        self.pipeline.stop()
+    def __exit__(self, *exc):
+        return self.resources.__exit__(*exc)
 
     def read(self):
         pair = self.pipeline.wait_for_frames(200)
         if not pair:
             return None
-        color, depth = pair.get_color_frame(), pair.get_depth_frame()
-        if not color or not depth:
+        color = pair.get_color_frame()
+        if not color:
             return None
         received_at = time.monotonic()
         stamp = color.get_timestamp_us()
-        if stamp <= self.last_us or abs(stamp - depth.get_timestamp_us()) > 25_000:
+        if stamp == self.last_input_us or (stamp < self.last_input_us and not self.decoder.interframe):
             return None
-        self.last_us = stamp
+        self.last_input_us = stamp
         host_stamp = color.get_system_timestamp_us() * 1e-6
-        host_epoch = host_stamp if abs(time.time() - host_stamp) < 60 else None
-        if host_epoch is not None and abs(time.time() - host_epoch) > 0.15:
-            return None
+        host_age = abs(time.time() - host_stamp)
+        host_epoch = host_stamp if host_age < 60 else None
+        depth = pair.get_depth_frame()
+        if (depth and stamp > self.last_output_us and abs(stamp - depth.get_timestamp_us()) <= MAX_SKEW_US
+                and (host_epoch is None or host_age <= MAX_FRAME_AGE_S)):
+            self.pending[stamp] = (pair, received_at, host_epoch)
+            if len(self.pending) > 8:
+                self.pending.popitem(last=False)
+
+        for decoded_stamp, image in reversed(self.decoder.decode(color)):
+            candidate = self.pending.pop(decoded_stamp, None)
+            if candidate is None or decoded_stamp <= self.last_output_us:
+                continue
+            saved_pair, arrival, epoch = candidate
+            if (time.monotonic() - arrival > MAX_FRAME_AGE_S
+                    or (epoch is not None and abs(time.time() - epoch) > MAX_FRAME_AGE_S)):
+                continue
+            frame = self._aligned_frame(saved_pair, image, decoded_stamp, arrival, epoch)
+            if frame is not None:
+                self.last_output_us = decoded_stamp
+                return frame
+        return None
+
+    def _aligned_frame(self, pair, image, stamp, received_at, host_epoch):
         aligned = self.aligner.process(pair)
         if not aligned:
             return None
         aligned = aligned.as_frame_set()
-        color, depth = aligned.get_color_frame(), aligned.get_depth_frame()
-        if not color or not depth:
+        depth = aligned.get_depth_frame()
+        if not depth:
             return None
-        image = frame_to_bgr(color)
         shape = (self.camera.height, self.camera.width)
         if image.shape[:2] != shape or (depth.get_height(), depth.get_width()) != shape:
             raise ValueError("D2C 的图像尺寸与彩色内参不符")
-        if depth.get_format().name not in ("Y16", "Z16"):
+        if depth.get_format().name not in DEPTH_FORMATS:
             raise ValueError("对齐后的深度流须为 16 位深度")
         scale = depth.get_depth_scale() * 0.001
         if not np.isfinite(scale) or scale <= 0:
-            raise ValueError("Gemini 深度比例无效")
+            raise ValueError("Orbbec 深度比例无效")
         meters = np.frombuffer(depth.get_data(), dtype=np.uint16).reshape(shape).astype(np.float32) * scale
         return Frame(image, meters, stamp, received_at, host_epoch)
+
+
+def rgbd_profiles(sdk, pipeline, info):
+    colors = color_profiles(sdk, pipeline, info)
+    depth_list = pipeline.get_stream_profile_list(sdk.OBSensorType.DEPTH_SENSOR)
+    depths = list(video_profiles(depth_list, DEPTH_FORMATS))
+    if not depths:
+        raise ValueError("相机没有可用的 Y16 或 Z16 深度流")
+    preferred_depth = stream_info(depths[0])
+    for color in colors:
+        if color.get_fps() < min(15, colors[0].get_fps()):
+            continue
+        same_rate = [depth for depth in depths if depth.get_fps() == color.get_fps()]
+        if same_rate:
+            return color, min(same_rate, key=lambda depth: stream_info(depth)[:2] != preferred_depth[:2])
+    # Ethernet modes can expose different color and depth rates. Each frameset is still checked for skew.
+    color = colors[0]
+    return color, min(depths, key=lambda depth: abs(depth.get_fps() - color.get_fps()))
+
+
+def check_rgbd(*, ip=None, serial=None):
+    with sdk_to_stderr(), RgbdCamera(ip=ip, serial=serial) as camera:
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline:
+            frame = camera.read()
+            if frame is None:
+                continue
+            valid = frame.depth_m[(frame.depth_m > 0) & np.isfinite(frame.depth_m)]
+            if valid.size:
+                return {"device": camera.device_name, "connection": "ethernet" if ip is not None else "usb",
+                        **camera.profile, "depth_valid_percent": round(100 * valid.size / frame.depth_m.size, 2),
+                        "depth_median_mm": round(float(np.median(valid) * 1000), 1)}
+    raise ValueError("等待有效的彩深对齐帧超时。请关闭其他取流程序，并在相机有效距离内放置物体。")

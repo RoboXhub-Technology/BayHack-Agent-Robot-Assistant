@@ -13,6 +13,7 @@ import cv2
 import numpy as np
 
 from .handeye import read_json, rigid_transform, vector
+from .orbbec import add_orbbec_selection
 from .rgbd import RgbdCamera
 from .robot_tf import RobotTF
 
@@ -185,7 +186,7 @@ def run(args):
         min_tracking_confidence=0.60,
     )
     with ExitStack() as stack:
-        capture = stack.enter_context(RgbdCamera())
+        capture = stack.enter_context(RgbdCamera(ip=args.orbbec_ip, serial=args.orbbec_serial))
         camera = capture.camera
         detector = stack.enter_context(vision.HandLandmarker.create_from_options(options))
         tf, base_from_camera, tool_offset = None, None, None
@@ -293,6 +294,7 @@ def run(args):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True, help="MediaPipe hand_landmarker.task")
+    add_orbbec_selection(parser.add_mutually_exclusive_group())
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--depth-mm", type=float, help="虚拟交互平面的光学深度")
     mode.add_argument("--plane-base-z-mm", type=float, help="基座坐标系中虚拟交互平面高度，需要已验收外参")

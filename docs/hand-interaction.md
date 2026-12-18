@@ -1,6 +1,6 @@
-# Gemini 336L 手部交互与无标记外参标定
+# Orbbec 手部交互与无标记外参标定
 
-基线为 Jetson AGX Orin、固定在工位外侧的 Gemini 336L、B601-RS 和 ROS 2 Humble。标定与手部交互程序以只读方式获取图像或 TF。手掌匹配结果只推进屏幕里的虚拟目标。
+基线为 Jetson AGX Orin、固定在工位外侧的 Gemini 336L 或 Femto Mega、B601-RS 和 ROS 2 Humble。标定与手部交互程序以只读方式获取图像或 TF。手掌匹配结果只推进屏幕里的虚拟目标。
 
 | 入口 | 当前能力 |
 | --- | --- |
@@ -37,16 +37,25 @@ source /opt/ros/humble/setup.bash
 source ~/rebotarm_ros2/install/setup.bash
 export ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID=42
 source .runtime/hand-venv/bin/activate
-python -c 'import cv2, pyorbbecsdk, rclpy, tf2_ros; print("Gemini and ROS OK")'
+python -c 'import cv2, pyorbbecsdk, rclpy, tf2_ros; print("Orbbec and ROS OK")'
 ```
 
-在 Jetson 桌面终端打开标定窗口。若已有 Viewer 或颠球视觉进程在读相机，先释放相机。默认 USB 单相机，彩色与深度用 SDK 同步并软件对齐到原彩色分辨率。设备权限和驱动按之前的配置处理。[Gemini 相机排障](debug.md#orbbec-gemini-336l) · [Orbbec 软件 D2C 示例](https://orbbec.github.io/pyorbbecsdk/en/source/3_QuickStarts/QuickStart.html)
+在 Jetson 桌面终端打开标定窗口。若已有 Viewer 或颠球视觉进程在读相机，先释放相机。程序默认选择单台 USB Orbbec，相机彩色与深度由 SDK 同步并软件对齐到原彩色分辨率。两台 USB 相机同时接入时，在下文所有现场相机命令后添加 `--orbbec-serial` 和目标序列号。Femto Mega 走网口时，改用 `--orbbec-ip` 和实际地址。[Gemini 336L 排障](debug.md#orbbec-gemini-336l) · [Femto Mega 接入](debug.md#orbbec-femto-mega) · [Orbbec 软件 D2C 示例](https://github.com/orbbec/pyorbbecsdk/blob/v2-main/examples/beginner/03_color_and_depth_aligned.py)
+
+换相机时先跑 `python -m bayhack rgbd-check` 看彩深模式有效，再为新相机采独立标定。以下是 Femto Mega 网口示例。后续预览和复验取样继续带同一个 IP 参数。
+
+```bash
+camera_ip=192.168.1.10  # 换成 Femto Mega 的实际地址
+python -m bayhack rgbd-check --orbbec-ip "$camera_ip"
+python -m bayhack.handeye capture --orbbec-ip "$camera_ip" --out runs/femto-points.json
+python -m bayhack.handeye solve runs/femto-points.json --out runs/femto-calibration.json
+```
 
 若 Python 找不到 `tf2_ros`，可通过 APT 补上 `ros-humble-tf2-ros-py`。标定需要 Seeed 控制器通过 `robot_state_publisher` 发布 TF。沿用已经调通的 `model:=rs channel:=can2`，控制器终端和标定终端都设置 `ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID=42`。若窗口显示 TF 无效，在同一 ROS 域运行 `ros2 run tf2_ros tf2_echo base_link gripper_end` 检查位姿发布，并核对工具坐标系。[Seeed 工位接线和启动](../skills/rebot-b601-rs/references/operator.md)
 
-仅采样时，也可用已有能同时导入 `pyorbbecsdk`、`cv2`、`rclpy` 和 `tf2_ros` 的 Gemini 环境。`hand-setup` 为手部预览安装支持 Python 3.10 和 Linux aarch64 的 MediaPipe 1.4.0，保留 Gemini 使用的 `opencv-python` 作为 `cv2` 的唯一来源。MediaPipe 包元数据中的 `opencv-contrib-python` 依赖会让此环境的 `pip check` 报缺项。
+仅采样时，也可用已有能同时导入 `pyorbbecsdk`、`cv2`、`rclpy` 和 `tf2_ros` 的环境。`hand-setup` 为手部预览安装支持 Python 3.10 和 Linux aarch64 的 MediaPipe 1.4.0，保留 `opencv-python` 作为 `cv2` 的唯一来源。MediaPipe 包元数据中的 `opencv-contrib-python` 依赖会让此环境的 `pip check` 报缺项。
 
-手部使用 MediaPipe Hand Landmarker，深度使用 Gemini。先测手部 CPU 延迟，再分别加入 Face Landmarker 的 blendshape 系数和 Pose Landmarker 的人体关键点。若需要表情类别，可按展示场景在 blendshape 上做分类。YOLO-Pose 适合有标注数据时训练定制关键点。通用人体姿态权重不提供手掌的 21 个关键点。[MediaPipe Python 安装支持](https://ai.google.dev/edge/mediapipe/solutions/setup_python) · [Hand Landmarker API](https://ai.google.dev/edge/mediapipe/solutions/vision/hand_landmarker/python)
+手部使用 MediaPipe Hand Landmarker，深度使用 Orbbec 对齐到彩色图的深度流。先测手部 CPU 延迟，再分别加入 Face Landmarker 的 blendshape 系数和 Pose Landmarker 的人体关键点。若需要表情类别，可按展示场景在 blendshape 上做分类。YOLO-Pose 适合有标注数据时训练定制关键点。通用人体姿态权重不提供手掌的 21 个关键点。[MediaPipe Python 安装支持](https://ai.google.dev/edge/mediapipe/solutions/setup_python) · [Hand Landmarker API](https://ai.google.dev/edge/mediapipe/solutions/vision/hand_landmarker/python)
 
 ## 2. 无标记采样与求解
 
@@ -109,7 +118,7 @@ python -m bayhack.hand_view --model .runtime/hand-models/hand_landmarker.task \
   --calibration runs/stage-calibration.json --lift-mm 50
 ```
 
-MediaPipe 的图像关键点提供像素位置。米制 Z 和基座坐标来自对齐的 Gemini 深度与外参。程序显示从帧收到到手部处理完成的滚动 P95，退出窗口时打印 P50、P95 和无效取帧或超龄次数。可以用同一机位分别测独立运行与并跑 Qwen 各 60 秒，记录耗时和无效帧。标定通过后，再用实际手掌在演示位置测试遮挡和深度抖动。
+MediaPipe 的图像关键点提供像素位置。米制 Z 和基座坐标来自对齐的深度与外参。程序显示从帧收到到手部处理完成的滚动 P95，退出窗口时打印 P50、P95 和无效取帧或超龄次数。可以用同一机位分别测独立运行与并跑 Qwen 各 60 秒，记录耗时和无效帧。标定通过后，再用实际手掌在演示位置测试遮挡和深度抖动。
 
 ## 4. 硬件断开时先验收算法
 
