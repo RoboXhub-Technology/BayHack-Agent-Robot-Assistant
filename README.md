@@ -15,6 +15,8 @@
 
 **请保持机械臂停机和动作锁定。** 示教器不连接真机，不启动服务，无需 ROS、CAN、相机、手眼标定或模型权重。[图文操作指南与点位格式](docs/teach.md)
 
+在桌面终端运行 `python3 -m bayhack.calibrate`，可用内置点位或示教器导出的 JSON 演练双指尖跟踪、自动采样和独立验证。[图形化标定与录制回放](docs/auto-calibration.md)
+
 ## 1. 在 Jetson 准备仓库
 
 目标基线为 JetPack 6.2.3、Jetson Linux 36.5.2、Ubuntu 22.04、CUDA 12.6、系统 Python 3.10。已有配套的 JetPack 6.x 环境可先检查。不要在 Jetson 上混装桌面版显卡驱动。首次调试无需机械臂供电。

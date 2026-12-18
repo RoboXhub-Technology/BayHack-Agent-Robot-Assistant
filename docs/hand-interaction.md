@@ -24,6 +24,7 @@ python -m bayhack.rs lock
 
 | 入口 | 当前能力 |
 | --- | --- |
+| [`python3 -m bayhack.calibrate`](auto-calibration.md) | 图形化虚拟标定、已有彩深与位姿录制回放，或只读相机双指尖跟踪 |
 | `python -m bayhack.handeye capture` | 只读彩深和 TF，点选两个指尖后自动跟踪、停稳保存。可选 `--rs-monitor can2` 只读监测机械臂反馈 |
 | `python -m bayhack.handeye solve` | 离线估计 `base_from_camera` 和指尖中点相对 `gripper_end` 的偏移，列出剔除点和独立验证误差 |
 | `python -m bayhack.handeye verify` | 离线读取原外参和另一轮样本，复验当前工位 |

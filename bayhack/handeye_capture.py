@@ -1,7 +1,5 @@
 """Track two user-seeded tip features and auto-record only stable observations."""
-from collections import deque
 from contextlib import ExitStack
-from dataclasses import dataclass
 import time
 from uuid import uuid4
 
@@ -9,6 +7,7 @@ import cv2
 import numpy as np
 
 from .handeye import SCHEMA, save_json
+from .handeye_samples import Observation, StableSamples, new_pose
 from .rgbd import LatestRgbdFrames, RgbdCamera
 from .robot_tf import RobotTF
 from .sample_feedback import SampleFeedback
@@ -49,55 +48,6 @@ class TipTracker:
                     self.tips = [tuple(p) for p in next_tips]
         self.previous = gray
         return self.tips
-
-
-@dataclass(frozen=True)
-class Observation:
-    timestamp: float
-    pose_stamp_ns: int
-    camera_stamp_us: int
-    camera_point: np.ndarray
-    base_from_tool: np.ndarray
-    tip_pixels: list
-
-
-class StableSamples:
-    def __init__(self):
-        self.window = deque()
-
-    def update(self, observation):
-        if observation is None:
-            self.window.clear()
-            return None
-        if self.window:
-            last = self.window[-1]
-            gap = observation.timestamp - last.timestamp
-            if not 0 < gap <= 0.18 or observation.pose_stamp_ns < last.pose_stamp_ns:
-                self.window.clear()
-            elif observation.pose_stamp_ns == last.pose_stamp_ns:
-                # TF can publish slower than RGB. Keep the window without counting a repeat.
-                return None
-        self.window.append(observation)
-        while observation.timestamp - self.window[0].timestamp > 0.75:
-            self.window.popleft()
-        if len(self.window) < 6 or observation.timestamp - self.window[0].timestamp < 0.35:
-            return None
-        points = np.asarray([o.camera_point for o in self.window])
-        center = np.median(points, axis=0)
-        for item, point in zip(self.window, points):
-            delta = item.base_from_tool - observation.base_from_tool
-            if (np.linalg.norm(point - center) > .004 or np.linalg.norm(delta[:3, 3]) > .0015
-                    or np.linalg.norm(delta[:3, :3]) > .014):
-                return None
-        return self.window[int(np.argmin(np.linalg.norm(points - center, axis=1)))]
-
-
-def new_pose(transform, recorded):
-    for row in recorded:
-        delta = transform - np.asarray(row["base_from_tool"])
-        if np.linalg.norm(delta[:3, 3]) < .030 and np.linalg.norm(delta[:3, :3]) < .18:
-            return False
-    return True
 
 
 def capture_session(path, base_frame, tool_frame, *, ip=None, serial=None, gravity_channel=None,

@@ -12,6 +12,7 @@ description: "在 BayHack 仓库中检查 Seeed Studio reBot Arm B601-RS（RobSt
 ## 按请求选择入口
 
 - 手动编排虚拟姿态时用 [离线图形示教器](../../docs/teach.md) `python3 -m bayhack.teach`。可在机械臂停机时调节六轴和夹爪、保存点位、预览轨迹。仅导入已有历史快照或虚拟点位文件。导出的 JSON 仅供离线预览，不能作为工位配置或真机指令。
+- [图形化标定演练](../../docs/auto-calibration.md)用 `python3 -m bayhack.calibrate`。默认按虚拟点位顺序播放，前 18 个拟合、其余独立验证。`--check` 仅自动测试合成数据，`--camera` 只看双指尖跟踪，`--replay` 仅处理已有录制。仿真报告不能用作真实外参，点位文件不能触发真机动作。
 - 仅看图片、理解任务、模拟取放时用 `python3 -m bayhack plan --image runs/table.jpg --target "蓝色杯子" --simulate`。它的 `steps` 是建议，不能当作已授权的执行队列。
 - 无硬件或检查能力时运行 `python3 -m bayhack.rs preview --example`。有已验收工位时运行 `python3 -m bayhack.rs preview`。输出标明示例或本机配置，说明动作起止姿态、时长和单位。
 - 读取现场状态时，只连接现场已启动的官方控制器，运行 `python3 -m bayhack.rs status`。报告驱动是否使能、控制循环、状态机、错误、七路位置和状态码。读取成功不代表工位已获准运动。
