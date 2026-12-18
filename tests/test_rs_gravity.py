@@ -76,6 +76,13 @@ class GravityAssistTests(unittest.TestCase):
             session.start()
         self.clients[START].call_async.assert_not_called()
 
+    def test_duplicate_controller_at_mode_change_blocks_service_request(self):
+        session = GravityAssist(self.driver, "can2")
+        self.driver.node.get_node_names_and_namespaces.return_value.append(("reBotArmController", "/"))
+        with self.assertRaisesRegex(ValueError, "2 个同名"):
+            session.start()
+        self.clients[START].call_async.assert_not_called()
+
     def test_holding_requires_stationary_feedback_and_fixed_gripper_opening(self):
         session = GravityAssist(self.driver, "can2")
         session.start()

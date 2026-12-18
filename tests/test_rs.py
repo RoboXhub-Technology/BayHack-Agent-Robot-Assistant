@@ -159,6 +159,57 @@ def completed(value):
     return NS(done=lambda: True, result=lambda: value)
 
 
+class ControllerDiscoveryTests(unittest.TestCase):
+    def setUp(self):
+        messages = {"rcl_interfaces.srv": NS(GetParameters=NS(Request=NS))}
+        modules = patch.dict(sys.modules, messages)
+        modules.start()
+        self.addCleanup(modules.stop)
+        self.driver = Driver.__new__(Driver)
+        self.driver.ros = Mock()
+        self.driver.node = Mock()
+        self.controller = ("reBotArmController", "/")
+        self.nodes = [self.controller]
+        self.driver.node.get_node_names_and_namespaces.side_effect = lambda: self.nodes
+        self.client = self.driver.node.create_client.return_value
+        self.client.service_is_ready.return_value = True
+        self.client.call_async.return_value = completed(NS(values=[
+            NS(string_value="rs"), NS(string_value="can2"), NS(string_value="rebotarm"),
+        ]))
+
+    def test_waits_for_a_controller_that_is_not_immediately_discovered(self):
+        self.nodes.clear()
+        self.driver.ros.spin_once.side_effect = lambda *_, **__: self.nodes.append(self.controller)
+        self.assertEqual(self.driver.controller_parameters(), ("rs", "can2", "rebotarm"))
+        self.driver.ros.spin_once.assert_called_once()
+        self.client.call_async.assert_called_once()
+        self.driver.node.destroy_client.assert_called_once_with(self.client)
+
+    def test_missing_controller_reports_live_discovery_timeout(self):
+        self.nodes.clear()
+        with patch("bayhack.rs_ros.time.monotonic", side_effect=[0, 4]), \
+                self.assertRaisesRegex(ValueError, "未发现.*/reBotArmController"):
+            self.driver.controller_parameters()
+        self.driver.node.create_client.assert_not_called()
+
+    def test_duplicate_controller_reports_count_and_refuses_parameter_lookup(self):
+        self.nodes.append(self.controller)
+        with self.assertRaisesRegex(ValueError, "2 个同名"):
+            self.driver.controller_parameters()
+        self.driver.node.create_client.assert_not_called()
+
+    def test_controller_duplication_during_service_discovery_is_rejected(self):
+        def duplicate():
+            self.nodes.append(self.controller)
+            return True
+
+        self.client.service_is_ready.side_effect = duplicate
+        with self.assertRaisesRegex(ValueError, "2 个同名"):
+            self.driver.controller_parameters()
+        self.client.call_async.assert_not_called()
+        self.driver.node.destroy_client.assert_called_once_with(self.client)
+
+
 class TransportTests(unittest.TestCase):
     """Run the actual ROS dispatch against in-memory action clients and messages."""
     def setUp(self):

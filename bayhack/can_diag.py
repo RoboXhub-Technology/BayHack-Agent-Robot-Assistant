@@ -10,7 +10,7 @@ import sys
 import time
 
 from .rs import ENABLED_CODES, operator_lock, require
-from .rs_ros import DRIVER, STATUS, TOPICS, Driver
+from .rs_ros import STATUS, TOPICS, Driver
 
 SYS = Path("/sys")
 PROC = Path("/proc")
@@ -176,8 +176,6 @@ def check_ros(channel, rx, tx):
           f"ROS_LOCALHOST_ONLY={os.environ.get('ROS_LOCALHOST_ONLY', '0')}")
     try:
         with Driver(wait_for_feedback=False) as driver:
-            driver.wait(lambda: (DRIVER, "/") in driver.node.get_node_names_and_namespaces(), 3,
-                        "当前 ROS 域未发现 /reBotArmController。请核对控制器是否在运行及两个终端的 ROS 域设置")
             model, configured, namespace = driver.controller_parameters()
             print(f"[ROS] 官方控制器 model={model}，channel={configured}，arm_namespace={namespace}")
             require(model == "rs" and namespace == "rebotarm", "请按 RS 工位配置使用 model:=rs 和 arm_namespace:=rebotarm")

@@ -8,6 +8,8 @@ import uuid
 from .rs import JOINTS, MOTORS, TOLERANCE, State, check_gripper_feedback, require
 
 DRIVER = "reBotArmController"
+CONTROLLER_MISSING = (f"当前 ROS 域未发现 /{DRIVER}。请用 ros2 node list --no-daemon --spin-time 3 "
+                      "核对控制器和采样终端的 ROS 域设置")
 PREFIX = "/rebotarm/"
 TOPICS = {name: PREFIX + (f"joints/{name}" if name != "gripper" else name) + "/state"
           for name in MOTORS}
@@ -19,6 +21,12 @@ ACTION_TYPES = {
     GRIPPER_ACTION: "control_msgs/action/GripperCommand",
 }
 MAX_AGE = 0.30
+
+
+def has_unique_controller(nodes):
+    count = nodes.count((DRIVER, "/"))
+    require(count <= 1, f"ROS 实时图中发现 {count} 个同名 /{DRIVER} 节点，请核对控制器启动实例")
+    return count == 1
 
 
 def snapshot(status, motors, now):
@@ -126,15 +134,21 @@ class Driver:
 
     def controller_parameters(self):
         from rcl_interfaces.srv import GetParameters
-        require(self.node.get_node_names_and_namespaces().count((DRIVER, "/")) == 1,
-                "需要唯一的官方 /reBotArmController 节点")
+
+        def discovered():
+            return has_unique_controller(self.node.get_node_names_and_namespaces())
+
+        # A fresh ROS node can receive feedback before it has the complete graph.
+        self.wait(discovered, 3, CONTROLLER_MISSING)
         client = self.node.create_client(GetParameters, f"/{DRIVER}/get_parameters")
         try:
-            self.wait(client.service_is_ready, 2, "控制器参数服务不可用")
+            self.wait(lambda: discovered() and client.service_is_ready(), 2, "控制器参数服务不可用")
+            require(discovered(), CONTROLLER_MISSING)
             req = GetParameters.Request()
             req.names = ["model", "channel", "arm_namespace"]
             future = client.call_async(req)
             self.wait(future.done, 2, "读取控制器配置超时")
+            require(discovered(), CONTROLLER_MISSING)
             return tuple(value.string_value for value in future.result().values)
         finally:
             self.node.destroy_client(client)

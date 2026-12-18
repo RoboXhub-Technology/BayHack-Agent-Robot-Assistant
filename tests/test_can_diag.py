@@ -158,7 +158,7 @@ class CanRosDiagTests(unittest.TestCase):
     @patch("bayhack.can_diag.Driver")
     def test_no_ros_controller_does_not_prompt_usb_replug(self, driver_class):
         driver = driver_class.return_value.__enter__.return_value
-        driver.wait.side_effect = ValueError("当前 ROS 域未发现 /reBotArmController")
+        driver.controller_parameters.side_effect = ValueError("当前 ROS 域未发现 /reBotArmController")
         with redirect_stdout(StringIO()) as out:
             self.assertFalse(can_diag.check_ros("can2", rx=15, tx=10))
         self.assertIn("当前 ROS 域未发现", out.getvalue())

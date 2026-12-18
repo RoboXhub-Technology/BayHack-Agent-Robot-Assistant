@@ -2,7 +2,7 @@
 import sys
 
 from .rs import ENABLED_CODES, TOLERANCE, check_gripper_feedback, require
-from .rs_ros import DRIVER, PREFIX
+from .rs_ros import CONTROLLER_MISSING, DRIVER, PREFIX, has_unique_controller
 
 HOLDING = "IDLE"
 GUIDING = "GRAVITY_COMP"
@@ -39,8 +39,10 @@ class GravityAssist:
 
     def _check_service(self, endpoint):
         node = self.driver.node
+        nodes = node.get_node_names_and_namespaces()
+        require(has_unique_controller(nodes), CONTROLLER_MISSING)
         providers = []
-        for name, namespace in set(node.get_node_names_and_namespaces()):
+        for name, namespace in set(nodes):
             services = dict(node.get_service_names_and_types_by_node(name, namespace))
             if endpoint in services:
                 providers.append((name, namespace, services[endpoint]))
@@ -53,10 +55,10 @@ class GravityAssist:
         self._check_channel()
         client = self.clients[endpoint]
         self.driver.wait(client.service_is_ready, 2, f"官方服务不可用 {endpoint}")
-        self._check_service(endpoint)
         initial = self._state(before)
         settled = self.driver.fresh_settled(ENABLED_CODES, initial.positions, 1, expected_state=before)
         settled = self._state(before, settled)
+        self._check_service(endpoint)
         previous_status = self.driver.status
         # A lost or rejected reply can follow a partial hardware transition.
         self.mode = None
