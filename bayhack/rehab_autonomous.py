@@ -157,6 +157,17 @@ class AutonomousArm(RehabArm):
             print(f"折叠到位已核验，J1–J6 实测（度）{measured}。", flush=True)
             return final
 
+    def return_fold(self):
+        """Return from the current verified pose with the normal scene and Action checks."""
+        def plan(positions):
+            require(abs(positions[6]) <= TOLERANCE[6], "回折叠位前夹爪须空载闭合")
+            return plan_move(positions, FOLDED, FOLD_SECONDS, measured=True, allow_stationary=True)[0]
+
+        with self._operation():
+            motion = plan(self._watch().positions)
+            return self._move(motion, verify_travel=False, refresh=plan, before_send=self.check_scene,
+                              after_action=self.action_finished)
+
     def move_random(self):
         with self._operation():
             require(self.fold_verified, "须先核验官方折叠零位")

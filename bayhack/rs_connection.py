@@ -1,8 +1,11 @@
 """Connect to an existing official controller, or start one detached instance."""
+from contextlib import contextmanager, ExitStack
 import json
 import os
 from pathlib import Path
 import re
+import select
+import signal
 import subprocess
 import sys
 import time
@@ -136,7 +139,7 @@ def _startup_error(logfile, offset, message):
     return ValueError(f"{message}。{detail}\n日志：{logfile}")
 
 
-def connect_or_start(channel, *, log=lambda message: None):
+def connect_or_start(channel, *, log=lambda message: None, operator_locked=False):
     """An existing controller is a successful connection, including status=0."""
     require(re.fullmatch(r"can[0-9]+", channel), "CAN 通道格式应为 can2 等")
     align_controller_environment(log=log)
@@ -146,9 +149,10 @@ def connect_or_start(channel, *, log=lambda message: None):
     if processes:
         reason = f"已有控制器进程（PID {', '.join(processes)}）"
         return {"started": False, "status": _wait_existing(channel, reason, log=log)}
-    from .rs_start import ControllerAlreadyRunning, check_controller_start
+    from .rs_start import ControllerAlreadyRunning, check_controller_start, check_controller_start_in_session
+    preflight = check_controller_start_in_session if operator_locked else check_controller_start
     try:
-        check_controller_start(channel)
+        preflight(channel)
     except ControllerAlreadyRunning as exc:
         return {"started": False, "status": _wait_existing(channel, str(exc), log=log)}
     check_transport(channel)
@@ -186,6 +190,44 @@ def connect_or_start(channel, *, log=lambda message: None):
             raise _startup_error(logfile, offset, f"控制器启动器已退出（退出码 {code}）")
         time.sleep(.1)
     raise _startup_error(logfile, offset, "等待控制器就绪超时，已启动的进程保持运行")
+
+
+@contextmanager
+def controller_shutdown(channel):
+    """Pin the verified RS launch and node so later shutdown cannot hit a reused PID."""
+    pids = list(can_diag.controller_processes())
+    require(len(pids) == 1, "需要唯一的官方控制器进程才能确认停机对象")
+    pid = int(pids[0])
+    with ExitStack() as stack:
+        node_fd = os.pidfd_open(pid)
+        stack.callback(os.close, node_fd)
+        status = (can_diag.PROC / str(pid) / "status").read_text()
+        launcher_pid = int(next(line.split()[1] for line in status.splitlines() if line.startswith("PPid:")))
+        launch_fd = os.pidfd_open(launcher_pid)
+        stack.callback(os.close, launch_fd)
+        argv = (can_diag.PROC / str(launcher_pid) / "cmdline").read_bytes().split(b"\0")
+        expected = [b"launch", b"rebotarm_bringup", b"bringup.launch.py"]
+        require(any(arg.rsplit(b"/", 1)[-1] == b"ros2" and argv[i+1:i+4] == expected
+                    for i, arg in enumerate(argv[:2]))
+                and b"model:=rs" in argv and f"channel:={channel}".encode() in argv,
+                "无法确认官方 RS 启动器及 CAN 通道，不能接管停机")
+
+        def finish(fd, timeout, message):
+            watcher = select.poll()
+            watcher.register(fd, select.POLLIN)
+            if not watcher.poll(0):
+                try:
+                    signal.pidfd_send_signal(fd, signal.SIGINT)
+                except ProcessLookupError:
+                    pass
+            require(bool(watcher.poll(timeout)), message)
+
+        def shutdown():
+            # Let the official node complete its shutdown before closing its launcher.
+            finish(node_fd, 25_000, "未确认官方控制器正常退出")
+            finish(launch_fd, 10_000, "未确认官方启动器退出")
+
+        yield shutdown
 
 
 def main(argv=None):

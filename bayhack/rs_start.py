@@ -22,12 +22,17 @@ def _no_controller():
 def check_controller_start(channel):
     """Check bus configuration and controller uniqueness without a terminal prompt."""
     with operator_lock():
-        _no_controller()
-        adapter, link = rs_home.can_sample(channel)
-        _no_controller()
-        current, latest = rs_home.can_sample(channel)
-        require(current == adapter and (link.rx_errors, link.tx_errors) == (latest.rx_errors, latest.tx_errors),
-                "PCAN 设备或收发错误计数发生变化")
+        check_controller_start_in_session(channel)
+
+
+def check_controller_start_in_session(channel):
+    """Run the same preflight while the caller owns the workcell lock."""
+    _no_controller()
+    adapter, link = rs_home.can_sample(channel)
+    _no_controller()
+    current, latest = rs_home.can_sample(channel)
+    require(current == adapter and (link.rx_errors, link.tx_errors) == (latest.rx_errors, latest.tx_errors),
+            "PCAN 设备或收发错误计数发生变化")
 
 
 def run(channel):

@@ -114,6 +114,9 @@ _PROMPTS = {
     "auto_withdrawal": ("已得分，请将双手撤出画面", "Point scored. Move both hands out of view",
                         "连续 3 秒未检测到手后开始换姿。请保持在运动区外。",
                         "The arm changes pose after 3 hand-free seconds. Stay outside the work area."),
+    "return_clear": ("训练已结束，请将双手撤出画面", "Training ended. Move both hands out of view",
+                     "连续 3 秒未检测到手后开始回折叠位。请保持在运动区外。",
+                     "The arm folds after 3 hand-free seconds. Stay outside the work area."),
     "auto_ready": ("正在核对换姿路径", "Checking the next path",
                    "请保持双手撤离和运动区净空。", "Keep hands away and the work area clear."),
     "ready": ("请确认运动区已净空", "All hands clear?",
@@ -172,7 +175,7 @@ def _draw(sample, live, phase, score, progress, target, scoring=Scoring()):
         return canvas
     title, title_en, detail, detail_en = _PROMPTS[phase]
     caution = phase in ("moving", "verifying", "rearm", "check", "clear",
-                        "auto_clear", "auto_withdrawal", "auto_ready", "depth", "waiting")
+                        "auto_clear", "auto_withdrawal", "return_clear", "auto_ready", "depth", "waiting")
     available = 750 if phase == "ready" else 980
     caption(canvas, title, title_en, 20, 485, 28, _GOLD if caution else _WHITE, _BG, available)
     caption(canvas, detail, detail_en, 20, 524, 20, _MUTED, _BG, available)
@@ -180,7 +183,7 @@ def _draw(sample, live, phase, score, progress, target, scoring=Scoring()):
         _block(canvas, _NEXT, _MINT, 12)
         _label(canvas, "NEXT", 847, 532, .85, _BG, 2)
         cv2.arrowedLine(canvas, (936, 522), (962, 522), _BG, 3, _AA, tipLength=.35)
-    if phase in ("clear", "auto_clear", "auto_withdrawal", "rearm"):
+    if phase in ("clear", "auto_clear", "auto_withdrawal", "return_clear", "rearm"):
         cv2.line(canvas, (22, 561), (1002, 561), _LINE, 6, _AA)
         fill = round(980 * min(1., max(0., progress)))
         if fill:

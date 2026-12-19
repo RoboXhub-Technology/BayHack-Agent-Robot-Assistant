@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 from collections import OrderedDict
+from contextlib import ExitStack
 from dataclasses import dataclass
 import json
 import os
@@ -30,6 +31,8 @@ class Session:
     process: asyncio.subprocess.Process | None = None
     stop_reason: str | None = None
     failure: dict | None = None
+    control_ready: bool = False
+    completion: dict | None = None
     restart_pose_ok: bool | None = None
     pose_seen_at: float = 0.
 
@@ -116,18 +119,31 @@ class Supervisor:
         if session.stop_reason is None:
             session.stop_reason = reason
             self._phase(session, "stopping", reason=reason)
-            self._interrupt(session.process)
+            if reason == "remote_stop":
+                self.target = None
+                if session.control_ready:
+                    self._interrupt(session.process, signal.SIGUSR1)
+            else:
+                self._interrupt(session.process)
 
     @staticmethod
-    def _interrupt(process):
+    def _interrupt(process, signum=signal.SIGINT):
         if process is not None and process.returncode is None:
             try:
-                process.send_signal(signal.SIGINT)
+                process.send_signal(signum)
             except ProcessLookupError:
                 pass
 
     def _receive_event(self, session, event):
         kind = event["type"]
+        if kind == "worker.control_ready":
+            session.control_ready = True
+            if session.stop_reason == "remote_stop":
+                self._interrupt(session.process, signal.SIGUSR1)
+            return
+        if kind == "worker.done":
+            session.completion = {key: event[key] for key in ("returned_home", "controller_closed")}
+            return
         if kind == "worker.exit":
             session.failure = {key: event[key] for key in ("reason", "detail") if key in event}
             return
@@ -138,9 +154,11 @@ class Supervisor:
             self.measured = event
         else:
             event = {**event, "session_id": session.id}
-            if kind == "arm.target":
+            if kind == "arm.target" and session.stop_reason is None:
                 self.target = event
-            elif kind == "game.state" and session.stop_reason is None:
+            elif kind == "game.state" and (session.stop_reason is None or event["phase"] == "stopping"):
+                if session.stop_reason is not None:
+                    event["reason"] = session.stop_reason
                 self._publish_phase(event)
                 return
             else:
@@ -164,7 +182,7 @@ class Supervisor:
                         "--event-fd", str(write_fd), pass_fds=(write_fd,), start_new_session=True)
                 finally:
                     os.close(write_fd)
-                if session.stop_reason is not None:
+                if session.stop_reason == "supervisor_shutdown":
                     self._interrupt(session.process)
                 async for line in reader:
                     self._receive_event(session, json.loads(line))
@@ -189,15 +207,20 @@ class Supervisor:
             result = {"reason": "worker_error"}
         if returncode is not None:
             result["returncode"] = returncode
+        if session.completion is not None:
+            result.update(session.completion)
         result["restart_pose_ok"] = (session.restart_pose_ok
                                      if time.monotonic() - session.pose_seen_at <= 2. else None)
+        if result.get("returned_home"):
+            result["restart_pose_ok"] = True
         self._phase(session, "ended", **result)
         self.session = None
 
     async def close(self):
         self.closing = True
         if self.session is not None:
-            self._request_stop(self.session, "supervisor_shutdown")
+            if self.session.stop_reason != "remote_stop":
+                self._request_stop(self.session, "supervisor_shutdown")
         if self.task is not None:
             await self.task
 
@@ -209,7 +232,25 @@ def _worker(argv):
     args = parser.parse_args(argv)
     os.set_inheritable(args.event_fd, False)
 
+    returned_home = False
+    returning = False
+    stop_requested = False
+
+    def request_finish(*_):
+        nonlocal stop_requested
+        stop_requested = True
+
     def report(event):
+        nonlocal returned_home, returning
+        if event.get("step") == "waiting_for_return_clearance":
+            returning = True
+        if event.get("step") == "fold_verified":
+            returned_home = True
+        if event["type"] == "worker.exit" and stop_requested:
+            if event["reason"] == "local_stop":
+                event = {**event, "reason": "return_interrupted"}
+            elif returning and event["reason"] == "game_error":
+                event = {**event, "reason": "return_failed"}
         try:
             data = (json.dumps(event, allow_nan=False, separators=(",", ":")) + "\n").encode()
             if len(data) <= EVENT_BYTES:
@@ -217,22 +258,42 @@ def _worker(argv):
         except (OSError, ValueError, TypeError):
             pass
 
+    signal.signal(signal.SIGUSR1, request_finish)
+    report({"type": "worker.control_ready"})
+    step = "controller_start_failed"
     try:
         from .rehab import MODEL, main as play
-        from .rs_connection import connect_or_start
+        from .rs import operator_lock
+        from .rs_connection import connect_or_start, controller_shutdown
 
         if not MODEL.is_file():
             raise ValueError("缺少手部模型。请先运行 bash scripts/jetson.sh hand-setup")
-        connect_or_start(args.channel, log=lambda message: print(message, flush=True))
+        with ExitStack() as stack:
+            stack.enter_context(operator_lock())
+            if stop_requested:
+                return 0
+            connection = connect_or_start(args.channel, operator_locked=True,
+                                          log=lambda message: print(message, flush=True))
+            shutdown = stack.enter_context(controller_shutdown(args.channel))
+            report({"type": "game.state", "phase": "starting", "step": "controller_ready",
+                    "estimated_ready_in_s": None, "initial_positions_rad": connection["status"]["positions"]})
+            step = "game_error"
+            result = play(["--autonomous", "--channel", args.channel], report=report,
+                          finish_requested=lambda: stop_requested)
+            if returned_home and result == 0:
+                step = "controller_shutdown_failed"
+                report({"type": "game.state", "phase": "stopping", "step": "stopping_controller"})
+                shutdown()
+                report({"type": "worker.done", "returned_home": True, "controller_closed": True})
+            return result
     except KeyboardInterrupt:
         return 130
     except Exception as exc:
-        print(f"控制器启动失败：{exc}", file=sys.stderr, flush=True)
-        report({"type": "worker.exit", "reason": "controller_start_failed", "detail": str(exc)[:400]})
+        print(f"远程康复流程失败（{step}）：{exc}", file=sys.stderr, flush=True)
+        if returned_home:
+            report({"type": "worker.done", "returned_home": True, "controller_closed": False})
+        report({"type": "worker.exit", "reason": step, "detail": str(exc)[:400]})
         return 1
-
-    report({"type": "game.state", "phase": "starting", "step": "controller_ready", "estimated_ready_in_s": None})
-    return play(["--autonomous", "--channel", args.channel], report=report)
 
 
 async def _run_service(args):

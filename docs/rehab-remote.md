@@ -24,7 +24,7 @@ bash scripts/rehab_remote.sh --allow-remote
 | --- | --- | --- |
 | 服务 → Jetson | `game.start` | 发送唯一的 `request_id`，请求启动一轮训练。 |
 | Jetson → 服务 | `game.ack` | `for` 指明命令类型，`ok` 表示是否受理。回执带有效的 `request_id`，可附本轮 `session_id` 或拒绝原因 `reason`。 |
-| Jetson → 服务 | `game.state` | `phase` 取 `idle`、`starting`、`ready`、`stopping` 或 `ended`。结束时提供 `reason`，有退出码时提供 `returncode`。 |
+| Jetson → 服务 | `game.state` | `phase` 取 `idle`、`starting`、`ready`、`stopping` 或 `ended`。结束时提供 `reason`，有退出码时提供 `returncode`。正常远程退出另外确认 `returned_home` 与 `controller_closed`。 |
 | Jetson → 服务 | `arm.target` | 上报最终校验后的六轴目标，以及目标到位等后续状态。 |
 | 服务 → Jetson | `game.stop` | 携带新 `request_id` 和当前 `session_id`，请求结束该轮。 |
 
@@ -35,15 +35,20 @@ bash scripts/rehab_remote.sh --allow-remote
 
 服务先等待 `game.ack` 判断受理结果，再根据 `game.state` 推进操作界面。`starting` 可用 `step` 展示所处步骤，例如 `controller_starting`、`camera_starting` 和 `moving_to_first_pose`。`estimated_ready_in_s` 为 `null` 时显示文字进度。首次白圈可计分时会进入 `ready`。折叠和首姿轨迹的名义时长分别为 3 秒和 4 秒，相机初始化、撤手和到位验证会影响开局总时长。得分后连续无手 3 秒用于触发下一次换姿。
 
+收到 `game.start` 后，Jetson 连接或启动 `can2` 上的官方 RS 控制器，读取七路位置和控制状态，并核对动作接口。`controller_ready` 的 `initial_positions_rad` 按 J1–J6、夹爪顺序上报首次实测位置。随后通过自主模式打开游戏。已运行的控制器须是同一 `can2` 上可识别的官方 `rebotarm_bringup` 启动实例，才能由本轮负责正常停机。
+
 ```jsonl
 {"type":"game.ack","for":"game.start","ok":true,"request_id":"start-001","session_id":"<本轮会话 ID>"}
 {"type":"game.state","phase":"starting","step":"moving_to_first_pose","estimated_ready_in_s":6.0,"session_id":"<本轮会话 ID>"}
 {"type":"game.state","phase":"ready","step":"scoring","estimated_ready_in_s":0,"session_id":"<本轮会话 ID>"}
-{"type":"game.state","phase":"ended","reason":"remote_stop","returncode":130,"estimated_ready_in_s":null,"restart_pose_ok":false,"session_id":"<本轮会话 ID>"}
+{"type":"game.state","phase":"stopping","reason":"remote_stop","step":"returning_to_fold","session_id":"<本轮会话 ID>"}
+{"type":"game.state","phase":"ended","reason":"remote_stop","returncode":0,"estimated_ready_in_s":null,"returned_home":true,"controller_closed":true,"restart_pose_ok":true,"session_id":"<本轮会话 ID>"}
 ```
 
 `arm.target.target_joints` 使用 `J1` 到 `J6`，单位为度。服务用 `session_id` 和 `move_id` 关联同一段轨迹。`planned` 表示 Jetson 已完成校验并准备提交轨迹，`arrived` 表示已通过实测到位核验，`failed` 表示这次动作未完成。`state.joints` 保留基础协议中的实测角度含义。每段目标由 Jetson 根据工位和实测数据生成。
 
 命令回执与流程状态分开处理。连接中断时本地游戏继续运行，重连后服务按最近的流程状态、目标和实测反馈恢复界面。同一 Jetson 进程会在容量有限的缓存中保留命令回执，相同 `request_id` 只用于重试同一条命令。上一轮游戏进程完全退出后才能开始下一轮。当前游戏没有固定轮数，服务可用 `game.stop` 结束一轮，现场也可按游戏窗口中的 `Q` 或 `Esc`。
 
-游戏退出后上报 `ended`，本轮游戏释放自己的 ROS 客户端和相机，官方控制器继续运行。`reason` 可为 `remote_stop`、`local_exit`、`supervisor_shutdown`、`controller_start_failed`、`game_error` 或 `worker_error`。`restart_pose_ok` 表示最近的空闲实测反馈是否符合折叠和夹爪角度要求，缺少及时反馈时为 `null`。正常结束时机械臂停留在末次姿态。每轮启动仍要求空载、夹爪接近闭合、六轴距折叠位各在 ±8° 内，下一轮开始前按工位流程恢复起始姿态。若退出时有在途动作，游戏会请求取消，实际是否停住需由现场人员核对。紧急情况使用工位急停。 [Jetson 桌面说明](jetson-desktop.md)
+远程 `game.stop` 会停止计分和下发新的训练目标。有在途目标时先请求取消，并核对控制器已结束上一段动作及七路反馈。界面提示收手，连续 3 秒的同步彩深画面均未检测到手后，程序用实测姿态规划回到官方折叠零位，复核路径并确认到位。游戏关闭窗口、相机和 ROS 客户端，随后正常关闭已核对的官方控制器和启动器。`ended` 上报收尾结果，WebSocket 继续等待下一轮。
+
+如果回位条件不满足或无法确认安全到位，服务会收到失败原因，例如 `return_failed`，程序留待现场处理。回位成功但停机失败时，上报 `controller_shutdown_failed` 与停机结果。现场按 `Q`、`Esc` 或语音停止仍可退出客户端，官方控制器由现场处理。每轮启动要求空载、夹爪接近闭合、六轴距折叠位各在 ±8° 内。紧急情况使用工位急停。 [Jetson 桌面说明](jetson-desktop.md)
