@@ -162,15 +162,23 @@ async def serve(url, *, device_id, cafile=None, on_message, snapshot, outbound):
             return exc
 
     options = _connection_options(url, cafile)
+    endpoint = url.partition("?")[0]
+    print(f"正在连接康复 WebSocket {endpoint}", file=sys.stderr, flush=True)
     while True:
+        opening = True
         try:
             async with DirectConnect(url, proxy=None, compression=None, max_size=8192, max_queue=8,
                                      open_timeout=5, close_timeout=1, ping_interval=_HEARTBEAT_SECONDS,
                                      ping_timeout=10, **options) as ws:
+                opening = False
                 await _session(ws, device_id, on_message, snapshot, outbound)
         except HandshakeError as exc:
             print(f"康复 WebSocket 握手失败，{exc}。2 秒后重连。", file=sys.stderr, flush=True)
         except (OSError, asyncio.TimeoutError, WebSocketException) as exc:
+            if opening and isinstance(exc, ssl.SSLError):
+                reason = getattr(exc, "reason", None) or type(exc).__name__
+                raise RuntimeError(f"连接 {endpoint} 时 TLS 握手失败（{reason}）。"
+                                   "热点明文服务请使用 ws:// 地址，省略 --ca-file。") from exc
             print(f"康复 WebSocket 连接中断，{type(exc).__name__}。2 秒后重连。", file=sys.stderr, flush=True)
         else:
             print("康复 WebSocket 已断开。2 秒后重连。", file=sys.stderr, flush=True)

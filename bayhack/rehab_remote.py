@@ -15,6 +15,7 @@ from uuid import uuid4
 from .rehab_ws import serve
 
 
+DEFAULT_WS_URL = "ws://172.20.10.5:8000/ws/arm"
 IDENTIFIER = re.compile(r"[A-Za-z0-9._:-]{1,128}")
 COMMAND_FIELDS = {
     "game.start": {"type", "request_id"},
@@ -270,7 +271,7 @@ def main(argv=None):
     if argv and argv[0] == "--worker":
         return _worker(argv[1:])
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--url", required=True, help="外部服务的 ws:// 或 wss:// 地址")
+    parser.add_argument("--url", default=DEFAULT_WS_URL, help="外部服务的 WebSocket 地址，默认 %(default)s")
     parser.add_argument("--device-id", default="arm-01")
     parser.add_argument("--ca-file", help="验证外部服务证书的内部 CA")
     parser.add_argument("--channel", default="can2", help="官方控制器的 SocketCAN 通道")
