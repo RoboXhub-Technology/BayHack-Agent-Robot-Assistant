@@ -231,8 +231,8 @@ class MirrorTests(unittest.TestCase):
 
 @unittest.skipUnless(serve, "install websockets==15.0.1 for loopback tests")
 class GameLoopbackTests(unittest.TestCase):
-    def test_two_rgbd_hits_pc_controls_point_progression_no_fake_arm_state(self):
-        # A synthetic RGB-D source feeds real tip tracking, projection and dwell.
+    def test_center_hits_with_and_without_depth_pc_controls_progression_no_fake_arm_state(self):
+        # A synthetic camera feeds real palm centering and dwell, without a gripper.
         # Both WebSocket endpoints, their threads, wire messages and ACKs are real.
         log = StringIO()
         with ExitStack() as stack:
@@ -251,18 +251,17 @@ class GameLoopbackTests(unittest.TestCase):
             camera = Camera(320, 240, np.array([[500., 0, 160.], [0, 500., 120.], [0, 0, 1.]]),
                             np.zeros(5))
             bgr = np.zeros((240, 320, 3), np.uint8)
-            bgr[116:125, 156:165, 1] = 220
             depth = np.full((240, 320), .45, np.float32)
             landmarks = [NS(x=x/319, y=y/239) for x, y in
                          [(160, 184), *((160, 120),)*4, (124, 104), *((160, 120),)*3,
                           (148, 104), *((160, 120),)*3, (172, 104), *((160, 120),)*3,
                           (196, 104), *((160, 120),)*3]]
-            tracker = rehab_vision.TipTracker()
-            tracker.select(bgr, (160, 120))
+            tracker = rehab_vision.PalmTracker()
 
             def tick(hand=False):
                 self.clock += .1
-                frame = Frame(bgr, depth, int(self.clock*1e6), self.clock, None)
+                z = None if hand and game.level.point == 2 else depth
+                frame = Frame(bgr, z, int(self.clock*1e6), self.clock, None)
                 obs = tracker.observe(camera, frame, [landmarks] if hand else [])
                 stream.read.return_value = ([Sample(frame, obs, int(hand))], False)
                 game.poll()
@@ -283,5 +282,7 @@ class GameLoopbackTests(unittest.TestCase):
                 self.assertFalse(game.confirmed)
             until(lambda: game.phase == "level" and "已收到结束确认" in log.getvalue())
             self.assertEqual(game.score, 2)
-            self.assertEqual(log.getvalue().count("手到相机 0.450 m"), 2)
+            self.assertIn("命中 1/2，手到相机 0.450 m", log.getvalue())
+            self.assertIn("命中 2/2\n", log.getvalue())
+            self.assertEqual(log.getvalue().count("手到相机"), 1)
             self.assertNotIn("J1–J6", log.getvalue())

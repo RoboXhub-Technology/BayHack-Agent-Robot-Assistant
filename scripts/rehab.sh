@@ -8,6 +8,7 @@ for arg in "$@"; do
     case "$arg" in
         -h|--help)
             echo "bash scripts/rehab.sh [--orbbec-serial SERIAL]  仅用 Gemini 336L 和语音计分"
+            echo "可加 --display-fps 15 限制窗口刷新频率，默认 20，范围 10 至 30 帧/秒"
             echo "bash scripts/rehab.sh --execute --plan FILE     真机每段须操作员点击 NEXT"
             echo "两种模式都可以加 --ws-url ws://PC_IP:8000/ws/arm 接收网页关卡指令"
             echo "bash scripts/rehab.sh --mirror can2 --ws-url ws://PC_IP:8000/ws/arm  只读同步关节"

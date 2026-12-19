@@ -11,12 +11,15 @@ from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import Mock, patch
 
+import numpy as np
+
 from bayhack import rehab, rehab_arm, rs, rs_guard, rs_ros, sequence_arm
 from bayhack.can_diag import Adapter, Link
 from bayhack.rehab_plan import Edge, Plan
 from bayhack.rehab_sensor import Sample
 from bayhack.rehab_stop import StopInput, StopRequested
 from bayhack.rehab_vision import Observation
+from bayhack.rgbd import Frame
 
 
 START = (0., .1, .2, 0., 0., 0., -.001)
@@ -125,7 +128,7 @@ class ArmTests(unittest.TestCase):
         self.cancel.assert_not_called()
         self.assertFalse(rs_guard.inhibited())
 
-    def game_session(self, *, interrupt=False, link=None, plan=None):
+    def game_session(self, *, interrupt=False, link=None, plan=None, near=False):
         if plan is None:
             plan = Plan("can2", "fixture", True, "A", {"A": START, "B": END},
                         (Edge("A", "B", 2), Edge("B", "A", 2)))
@@ -134,6 +137,8 @@ class ArmTests(unittest.TestCase):
         with patch.object(rehab, "time", self.clock), redirect_stdout(StringIO()):
             game = rehab.Game(stream, view, signal, plan, link=link)
             self.clicks = []
+            image = np.zeros((64, 64, 3), np.uint8)
+            depth = np.full((64, 64), .425, np.float32)
             def read():
                 self.assertLess(self.ms, 16000, "game stalled")
                 if self.ms <= game.last_us/1000:
@@ -141,15 +146,13 @@ class ArmTests(unittest.TestCase):
                 if interrupt and self.state.state == "TRAJ_RUNNING":
                     signal.receive(NS(data="停止"))
                 hit = game.phase == "align"
-                frame = NS(device_us=self.ms*1000, received_at=self.ms/1000, host_epoch_s=None)
-                observation = Observation(tip=(50, 50) if stream.select.called else None,
-                                          palm_depth_mm=425. if hit else None,
-                                          hit=hit, distance_mm=5. if hit else None, circle=() if hit else None)
+                frame = Frame(image, None if near and hit else depth, self.ms*1000, self.ms/1000, None)
+                observation = Observation(valid=True, palm=(32., 32.) if hit else None,
+                                          palm_depth_mm=425. if hit and not near else None,
+                                          hit=hit, distance_px=.71 if hit else None)
                 return [Sample(frame, observation, int(hit))], False
 
             def ui():
-                if game.phase == "select":
-                    return ("select", (50, 50))
                 if game.score == 2 or (link and link.touch.called and game.phase == "level"):
                     signal.receive(NS(data="停止"))
                 if game.phase == "ready" and not game.confirmed:
@@ -164,7 +167,7 @@ class ArmTests(unittest.TestCase):
             view.poll.side_effect = ui
             with self.assertRaises(StopRequested):
                 game.run(self.d)
-            stream.select.assert_called_once()
+            stream.select.assert_not_called()
             return game
 
     def level_session(self, interruption=None):
@@ -235,7 +238,7 @@ class ArmTests(unittest.TestCase):
         self.assertTrue(rs_guard.inhibited())
 
     def test_two_full_rounds_one_click_per_move_with_real_action_adapter(self):
-        game = self.game_session()
+        game = self.game_session(near=True)
         self.assertEqual(game.score, 2)
         self.assertEqual(self.clicks, ["B", "A"])
         self.assertEqual(len(self.sent), 2)

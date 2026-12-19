@@ -3,6 +3,7 @@ from contextlib import ExitStack, contextmanager, redirect_stdout
 from dataclasses import replace
 from io import StringIO
 from pathlib import Path
+from queue import Empty, Queue
 import sys
 from threading import Event
 import time
@@ -10,7 +11,6 @@ from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import MagicMock, Mock, patch
 
-import cv2
 import numpy as np
 
 from bayhack import rehab_sensor as sensor
@@ -29,7 +29,6 @@ class SensorTests(unittest.TestCase):
         use(redirect_stdout(StringIO()))
         self.order = []
         self.image = np.full((90, 160, 3), (10, 20, 30), np.uint8)
-        cv2.circle(self.image, (80, 45), 6, (5, 230, 15), -1)
         self.capture = NS(device_name="Orbbec Gemini 336L", profile={"serial": SERIAL},
                           camera=Camera(160, 90, np.eye(3), np.zeros(5)), read=Mock())
         self.slot = use(patch.object(sensor, "capture_slot", side_effect=lambda: self.resource("slot")))
@@ -66,7 +65,9 @@ class SensorTests(unittest.TestCase):
             stream.stop.set()
             yield None
         with patch.object(sensor, "LatestRgbdFrames") as source:
-            source.return_value.__enter__.return_value.read.side_effect = frames()
+            self.capture.read.side_effect = frames()
+            # Run the real SDK-to-preview filter synchronously in these tests.
+            source.return_value.__enter__.return_value.read.side_effect = lambda: source.call_args.args[0]()
             stream.collect(self.capture, MODEL)
             source.return_value.__exit__.assert_called_once()
 
@@ -97,6 +98,80 @@ class SensorTests(unittest.TestCase):
                 self.assertEqual(sample.fresh(now+.1), fresh)
                 self.assertFalse(sample.fresh(now-.001))
                 self.assertFalse(sample.fresh(now+.16))
+
+    def test_preview_keeps_original_timestamps_across_empty_reads(self):
+        stream = sensor.Stream()
+        frame = replace(self.frame(epoch=100.), depth_m=None)
+        self.capture.read.side_effect = [frame, None]
+        self.assertIsNone(stream.preview())
+        with patch.object(sensor, "time") as clock:
+            clock.monotonic.return_value = frame.received_at+.01
+            clock.time.return_value = 100.01
+            self.assertIs(stream._capture(self.capture), frame)
+            self.assertIs(stream.preview(), frame)
+            self.assertIsNone(stream._capture(self.capture))
+            self.assertIs(stream.preview(), frame)
+            clock.time.return_value = 100.2
+            self.assertIsNone(stream.preview())
+            clock.time.return_value = 100.01
+            clock.monotonic.return_value = frame.received_at+.16
+            self.assertIsNone(stream.preview())
+        self.assertEqual(stream.read(), ([], False))
+
+    def test_preview_and_inference_take_latest_color_during_model_load_and_inference(self):
+        incoming = Queue()
+        loading, loaded, detecting, resume, processed = (Event() for _ in range(5))
+
+        def read():
+            try:
+                item = incoming.get(timeout=.01)
+            except Empty:
+                return None
+            if isinstance(item, Event):
+                item.set()
+                return None
+            return item
+
+        def create(options):
+            loading.set()
+            loaded.wait(3)
+            return self.detector
+
+        def detect(image, stamp):
+            if stamp == 2:
+                detecting.set()
+                resume.wait(3)
+            else:
+                processed.set()
+            return NS(hand_landmarks=[])
+
+        def send(older, preview):
+            drained = Event()
+            for item in (older, preview, drained):
+                incoming.put(item)
+            self.assertTrue(drained.wait(2))
+            self.assertIs(stream.preview(), preview)
+            self.assertEqual(stream.read(), ([], False))
+
+        self.capture.read.side_effect = read
+        self.vision.HandLandmarker.create_from_options.side_effect = create
+        self.detector.detect_for_video.side_effect = detect
+        with sensor.gemini(MODEL, SERIAL) as stream:
+            try:
+                self.assertTrue(loading.wait(2))
+                send(self.frame(1000), replace(self.frame(2000), depth_m=None))
+                loaded.set()
+                self.assertTrue(detecting.wait(2))
+                send(replace(self.frame(3000), depth_m=None), self.frame(4000))
+                resume.set()
+                self.assertTrue(processed.wait(2))
+            finally:
+                loaded.set()
+                resume.set()
+        samples, overflow = stream.read()
+        self.assertFalse(overflow)
+        self.assertEqual([s.frame.device_us for s in samples], [2000, 4000])
+        self.assertEqual([s.paired for s in samples], [False, True])
 
     def test_real_capture_threads_release_detector_camera_and_slot_on_interrupt(self):
         observed, idle = Event(), Event()
@@ -142,34 +217,45 @@ class SensorTests(unittest.TestCase):
         self.assertEqual(self.detector.detect_for_video.call_count, 6)
         self.assertEqual(stream.read(), ([], False))
 
-    def test_preview_fallback_and_empty_depth_cannot_count_as_clear_frames(self):
+    def test_color_only_and_empty_depth_still_score_but_cannot_confirm_clearance(self):
         stream = sensor.Stream()
+        hand = [NS(x=.5, y=.5) for _ in range(21)]
+        for i, x, y in ((0, .5, .9), (5, .2, .4), (9, .4, .4), (13, .6, .4), (17, .8, .4)):
+            hand[i] = NS(x=x, y=y)
+        self.detector.detect_for_video.return_value = NS(hand_landmarks=[hand])
         color_only = replace(self.frame(1000), depth_m=None)
         empty = replace(self.frame(2000), depth_m=np.zeros((90, 160), np.float32))
         invalid = replace(self.frame(3000), depth_m=np.full((90, 160), np.nan, np.float32))
-        self.collect(stream, [color_only, empty, invalid, 4000])
+        too_near = replace(self.frame(4000), depth_m=np.full((90, 160), .1, np.float32))
+        self.collect(stream, [color_only, empty, invalid, too_near, 5000])
         samples, overflow = stream.read()
         self.assertFalse(overflow)
-        self.assertEqual([s.frame.device_us for s in samples], [4000])
-        self.detector.detect_for_video.assert_called_once()
+        self.assertEqual([s.frame.device_us for s in samples], [1000, 2000, 3000, 4000, 5000])
+        self.assertEqual([s.paired for s in samples], [False, False, False, False, True])
+        self.assertTrue(all(s.hands == 1 and s.observation.hit for s in samples))
+        self.assertTrue(all(s.observation.palm_depth_mm is None for s in samples[:-1]))
+        self.assertAlmostEqual(samples[-1].observation.palm_depth_mm, 500.)
+        self.assertEqual(self.detector.detect_for_video.call_count, 5)
 
-    def test_reselect_discards_pending_and_in_flight_observations(self):
-        stream = sensor.Stream()
-        previous = stream.tracker
-        sample = sensor.Sample(self.frame(), sensor.Observation(), 0)
+    def test_paired_requires_matching_float_depth_and_color(self):
+        frame = self.frame()
+        for depth in (np.ones((160, 90)), np.ones((90, 160, 1)), np.ones((90, 160), np.uint16),
+                      np.full((90, 160), np.inf), np.full((90, 160), -1.)):
+            with self.subTest(shape=depth.shape, dtype=depth.dtype):
+                sample = sensor.Sample(replace(frame, depth_m=depth), sensor.Observation(), 0)
+                self.assertFalse(sample.paired)
+        for image in (None, self.image[:, :, 0], self.image.astype(np.float32)):
+            sample = sensor.Sample(replace(frame, bgr=image), sensor.Observation(), 0)
+            self.assertFalse(sample.paired)
 
-        def detect(image, stamp):
-            if stamp == 2:
-                stream.select(sample, (80, 45))
-            return NS(hand_landmarks=[])
-
-        self.detector.detect_for_video.side_effect = detect
-        self.collect(stream, [1000, 2000, 3000])
-        self.assertIsNot(previous, stream.tracker)
-        samples, overflow = stream.read()
-        self.assertFalse(overflow)
-        self.assertEqual([s.frame.device_us for s in samples], [3000])
-        self.assertEqual(samples[0].observation.tip, (80, 45))
+    def test_paired_is_cached_but_freshness_is_not(self):
+        frame = self.frame()
+        sample = sensor.Sample(frame, sensor.Observation(), 0)
+        with patch.object(sensor.np, "any", wraps=np.any) as scan:
+            self.assertTrue(sample.paired and sample.fresh(frame.received_at))
+            self.assertTrue(sample.paired)
+            self.assertFalse(sample.fresh(frame.received_at + .2))
+            scan.assert_called_once()
 
     def test_worker_failure_is_sticky_and_preempts_queued_samples(self):
         stream = sensor.Stream()

@@ -2,6 +2,7 @@
 from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import cached_property
 import re
 from threading import Event, Lock, Thread
 import time
@@ -10,9 +11,15 @@ import cv2
 import numpy as np
 
 from .orbbec import capture_slot
-from .rehab_vision import Observation, TipTracker
+from .rehab_vision import MIN_DEPTH_M, Observation, PalmTracker
 from .rgbd import Frame, LatestRgbdFrames, MAX_FRAME_AGE_S, RgbdCamera
 from .rs import require
+
+
+def frame_fresh(frame: Frame, now: float) -> bool:
+    return (0 <= now-frame.received_at <= MAX_FRAME_AGE_S
+            and (frame.host_epoch_s is None
+                 or abs(time.time()-frame.host_epoch_s) <= MAX_FRAME_AGE_S))
 
 
 @dataclass(frozen=True)
@@ -22,9 +29,19 @@ class Sample:
     hands: int
 
     def fresh(self, now):
-        return (0 <= now-self.frame.received_at <= MAX_FRAME_AGE_S
-                and (self.frame.host_epoch_s is None
-                     or abs(time.time()-self.frame.host_epoch_s) <= MAX_FRAME_AGE_S))
+        return frame_fresh(self.frame, now)
+
+    @cached_property
+    def paired(self) -> bool:
+        """Check aligned depth once per sample. Freshness is checked separately."""
+        bgr, depth = self.frame.bgr, self.frame.depth_m
+        # RgbdCamera rejects repeated or out-of-sync depth. A matched packet
+        # can still be empty when a hand is very close to the camera.
+        return (isinstance(bgr, np.ndarray) and bgr.dtype == np.uint8
+                and bgr.ndim == 3 and bgr.shape[2] == 3
+                and isinstance(depth, np.ndarray) and depth.dtype.kind == "f"
+                and depth.shape == bgr.shape[:2]
+                and bool(np.any((depth >= MIN_DEPTH_M) & (depth < 5.))))
 
 
 def check_device(name, actual_serial, requested_serial):
@@ -34,22 +51,31 @@ def check_device(name, actual_serial, requested_serial):
 
 
 class Stream:
-    """Deliver every processed observation. Report a consumer overrun explicitly."""
+    """Keep only the latest preview, but queue observations and report overruns."""
     def __init__(self):
         self.lock = Lock()
-        self.tracker = TipTracker()
+        self._preview = None
         self.pending = deque(maxlen=5)
         self.stop = Event()
         self.error = None
         self.overflow = False
 
-    def select(self, sample, pixel):
-        # Replace instead of mutating the tracker's in-flight match.
-        tracker = TipTracker()
-        tracker.select(sample.frame.bgr, pixel)
+    def preview(self) -> Frame | None:
+        """Peek at the latest unannotated color frame without consuming a sample."""
         with self.lock:
-            self.tracker = tracker
-            self.pending.clear()
+            frame = self._preview
+        if frame is not None and frame_fresh(frame, time.monotonic()):
+            return frame
+        return None
+
+    def _capture(self, capture):
+        frame = capture.read()
+        if frame is None:
+            return None
+        # RgbdCamera owns the decoded image. Share it read-only with the GUI.
+        with self.lock:
+            self._preview = frame
+        return frame
 
     def read(self):
         with self.lock:
@@ -62,48 +88,50 @@ class Stream:
 
     def collect(self, capture, model):
         try:
-            import mediapipe as mp
-            from mediapipe.tasks.python import BaseOptions, vision
-
-            options = vision.HandLandmarkerOptions(
-                base_options=BaseOptions(model_asset_path=str(model), delegate=BaseOptions.Delegate.CPU),
-                running_mode=vision.RunningMode.VIDEO, num_hands=2,
-                min_hand_detection_confidence=.65, min_hand_presence_confidence=.65,
-                min_tracking_confidence=.60)
-            with vision.HandLandmarker.create_from_options(options) as detector, \
-                    LatestRgbdFrames(capture.read) as frames:
-                last = -1
-                while not self.stop.is_set():
-                    frame = frames.read()
-                    if frame is None or frame.depth_m is None or not np.any(frame.depth_m > 0):
-                        continue
-                    stamp = int(frame.device_us // 1000)
-                    if stamp <= last:
-                        continue
-                    last = stamp
-                    with self.lock:
-                        tracker = self.tracker
-                    bgr = frame.bgr
-                    if bgr.shape[1] > 800:
-                        bgr = cv2.resize(bgr, (800, round(800*bgr.shape[0]/bgr.shape[1])),
-                                         interpolation=cv2.INTER_AREA)
-                    image = mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
-                    hands = detector.detect_for_video(image, stamp).hand_landmarks
-                    observation = tracker.observe(capture.camera, frame, hands)
-                    with self.lock:
-                        if tracker is self.tracker:
-                            self.overflow |= len(self.pending) == self.pending.maxlen
-                            self.pending.append(Sample(frame, observation, len(hands)))
+            # Drain the SDK even during MediaPipe import and model initialization.
+            with LatestRgbdFrames(lambda: self._capture(capture)) as frames:
+                self._infer(capture.camera, frames, model)
         except Exception as exc:
             with self.lock:
                 self.error = exc
+
+    def _infer(self, camera, frames, model):
+        import mediapipe as mp
+        from mediapipe.tasks.python import BaseOptions, vision
+
+        options = vision.HandLandmarkerOptions(
+            base_options=BaseOptions(model_asset_path=str(model), delegate=BaseOptions.Delegate.CPU),
+            running_mode=vision.RunningMode.VIDEO, num_hands=2,
+            min_hand_detection_confidence=.65, min_hand_presence_confidence=.65,
+            min_tracking_confidence=.60)
+        tracker = PalmTracker()
+        with vision.HandLandmarker.create_from_options(options) as detector:
+            last = -1
+            while not self.stop.is_set():
+                frame = frames.read()
+                if frame is None:
+                    continue
+                stamp = int(frame.device_us // 1000)
+                if stamp <= last:
+                    continue
+                last = stamp
+                bgr = frame.bgr
+                if bgr.shape[1] > 800:
+                    bgr = cv2.resize(bgr, (800, round(800*bgr.shape[0]/bgr.shape[1])),
+                                     interpolation=cv2.INTER_AREA)
+                image = mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+                hands = detector.detect_for_video(image, stamp).hand_landmarks
+                observation = tracker.observe(camera, frame, hands)
+                with self.lock:
+                    self.overflow |= len(self.pending) == self.pending.maxlen
+                    self.pending.append(Sample(frame, observation, len(hands)))
 
 
 @contextmanager
 def gemini(model, serial):
     require(model.is_file(), f"缺少手部模型 {model}，请先运行 bash scripts/jetson.sh hand-setup")
-    # The preview decoder checks D2C timestamps and suppresses repeated depth.
-    # collect() drops its color-only fallbacks before inference or clearance.
+    # Keep unmatched color frames for 2-D scoring. Motion checks require
+    # Sample.paired in addition to fresh observations and operator clearance.
     with capture_slot(), RgbdCamera(serial=serial, preview=True) as capture:
         actual = capture.profile["serial"]
         check_device(capture.device_name, actual, serial)

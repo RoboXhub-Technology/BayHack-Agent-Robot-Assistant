@@ -7,10 +7,13 @@ from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import Mock, patch
 
+import numpy as np
+
 from bayhack import rehab
 from bayhack.rehab_sensor import Sample
 from bayhack.rehab_stop import StopInput, StopRequested
 from bayhack.rehab_vision import Observation
+from bayhack.rgbd import Frame
 
 
 DRAFT = Path(__file__).resolve().parents[1] / "examples/rehab-route.draft.json"
@@ -35,12 +38,13 @@ class GameTests(unittest.TestCase):
     def advance(self, seconds):
         self.now += seconds
 
-    def frame(self, hands=0, *, hit=False, tip=True, age=0., stamp=None, overflow=False, dt=.10):
+    def frame(self, hands=0, *, hit=False, valid=True, paired=True, age=0., stamp=None, overflow=False, dt=.10):
         self.advance(dt)
-        frame = NS(device_us=stamp if stamp is not None else int(self.now*1e6),
-                   received_at=self.now-age, host_epoch_s=None)
-        obs = Observation((20, 40) if tip else None, distance_mm=5. if hit else None,
-                          circle=() if hit else None, hit=hit)
+        depth = np.full((48, 64), .42, np.float32) if paired else None
+        frame = Frame(np.zeros((48, 64, 3), np.uint8), depth,
+                      stamp if stamp is not None else int(self.now*1e6), self.now-age, None)
+        obs = Observation(palm=(32., 24.) if hit else None, distance_px=.71 if hit else None,
+                          valid=valid, hit=hit)
         self.stream.read.return_value = ([Sample(frame, obs, hands)], overflow)
         self.game.poll()
 
@@ -57,17 +61,114 @@ class GameTests(unittest.TestCase):
         self.assertEqual(self.game.phase, "ready")
         self.assertTrue(self.game.confirmed)
 
-    def test_select_click_must_be_followed_by_a_new_tracked_frame(self):
-        self.view.poll.return_value = ("select", (20, 40))
-        self.frame(tip=False)
-        self.stream.select.assert_called_once_with(self.game.sample, (20, 40))
-        self.assertEqual(self.game.phase, "select")
-        self.frame()
+    def test_no_selection_or_depth_needed_to_play(self):
+        self.frame(paired=False)
         self.assertEqual(self.game.phase, "align")
-        self.stream.select.assert_called_once()
-        self.frame(tip=False)
-        self.assertEqual(self.game.phase, "select")
-        self.assertEqual(self.game.resume, "align")
+        for expected in (1, 2):
+            for _ in range(5):
+                self.frame(1, hit=True, paired=False)
+            self.assertEqual(self.game.score, expected)
+            for _ in range(8):
+                self.frame(paired=False)
+            self.assertEqual(self.game.phase, "align")
+        self.stream.select.assert_not_called()
+
+    def color(self, stamp):
+        self.stream.preview.return_value = Frame(None, None, stamp, self.now, None)
+
+    def test_model_startup_draws_at_most_twenty_fps_but_still_pumps_input(self):
+        for i in range(201):
+            self.advance(.005)
+            self.color(i)
+            self.game.poll()
+        self.assertLessEqual(self.view.show.call_count, 21)
+        self.assertGreaterEqual(self.view.show.call_count, 17)
+        self.assertGreater(self.view.poll.call_count, 55)
+        self.assertTrue(all(c.args[1] == "waiting" for c in self.view.show.call_args_list))
+        self.assertIsNone(self.game.sample)
+        self.assertEqual(self.game.score, 0)
+
+    def test_slow_first_detection_cannot_rewind_the_preview(self):
+        self.color(1000000)
+        self.game.poll()
+        self.frame(age=.12, stamp=980000)
+        self.assertEqual(self.view.show.call_count, 1)
+        self.assertEqual(self.game.presented.frame.device_us, 1000000)
+        self.frame(stamp=1120000)
+        self.assertEqual(self.game.presented.frame.device_us, 1120000)
+        self.assertEqual(self.view.show.call_args.args[1], "align")
+
+    def test_frame_cap_does_not_skip_detection_or_toggle_hints_on_depth_gaps(self):
+        self.game = rehab.Game(self.stream, self.view, self.stop, display_fps=10)
+        for i in range(35):
+            self.frame(1, hit=True, paired=i % 2 == 0, dt=.01)
+        self.assertEqual(self.game.count, 35)
+        self.assertLessEqual(self.view.show.call_count, 4)
+        self.assertTrue(all(c.args[1] == "align" for c in self.view.show.call_args_list))
+        self.frame(1, hit=True, paired=False, dt=.02)
+        self.assertEqual(self.game.score, 1)
+        self.assertEqual(self.view.show.call_args.args[1], "clear")
+
+    def test_live_color_hits_but_color_alone_cannot_enable_next(self):
+        self.game.plan = Mock()
+        self.game.pending = object()
+        for _ in range(5):
+            self.frame(1, hit=True, paired=False)
+        self.assertEqual(self.game.score, 1)
+        self.view.poll.return_value = ("next", None)
+        for _ in range(25):
+            self.frame(paired=False)
+        self.assertFalse(self.game.confirmed)
+        self.assertEqual(self.view.show.call_args.args[1], "depth")
+        self.view.poll.return_value = None
+        for _ in range(8):
+            self.frame()
+        self.assertEqual(self.game.phase, "ready")
+        self.assertFalse(self.game.confirmed)
+
+    def test_inference_stall_shows_raw_color_without_scoring_then_recovers(self):
+        for _ in range(4):
+            self.frame(1, hit=True)
+        self.stream.read.return_value = ([], False)
+        self.advance(.18)
+        self.game.poll()
+        self.assertEqual(self.view.show.call_args.args[1], "align")
+        self.assertEqual(self.game.count, 0)
+        for i in range(24):
+            self.advance(.1)
+            self.color(2000000+i)
+            self.game.poll()
+        display, phase, *_ = self.view.show.call_args.args
+        self.assertEqual(phase, "waiting")
+        self.assertEqual(display.frame.device_us, 2000023)
+        self.assertIsNone(display.observation.distance_px)
+        self.assertEqual(self.game.score, 0)
+        for _ in range(4):
+            self.frame(1, hit=True)
+        self.assertEqual(self.game.score, 0)
+        self.frame(1, hit=True)
+        self.assertEqual(self.game.score, 1)
+
+    def test_color_does_not_extend_live_timeout_or_enable_a_move(self):
+        self.ready()
+        self.stream.read.return_value = ([], False)
+        self.advance(.17)
+        self.color(3000000)
+        self.game.poll()
+        self.assertFalse(self.game.confirmed)
+        self.assertNotEqual(self.view.show.call_args.args[1], "ready")
+        self.advance(2.)
+        self.color(5000000)
+        with self.assertRaisesRegex(ValueError, "两秒"):
+            self.game.poll()
+
+    def test_no_duplicate_render_and_no_dwell_on_old_image(self):
+        self.frame(1, hit=True)
+        self.stream.read.return_value = ([], False)
+        self.advance(.2)
+        self.game.poll()
+        self.assertEqual(self.game.count, 0)
+        self.assertEqual(self.view.show.call_count, 1)
 
     def test_one_point_per_dwell_and_rearm_after_withdrawal_without_robot(self):
         for _ in range(4):
@@ -88,7 +189,7 @@ class GameTests(unittest.TestCase):
         self.assertFalse(self.game.confirmed)
 
     def test_dwell_resets_on_any_unconfirmed_observation(self):
-        for changes in (dict(hands=2), dict(hit=False), dict(tip=False), dict(stamp=10),
+        for changes in (dict(hands=2), dict(hit=False), dict(valid=False), dict(stamp=10),
                         dict(age=.12), dict(age=.16), dict(dt=.19), dict(overflow=True)):
             with self.subTest(changes=changes):
                 self.game = rehab.Game(self.stream, self.view, self.stop)
@@ -98,8 +199,8 @@ class GameTests(unittest.TestCase):
                 self.frame(1, hit=True)
                 self.assertEqual(self.game.score, 0)
 
-    def test_clearance_expires_on_early_hand_camera_or_tip_loss(self):
-        for changes in (dict(hands=1), dict(age=.17), dict(tip=False),
+    def test_clearance_expires_on_early_hand_camera_or_depth_loss(self):
+        for changes in (dict(hands=1), dict(age=.17), dict(valid=False), dict(paired=False),
                         dict(stamp=1), dict(overflow=True)):
             with self.subTest(changes=changes):
                 self.game = rehab.Game(self.stream, self.view, self.stop)
@@ -124,12 +225,14 @@ class GameTests(unittest.TestCase):
         self.assertFalse(self.game.confirmed)
 
     def test_in_transit_faults_and_slow_gui_are_caught_before_returning(self):
-        for changes in (dict(hands=1), dict(tip=False), dict(age=.2), dict(overflow=True)):
+        for changes in (dict(hands=1), dict(valid=False), dict(paired=False), dict(age=.2), dict(overflow=True)):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 self.game = rehab.Game(self.stream, self.view, self.stop)
+                self.game.plan = Mock()
                 self.game.phase = "moving"
                 self.frame(**changes)
         self.game = rehab.Game(self.stream, self.view, self.stop)
+        self.game.plan = Mock()
         self.game.phase = "moving"
         self.view.poll.side_effect = lambda: self.advance(.2)
         with self.assertRaisesRegex(ValueError, "画面过期"):
@@ -142,6 +245,18 @@ class GameTests(unittest.TestCase):
             self.frame(1, hit=True, age=.13)
         self.assertEqual(self.game.score, 0)
 
+    def test_unmatched_color_checks_hands_without_extending_in_transit_rgbd_deadline(self):
+        self.ready()
+        self.game.phase = "moving"
+        self.frame(dt=.08, paired=False)
+        with self.assertRaisesRegex(ValueError, "同步深度中断"):
+            self.frame(dt=.08, paired=False)
+        self.game = rehab.Game(self.stream, self.view, self.stop)
+        self.ready()
+        self.game.phase = "moving"
+        with self.assertRaisesRegex(ValueError, "出现手部"):
+            self.frame(1, dt=.03, paired=False)
+
     def test_no_recent_images_revoke_next_and_abort_after_two_seconds(self):
         self.ready()
         self.stream.read.return_value = ([], False)
@@ -153,7 +268,7 @@ class GameTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "两秒"):
             self.game.poll()
 
-    def test_stop_before_selection_or_during_ui_wins_over_pending_events(self):
+    def test_stop_before_first_frame_or_during_ui_wins_over_pending_events(self):
         self.stop.receive(NS(data="停止"))
         with self.assertRaises(StopRequested):
             self.game.run(None)

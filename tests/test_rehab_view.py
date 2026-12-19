@@ -38,19 +38,24 @@ class GameViewTests(unittest.TestCase):
     def up(self, x=900, y=525):
         self.mouse(cv2.EVENT_LBUTTONUP, x, y, 0, None)
 
-    def test_select_unmirrored_pixels_and_ignore_letterboxing(self):
-        self.show("select")
-        # A 4:3 image in the 704x396 camera area has 88 px of padding on each side.
-        canvas = cv2.imshow.call_args.args[1]
-        self.assertEqual(canvas[271, 240, 2], 217)
-        self.assertEqual(canvas[271, 504, 2], 0)
-        self.down(30, 200)
-        self.up(30, 200)
-        self.assertIsNone(self.view.poll())
-        self.down(240, 271)
-        self.up(240, 271)
-        self.assertEqual(self.view.poll(), ("select", (160, 240)))
-        self.assertIsNone(self.view.poll())
+    def test_unmirrored_feed_and_fixed_center_target_need_no_selection(self):
+        for h, w in ((480, 640), (720, 1280), (600, 400)):
+            with self.subTest(height=h, width=w):
+                bgr = np.zeros((h, w, 3), np.uint8)
+                bgr[:, :w//2, 2] = 217
+                self.sample = Sample(Frame(bgr, None, 1, 0., None), Observation(valid=True), 0)
+                self.show("align")
+                canvas = cv2.imshow.call_args.args[1]
+                cx, cy = 372, 271
+                self.assertEqual(canvas[cy, cx-100, 2], 217)
+                self.assertEqual(canvas[cy, cx+100, 2], 0)
+                radius = round(.06 * min(w, h) * min(704/w, 396/h))
+                for dx in (-radius, 0, radius):
+                    np.testing.assert_array_equal(canvas[cy, cx+dx], ui._WHITE)
+                for x, y in ((30, 200), (240, 271), (cx, cy), (800, 200)):
+                    self.down(x, y)
+                    self.up(x, y)
+                    self.assertIsNone(self.view.poll())
 
     def test_waiting_disables_clicks_with_or_without_last_frame(self):
         for sample in (None, self.sample):
@@ -63,22 +68,61 @@ class GameViewTests(unittest.TestCase):
         with self.assertRaises(KeyboardInterrupt):
             self.view.poll()
 
+    def test_depth_dropout_keeps_center_prompt_and_progress_with_fresh_color(self):
+        obs = Observation(palm=(319.5, 239.5), distance_px=0., hit=True, valid=True)
+        sample = Sample(self.sample.frame, obs, 1)
+        with patch.object(ui, "caption", wraps=ui.caption) as caption, patch.object(ui, "_label") as label:
+            self.view.show(sample, "align", 0, .5, "")
+            labels = [c.args[1] for c in label.call_args_list]
+            self.assertEqual(labels.count("--"), 1)
+            self.assertIn("0.0 px", labels)
+            self.assertIn("28.8 px", labels)
+            self.assertIn("请将掌心对准画面中心", [c.args[1] for c in caption.call_args_list])
+            self.assertTrue(any("深度仅供参考" in c.args[1] for c in caption.call_args_list))
+            canvas = cv2.imshow.call_args.args[1]
+            np.testing.assert_array_equal(canvas[271, 372], ui._GOLD)
+            np.testing.assert_array_equal(canvas[271, 401], ui._MINT)
+
+    def test_waiting_preserves_video_without_old_metrics_or_authorization(self):
+        obs = Observation(palm=(319.5, 239.5), distance_px=0., hit=True, palm_depth_mm=433., valid=True)
+        sample = Sample(self.sample.frame, obs, 1)
+        for phase in ("waiting", "depth"):
+            with patch.object(ui, "_label") as label:
+                self.show("ready")
+                self.down()
+                label.reset_mock()
+                self.view.show(sample, phase, 0, .5, "T1")
+                self.up()
+                self.assertIsNone(self.view.poll())
+                labels = [c.args[1] for c in label.call_args_list]
+                self.assertEqual(labels.count("--"), 2)
+                self.assertNotIn("NEXT", labels)
+                canvas = cv2.imshow.call_args.args[1]
+                self.assertEqual(canvas[271, 240, 2], 217)
+                self.assertEqual(canvas[271, 372, 2], 0)
+
     def test_overlay_real_measurement_and_preview_preserve_source(self):
         source = self.sample.frame.bgr.copy()
-        ring = cv2.ellipse2Poly((320, 240), (14, 14), 0, 0, 360, 5)
-        obs = Observation((327, 240), (320., 240.), 5.2, ring, True, "Projected hit", 433.)
+        obs = Observation(palm=(325., 240.), distance_px=5.5, hit=True, palm_depth_mm=433., valid=True)
         sample = Sample(self.sample.frame, obs, 1)
         with ui.GameView(False) as preview, patch.object(cv2, "putText", wraps=cv2.putText) as put:
             preview.show(sample, "align", 3, .5, "T1")
         labels = [call.args[1] for call in put.call_args_list]
-        for label in ("CAMERA ONLY", "03", "T1", "5.2 mm", "433 mm"):
+        for label in ("CAMERA ONLY", "03", "T1", "5.5 px", "433 mm"):
             self.assertIn(label, labels)
-        self.assertTrue(any("20 mm" in label and "Projection only" in label for label in labels))
         self.assertNotIn("NEXT", labels)
         np.testing.assert_array_equal(self.sample.frame.bgr, source)
 
+    def test_english_fallback_without_fonts_still_explains_alignment(self):
+        with patch("bayhack.rehab_guide._caption", return_value=None), \
+                patch.object(cv2, "putText", wraps=cv2.putText) as put:
+            self.show("align")
+            labels = [call.args[1] for call in put.call_args_list]
+            self.assertIn("Align your palm with the center", labels)
+            self.assertTrue(any("Depth is optional" in text for text in labels))
+
     def test_next_only_in_ready_after_paint_and_one_per_confirmation(self):
-        for phase in ("select", "check", "clear", "moving", "align"):
+        for phase in ("check", "clear", "moving", "align", "offline", "level", "point", "complete", "depth"):
             self.show(phase)
             self.down()
             self.up()

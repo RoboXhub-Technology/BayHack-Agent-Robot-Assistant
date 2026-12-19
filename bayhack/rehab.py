@@ -10,20 +10,23 @@ import time
 from .rehab_arm import RehabArm
 from .rehab_level import LevelSession
 from .rehab_plan import load_plan
-from .rehab_sensor import gemini
+from .rehab_sensor import Sample, gemini
 from .rehab_stop import StopRequested, listen
 from .rehab_view import GameView
+from .rehab_vision import Observation
+from .rgbd import Frame
 from .rs import operator_lock, require
 from .rs_guard import check_channel, inhibited, require_unlocked
 from .rs_ros import Driver
 
 MODEL = Path(__file__).resolve().parents[1] / ".runtime/hand-models/hand_landmarker.task"
 HIT_S, CLEAR_S, GAP_S = .35, .60, .18
+DISPLAY_GRACE_S = .45
 
 
 class Game:
     """A hit changes the score once. Only a separate, fresh click can start a move."""
-    def __init__(self, stream, view, signal, plan=None, *, link=None, initial=None):
+    def __init__(self, stream, view, signal, plan=None, *, link=None, initial=None, display_fps=20):
         self.stream, self.view, self.signal = stream, view, signal
         self.plan = plan
         self.name = (initial or plan.start) if plan else ""
@@ -32,13 +35,14 @@ class Game:
         self.target = ""
         self.pending = None
         self.score = 0
-        self.phase = "select"
-        self.resume = self.level.phase if self.level else ("check" if plan else "align")
-        self.sample = self.shown = None
+        self.phase = self.level.phase if self.level else ("check" if plan else "align")
+        self.sample = self.last_pair = None
+        self.shown = self.presented = None
         self.last_us = -1
         self.last_received = None
         self.arrived = None
-        self.next_ui = 0.
+        self.next_paint = self.next_events = 0.
+        self.paint_period = 1. / display_fps
         self.opened = time.monotonic()
         self._reset()
 
@@ -68,10 +72,7 @@ class Game:
         self.target = self.name
         if not self.plan and self.level.point:
             self.target = f"{self.level.point} / {self.level.total}"
-        if self.phase == "select":
-            self.resume = self.level.phase
-        else:
-            self.phase = self.level.phase
+        self.phase = self.level.phase
 
     def _commands(self):
         self.signal.check()
@@ -80,7 +81,7 @@ class Game:
 
     def _observe(self, sample, now):
         frame, obs = sample.frame, sample.observation
-        if (frame.device_us <= self.last_us or not sample.fresh(now)
+        if (not obs.valid or frame.device_us <= self.last_us or not sample.fresh(now)
                 or (self.last_received is not None and frame.received_at <= self.last_received)):
             self._invalid()
             return
@@ -88,21 +89,16 @@ class Game:
             self._invalid()
         self.last_received, self.last_us = frame.received_at, frame.device_us
         self.sample = sample
+        if self.plan and sample.paired:
+            self.last_pair = sample
         if self.phase == "moving" or (self.arrived is not None and frame.received_at <= self.arrived):
             # A frame acquired in transit may finish inference after the Action.
             require(sample.hands == 0, "换姿期间画面出现手部")
-            require(obs.tip is not None, "换姿期间绿色尖端丢失")
+            require(self.last_pair is not None and self.last_pair.fresh(now), "换姿期间同步深度中断")
             return
-        if obs.tip is None:
-            if self.phase != "select":
-                self._reset()
-                self.resume, self.phase = self.phase, "select"
-            return
-        if self.phase == "select":
-            self.phase = self.resume
-            self._reset()
         if self.phase == "align":
-            if sample.hands != 1 or not obs.hit or obs.distance_mm is None or obs.circle is None:
+            # Scoring uses only the single palm in the current color image.
+            if sample.hands != 1 or not obs.hit or obs.palm is None or obs.distance_px is None:
                 self._reset()
             elif self._dwell(frame.received_at, HIT_S):
                 if self.level:
@@ -115,9 +111,10 @@ class Game:
                     self.score += 1
                     self.phase = "clear"
                     self._reset()
-                print(f"命中 {self.score} 次，投影偏差 {obs.distance_mm:.1f} mm。请将手撤出运动区。", flush=True)
+                print(f"命中 {self.score} 次，距画面中心 {obs.distance_px:.1f} 像素。请将手撤出画面和运动区。", flush=True)
         elif self.phase in ("clear", "ready"):
-            if sample.hands != 0:
+            # RGB alone can earn a point, but cannot establish a clear work area.
+            if sample.hands != 0 or (self.plan and not sample.paired):
                 self._reset()
             elif self._dwell(frame.received_at, CLEAR_S):
                 if not self.plan:
@@ -126,6 +123,45 @@ class Game:
                 elif self.pending and self.phase != "ready":
                     self.phase = "ready"
                     print("现场确认手已撤离、整段路径净空后，点击 NEXT 执行这一段。", flush=True)
+
+    def _color_frame(self):
+        # During model startup or inference stalls, raw preview is display only.
+        packet = self.stream.preview()
+        shown = self.sample
+        if self.presented and (shown is None or self.presented.frame.device_us > shown.frame.device_us):
+            shown = self.presented
+        if isinstance(packet, Frame) and (shown is None or packet.device_us > shown.frame.device_us):
+            return Sample(packet, Observation(), -1)
+        return shown
+
+    def _paint(self, now):
+        phase = self.phase
+        # The display grace period never extends a sample's validity.
+        if not self.sample or now-self.last_received >= DISPLAY_GRACE_S:
+            phase = "waiting"
+        elif self.presented and self.last_us < self.presented.frame.device_us:
+            # A delayed detection can finish behind the displayed startup
+            # preview. Hold that image until inference catches up.
+            return False
+        elif self.plan and phase == "clear" and not self.sample.paired:
+            if not self.last_pair or now-self.last_pair.frame.received_at >= DISPLAY_GRACE_S:
+                phase = "depth"
+        changed = not self.shown or self.shown[1] != phase
+        if not changed and now < self.next_paint:
+            return False
+        self.next_paint = now + self.paint_period
+        shown = self._color_frame() if phase == "waiting" else self.sample
+        scene = (shown.frame.device_us if shown else None, phase, self.target, self.score)
+        if scene == self.shown:
+            return False
+        self.view.show(shown, phase, self.score, self.progress, self.target)
+        self.presented, self.shown = shown, scene
+        return True
+
+    def _event(self, event):
+        if event and event[0] == "next" and self.phase == "ready" and self.pending:
+            self.confirmed = (self.sample is not None and self.sample.paired
+                              and self.sample.fresh(time.monotonic()))
 
     def poll(self):
         """Called during ROS waits as well as when holding. Never dispatch here."""
@@ -136,33 +172,21 @@ class Game:
         now = time.monotonic()
         for sample in samples:
             self._observe(sample, now)
-        if self.sample is None:
-            require(now-self.opened < 20, "等待 Gemini 336L 同步彩深图像超时")
-        elif not self.sample.fresh(now):
+        if self.sample is not None and not self.sample.fresh(now):
             self._invalid()
-            require(now-self.last_received < 2., "腕部相机连续两秒无新鲜 RGB-D")
-        # HighGUI pumps can stall ROS for milliseconds. Keep perception and
-        # cancellation live on every callback and rate-limit drawing only.
-        display = self.phase if self.sample and self.sample.fresh(now) else "waiting"
-        if now >= self.next_ui or (self.shown and self.shown[1] != display):
-            self.next_ui = now+.012
-            scene = (self.last_us, display, self.target)
-            if self.shown != scene:
-                self.view.show(self.sample, display, self.score, self.progress, self.target)
-                self.shown = scene
-            event = self.view.poll()
-            if event and self.sample and self.sample.fresh(time.monotonic()):
-                action, xy = event
-                if action == "select" and self.phase == "select":
-                    try:
-                        self.stream.select(self.sample, xy)
-                    except ValueError as exc:
-                        print(f"请重选绿色尖端，{exc}", flush=True)
-                elif action == "next" and self.phase == "ready" and self.pending:
-                    self.confirmed = True
+        # A raw preview never refreshes the live arm's inference watchdog.
+        timeout = self.opened + 20 if self.sample is None else self.last_received + 2.
+        if now >= timeout:
+            preview = None if self.plan else self.stream.preview()
+            require(isinstance(preview, Frame),
+                    "等待 Gemini 336L 手部检测超时" if self.sample is None
+                    else "腕部相机连续两秒无新鲜检测结果")
+        if self._paint(now) or now >= self.next_events:
+            self.next_events = now+.012
+            self._event(self.view.poll())
         self._commands()
         if self.phase == "moving":
-            require(self.sample is not None and self.sample.fresh(time.monotonic()),
+            require(self.last_pair is not None and self.last_pair.fresh(time.monotonic()),
                     "换姿时相机画面过期")
 
     def _choose(self, state):
@@ -176,10 +200,7 @@ class Game:
         print(f"下一段 {self.name} → {self.target}，{self.pending.seconds} 秒，六轴目标 rad "
               f"{json.dumps(self.pending.end[:6])}。夹爪保持。", flush=True)
         self._reset()
-        if self.phase == "select":
-            self.resume = "clear"
-        else:
-            self.phase = "clear"
+        self.phase = "clear"
 
     def play(self, arm):
         if not self.level:
@@ -187,8 +208,7 @@ class Game:
         while True:
             state = arm.hold()
             self.plan.check_pose(self.name, state.positions)
-            if self.pending is None and (self.phase == "clear" or
-                                         (self.phase == "select" and self.resume == "clear")):
+            if self.pending is None and self.phase == "clear":
                 self._choose(state)
             if self.confirmed:
                 self.poll()
@@ -196,7 +216,7 @@ class Game:
                     self._reset()
                     continue
                 require(self.phase == "ready" and self.pending and self.sample.hands == 0
-                        and self.sample.observation.tip is not None, "无法确认本段起步条件")
+                        and self.sample.paired, "无法确认本段起步条件")
                 self.phase = "moving"
                 self._reset()
                 final = arm.move(self.pending)
@@ -210,14 +230,14 @@ class Game:
                     self.phase = "align"
                     self._reset()
                 if self.phase == "align":
-                    print(f"已复检到达 {self.name}，请在隔离区外将掌心圆对准绿色尖端。", flush=True)
+                    print(f"已复检到达 {self.name}，请在隔离区外将掌心对准画面中心。", flush=True)
                 else:
                     print(f"回程已复检到达 {self.name}。", flush=True)
             time.sleep(.002)
 
     def run(self, driver):
-        print("请在画面中点击夹爪最远端的绿色尖端。Q 或 Esc 退出。", flush=True)
-        while not self.plan or (not self.level and self.phase != "check"):
+        print("对准阶段请把单手掌心移入画面中心圆，保持 0.35 秒得分。Q 或 Esc 退出。", flush=True)
+        while not self.plan or (not self.level and self.sample is None):
             self.poll()
             time.sleep(.004)
         with RehabArm(driver, self.plan.channel, self.poll,
@@ -289,7 +309,8 @@ def run(args):
         if link:
             stack.enter_context(link)
             print("联机模式。等待 PC 发送关卡和点号。原 ROS 停止指令仍可随时退出。", flush=True)
-        game = Game(stream, view, signal, plan, link=link, initial=args.resume_at)
+        game = Game(stream, view, signal, plan, link=link, initial=args.resume_at,
+                    display_fps=args.display_fps)
         try:
             game.run(driver)
         finally:
@@ -305,6 +326,8 @@ def main(argv=None):
     cli.add_argument("--resume-at", help="从正常退出时的已登记点继续，须与实测一致，不移动到起点")
     cli.add_argument("--orbbec-serial", help="多台相机时指定 Gemini 336L 序列号")
     cli.add_argument("--model", default=MODEL, type=Path)
+    cli.add_argument("--display-fps", default=20, type=int, choices=range(10, 31), metavar="FPS",
+                     help="预览刷新上限，10 至 30 帧/秒，默认 20，不影响运动监测")
     cli.add_argument("--ws-url", help="连接康复后端，如 ws://192.168.1.10:8000/ws/arm")
     cli.add_argument("--device-id", default="arm-01", help="握手设备名称")
     cli.add_argument("--firmware", default="bayhack-v0", help="握手版本标识")

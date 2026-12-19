@@ -2,6 +2,9 @@
 import cv2
 import numpy as np
 
+from .rehab_guide import caption
+from .rehab_vision import target_circle
+
 
 WINDOW = "BayHack | Palm Align"
 _EXIT = (876, 14, 1004, 51)
@@ -31,48 +34,70 @@ def _block(canvas, rect, color, radius=9):
             cv2.circle(canvas, (cx, cy), r, color, -1, _AA)
 
 
-def _video(canvas, sample):
+def _video(canvas, sample, phase, progress):
     image = sample.frame.bgr
     h, w = image.shape[:2]
     ratio = min(704/w, 396/h)
     width, height = round(w*ratio), round(h*ratio)
     x, y = 20 + (704-width)//2, 73 + (396-height)//2
-    # HighGUI reports mouse events in canvas pixels even in a resized window.
     view = canvas[y:y+height, x:x+width]
     cv2.resize(image, (width, height), dst=view, interpolation=cv2.INTER_LINEAR)
-    scale = np.array((width / w, height / h))
+    if phase != "align":
+        return
 
-    def pixels(points):
-        return np.rint((np.asarray(points) + .5) * scale - .5).astype(np.int32)
+    def pixel(xy):
+        return (round((xy[0]+.5)*width/w-.5), round((xy[1]+.5)*height/h-.5))
 
+    # Draw against the actual image, never the canvas or the optical principal point.
+    center, radius = target_circle(w, h)
+    u, v = pixel(center)
+    r = round(radius*ratio)
+    for color, thickness in ((_BG, 5), (_WHITE, 2)):
+        cv2.circle(view, (u, v), r, color, thickness, _AA)
+        cv2.line(view, (u-7, v), (u+7, v), color, thickness, _AA)
+        cv2.line(view, (u, v-7), (u, v+7), color, thickness, _AA)
     obs = sample.observation
-    if obs.circle is not None:
-        ring = pixels(obs.circle)
-        cv2.polylines(view, [ring], True, _BG, 5, _AA)
-        cv2.polylines(view, [ring], True, _MINT if obs.hit else _WHITE, 2, _AA)
-    if obs.palm is not None:
-        center = tuple(pixels(obs.palm))
-        cv2.circle(view, center, 4, _BG, -1, _AA)
-        cv2.circle(view, center, 2, _MINT, -1, _AA)
-    if obs.tip is not None:
-        u, v = map(int, pixels(obs.tip))
-        for dx, dy in ((1, 0), (0, 1), (-1, 0), (0, -1)):
-            a, b = (u+5*dx, v+5*dy), (u+14*dx, v+14*dy)
-            cv2.line(view, a, b, _BG, 5, _AA)
-            cv2.line(view, a, b, _GOLD, 2, _AA)
-    return (x, y, x+width-1, y+height-1)
+    if obs.valid and obs.palm is not None:
+        if obs.hit and progress > 0:
+            cv2.ellipse(view, (u, v), (r+5, r+5), -90., 0., 360.*progress, _MINT, 4, _AA)
+        point = pixel(obs.palm)
+        cv2.circle(view, point, 8, _BG, -1, _AA)
+        cv2.circle(view, point, 5, _GOLD, -1, _AA)
+
+
+_PROMPTS = {
+    "align": ("请将掌心对准画面中心", "Align your palm with the center",
+              "张开一只手，让掌心黄点在白圈内停留 0.35 秒。深度仅供参考。",
+              "Hold the yellow palm dot in the white ring for 0.35 s. Depth is optional."),
+    "waiting": ("正在等待相机和手部检测", "Waiting for camera and hand tracking",
+                "请保持运动区净空，等待检测结果更新。", "Keep clear until tracking is ready."),
+    "depth": ("请将手撤出运动区", "Move your hands away",
+              "正在等待彩色与深度图像恢复同步，暂时无法换姿。", "Waiting for synchronized depth before the next move."),
+    "offline": ("正在连接电脑", "Connecting to PC",
+                "正在等待康复训练服务连接。", "Waiting for the rehabilitation server. No moves queued."),
+    "level": ("等待开始训练", "Waiting for a level",
+              "已连接，请在电脑上开始关卡。", "Connected. Start a level on the PC."),
+    "point": ("等待下一点", "Waiting for a point",
+              "请将手撤出画面，等待电脑发送下一点。", "Move your hands away and wait for the next point."),
+    "complete": ("本关已完成", "Level complete",
+                 "请将手撤出画面，等待电脑指令。", "Move your hands away and wait for the PC."),
+    "check": ("正在检查机械臂", "Checking the arm",
+              "正在检查电机和位置，请保持运动区净空。", "Keep clear during the motor and position checks."),
+    "clear": ("请将手撤出画面和运动区", "Move your hands away",
+              "请保持运动区净空，等待检查完成。", "Keep the work area clear and wait for the check."),
+    "ready": ("请确认运动区已净空", "All hands clear?",
+              "现场确认所有人已撤离后，点击 NEXT 换姿。", "Click NEXT only when everyone is outside the work area."),
+    "moving": ("机械臂正在换姿，请勿靠近", "Arm moving. Keep clear",
+               "紧急情况请使用实体急停按钮。", "Use the physical E-stop to stop the arm."),
+}
 
 
 def _draw(sample, live, phase, score, progress, target):
     canvas = np.full((576, 1024, 3), _BG, np.uint8)
-    # Keep labels and controls outside the unmirrored selection area.
     if sample is not None:
-        rect = _video(canvas, sample)
+        _video(canvas, sample, phase, progress)
     else:
-        rect = None
-    if phase == "waiting":
-        _block(canvas, (160, 235, 595, 303), _PANEL)
-        _label(canvas, "Waiting for fresh RGB-D", 199, 278, .85, _GOLD, 2)
+        _label(canvas, "Connecting to Gemini 336L...", 177, 277, .8, _MUTED)
     cv2.circle(canvas, (37, 32), 14, _MINT, 3, _AA)
     cv2.circle(canvas, (37, 32), 5, _GOLD, -1, _AA)
     _label(canvas, "PALM ALIGN", 67, 41, .83, _WHITE, 2)
@@ -82,52 +107,43 @@ def _draw(sample, live, phase, score, progress, target):
     _block(canvas, _EXIT, _PANEL)
     _label(canvas, "Q / Esc  Exit", 889, 39, .47)
 
-    obs = sample.observation if phase != "waiting" else None
+    obs = sample.observation if sample and phase == "align" and sample.observation.valid else None
     _block(canvas, (743, 73, 1004, 468), _PANEL, 13)
-    _label(canvas, "SCORE", 765, 107, .55, _MUTED)
+    caption(canvas, "得分", "SCORE", 765, 91, 19, _MUTED, _PANEL, 217)
     _label(canvas, f"{score:02d}", 763, 177, 2.26, _MINT, 4)
     for y in (203, 293, 382):
         cv2.line(canvas, (765, y), (982, y), _LINE, 1)
-    _label(canvas, "TARGET", 765, 233, .5, _MUTED)
-    name = target or "--"
-    if not name.isascii() or cv2.getTextSize(name, cv2.FONT_HERSHEY_SIMPLEX, .7, 2)[0][0] > 220:
-        name = "See terminal"
-    _label(canvas, name, 765, 270, .7, _WHITE, 2)
-    _label(canvas, "PROJECTED OFFSET", 765, 322, .5, _MUTED)
-    offset = "--" if not obs or obs.distance_mm is None else f"{obs.distance_mm:.1f} mm"
+    if target:
+        caption(canvas, "目标点位", "TARGET", 765, 219, 18, _MUTED, _PANEL, 217)
+        if not target.isascii() or cv2.getTextSize(target, cv2.FONT_HERSHEY_SIMPLEX, .7, 2)[0][0] > 220:
+            target = "See terminal"
+        _label(canvas, target, 765, 270, .7, _WHITE, 2)
+    else:
+        caption(canvas, "目标半径", "TARGET RADIUS", 765, 219, 18, _MUTED, _PANEL, 217)
+        radius = target_circle(*sample.frame.bgr.shape[:2][::-1])[1] if sample else None
+        _label(canvas, "--" if radius is None else f"{radius:.1f} px", 765, 270, .86, _WHITE, 2)
+    caption(canvas, "掌心偏差", "CENTER OFFSET", 765, 306, 18, _MUTED, _PANEL, 217)
+    offset = "--" if not obs or obs.distance_px is None else f"{obs.distance_px:.1f} px"
     _label(canvas, offset, 765, 360, .86, _MINT if obs and obs.hit else _WHITE, 2)
-    _label(canvas, "PALM DEPTH", 765, 411, .5, _MUTED)
+    caption(canvas, "参考深度", "PALM DEPTH", 765, 395, 18, _MUTED, _PANEL, 217)
     depth = "--" if not obs or obs.palm_depth_mm is None else f"{obs.palm_depth_mm:.0f} mm"
     _label(canvas, depth, 765, 449, .86, _WHITE, 2)
 
-    instruction = obs.reason if obs and obs.circle is None else "Align the tip with the palm circle"
-    title, detail = {
-        "offline": ("Connecting to PC", "Waiting for the rehabilitation server. No moves queued."),
-        "level": ("Waiting for a level", "Connected. Start a level on the PC."),
-        "point": ("Point ready", "Waiting for the PC to send the next point."),
-        "complete": ("Level complete", "Move your hand away. Waiting for the PC."),
-        "waiting": ("Scoring paused", "No current depth frame. Keep the work area clear."),
-        "select": ("Click the green tip", "Select the far end of the gripper in the camera image."),
-        "check": ("Checking the arm", "Keep clear during the motor and position checks."),
-        "clear": ("Move your hands away", "Keep the work area clear and wait for the check."),
-        "ready": ("All hands clear?", "Click NEXT only when everyone is outside the work area."),
-        "moving": ("Keep clear", "Use the physical E-stop to stop the arm."),
-        "align": (instruction,
-                  "20 mm diameter at palm depth. Projection only. Keep your distance."),
-    }[phase]
-    caution = phase in ("moving", "check", "clear")
-    _label(canvas, title, 20, 511, .89, _GOLD if caution else _WHITE, 2)
-    _label(canvas, detail, 21, 541, .54, _MUTED)
+    title, title_en, detail, detail_en = _PROMPTS[phase]
+    caution = phase in ("moving", "check", "clear", "depth", "waiting")
+    available = 750 if phase == "ready" else 980
+    caption(canvas, title, title_en, 20, 485, 28, _GOLD if caution else _WHITE, _BG, available)
+    caption(canvas, detail, detail_en, 20, 524, 20, _MUTED, _BG, available)
     if phase == "ready":
         _block(canvas, _NEXT, _MINT, 12)
         _label(canvas, "NEXT", 847, 532, .85, _BG, 2)
         cv2.arrowedLine(canvas, (936, 522), (962, 522), _BG, 3, _AA, tipLength=.35)
-    if phase in ("clear", "align"):
+    if phase == "clear":
         cv2.line(canvas, (22, 561), (1002, 561), _LINE, 6, _AA)
         fill = round(980 * min(1., max(0., progress)))
         if fill:
             cv2.line(canvas, (22, 561), (22+fill, 561), _MINT, 6, _AA)
-    return canvas, rect
+    return canvas
 
 
 def _inside(rect, x, y):
@@ -171,25 +187,18 @@ class GameView:
             self._exit = True
         if not self._armed or self._pending or self._consumed:
             return
-        phase, _, _, shape = self._context
-        if phase not in ("select", "ready"):
+        if self._context[0] != "ready" or self._context[3] is None:
             return
-        h, w = shape
         # Stay inside the visible button, including its rounded corners.
-        bounds = (_NEXT[0]+12, _NEXT[1], _NEXT[2]-12, _NEXT[3]) if phase == "ready" else self._rect
+        bounds = (_NEXT[0]+12, _NEXT[1], _NEXT[2]-12, _NEXT[3])
         if not _inside(bounds, x, y) or event == cv2.EVENT_LBUTTONDBLCLK:
             self._press = None
         elif event == cv2.EVENT_LBUTTONDOWN:
-            self._press = (x, y)
+            self._press = True
         elif event == cv2.EVENT_LBUTTONUP and self._press:
             self._press = None
-            if phase == "ready":
-                self._pending = ("next", None)
-                self._consumed = True
-            else:
-                left, top, right, bottom = bounds
-                pixel = (int((x-left+.5)*w/(right-left+1)), int((y-top+.5)*h/(bottom-top+1)))
-                self._pending = ("select", pixel)
+            self._pending = ("next", None)
+            self._consumed = True
 
     def show(self, sample, phase, score, progress, target):
         self._visible()  # imshow would otherwise reopen a closed window.
@@ -197,8 +206,7 @@ class GameView:
         if context != self._context:
             self._armed = self._consumed = False
             self._press = self._pending = None
-        image, self._rect = _draw(sample, self.live, phase, score, progress, target)
-        cv2.imshow(WINDOW, image)
+        cv2.imshow(WINDOW, _draw(sample, self.live, phase, score, progress, target))
         self._context = context
 
     def poll(self):
