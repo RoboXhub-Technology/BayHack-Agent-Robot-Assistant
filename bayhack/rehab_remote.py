@@ -283,6 +283,10 @@ def main(argv=None):
         parser.error("现场允许远程启动后，请加 --allow-remote")
     if not IDENTIFIER.fullmatch(args.device_id) or not re.fullmatch(r"can[0-9]+", args.channel):
         parser.error("设备编号或 CAN 通道格式无效")
+    # Earlier setup instructions used the TLS scheme for this plaintext demo endpoint.
+    if args.ca_file is None and args.url == DEFAULT_WS_URL.replace("ws://", "wss://", 1):
+        args.url = DEFAULT_WS_URL
+        print(f"热点演示地址使用明文连接，已将旧命令改为 {args.url}", file=sys.stderr, flush=True)
     try:
         asyncio.run(_run_service(args))
     except (OSError, RuntimeError, ValueError) as exc:

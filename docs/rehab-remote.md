@@ -14,7 +14,7 @@ bash scripts/rehab_remote.sh --allow-remote
 
 让 Jetson 和服务电脑加入同一热点。默认地址为 `ws://172.20.10.5:8000/ws/arm`，设备编号为 `arm-01`。热点 IP 变化时，用 `--url ws://实际IP:8000/ws/arm` 指定服务电脑的新地址。现场操作员通过 `--allow-remote` 为本次进程允许远程启动。默认 CAN 通道为 `can2`，其他接口用 `--channel` 指定。
 
-连不上时，在 Jetson 执行 `curl -fsS http://172.20.10.5:8000/api/health`，确认服务返回 `status: ok`。终端会打印实际连接地址，完成 `welcome`、`hello` 和 `ack` 后会显示「康复 WebSocket 已连接」。热点服务使用明文 `ws://` 并省略 `--ca-file`。如果旧命令使用了 `wss://`，按 `Ctrl+C` 退出旧进程，再用上面的命令启动。仅在服务实际配置了 TLS 时使用 `wss://`。
+连不上时，在 Jetson 执行 `curl -fsS http://172.20.10.5:8000/api/health`，确认服务返回 `status: ok`。终端会打印实际连接地址，完成 `welcome`、`hello` 和 `ack` 后会显示「康复 WebSocket 已连接」。热点服务使用明文 `ws://` 并省略 `--ca-file`。为兼容旧的启动命令，`wss://172.20.10.5:8000/ws/arm` 在未指定 `--ca-file` 时会改用这个演示服务的明文地址。其他地址按命令指定的协议连接。
 
 ## 服务端的报文流程
 
