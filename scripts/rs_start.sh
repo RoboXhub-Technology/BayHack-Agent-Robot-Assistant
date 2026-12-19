@@ -33,16 +33,25 @@ if [[ $rs_start_action == interact ]]; then
     exec "$python" -m bayhack.rs_start --channel can2
 fi
 
-# Reserve the controller slot across exec without blocking BayHack clients.
+# Keep the controller slot in flock so ROS children cannot inherit it.
 mkdir -p "$HOME/.config/bayhack"
-exec 9>"$HOME/.config/bayhack/controller.lock"
-if ! flock -n 9; then
-    echo "控制器启动槽已占用，正在连接已有实例。"
-    exec /usr/bin/python3 -m bayhack.rs_connection --channel can2
+readonly rs_lock_busy=75
+if flock --nonblock --close --conflict-exit-code "$rs_lock_busy" \
+    "$HOME/.config/bayhack/controller.lock" bash -c '
+        set -eo pipefail
+        /usr/bin/python3 -m bayhack.rs_start --channel can2 --check-controller-start
+        rs_hardware_config=$(/usr/bin/python3 -m bayhack.rs_launch profile --channel can2)
+        echo "保持本终端运行。见到 reBotArmController started 后在终端 B 运行 bash scripts/rs_start.sh interact"
+        echo "若只调试一段六轴动作，终端 B 单独运行 bash scripts/rs_move.sh --execute，勿同时运行两个客户端。"
+        exec ros2 launch rebotarm_bringup bringup.launch.py model:=rs channel:=can2 \
+            hardware_config:="$rs_hardware_config" joint_state_rate:=30.0
+    '; then
+    exit 0
+else
+    status=$?
 fi
-/usr/bin/python3 -m bayhack.rs_start --channel can2 --check-controller-start
-rs_hardware_config=$(/usr/bin/python3 -m bayhack.rs_launch profile --channel can2)
-echo "保持本终端运行。见到 reBotArmController started 后在终端 B 运行 bash scripts/rs_start.sh interact"
-echo "若只调试一段六轴动作，终端 B 单独运行 bash scripts/rs_move.sh --execute，勿同时运行两个客户端。"
-exec ros2 launch rebotarm_bringup bringup.launch.py model:=rs channel:=can2 \
-    hardware_config:="$rs_hardware_config" joint_state_rate:=30.0
+if (( status != rs_lock_busy )); then
+    exit "$status"
+fi
+echo "控制器启动槽已占用，正在连接已有实例。"
+exec /usr/bin/python3 -m bayhack.rs_connection --channel can2

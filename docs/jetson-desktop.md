@@ -59,6 +59,8 @@ python3 -m bayhack.desktop --self-test
 
 控制器进程存在、启动锁被持有，不代表驱动已就绪。不要删除 `controller.lock`；删除文件会让另一个进程绕过现有互斥。`scripts/rs_start.sh controller` 在启动槽占用时会尝试连接已有控制器，连接失败会保留进程并显示原因。
 
+旧版启动器可能把锁传给 `robot_state_publisher`。若控制器已经退出，可用 `sudo fuser -v "$HOME/.config/bayhack/controller.lock"` 和 `ps -p PID -o pid,ppid,args` 核对剩下的 PID。确认它是旧启动留下的状态发布器后，只结束该进程，再启动控制器。新版由外层 `flock` 持锁，ROS 子进程不会继承锁。
+
 若日志同时出现“已使能电机缺少新鲜温度反馈”和 `socketcan write failed: No buffer space available (os error 105)`，说明官方保护未收到足够新鲜的温度反馈，而且其失能请求也可能无法发送。这不是已确认温度超标。CAN 的累计 RX/TX 数量大、错误计数为零，也不能证明当前反馈正常。先按工位急停、防坠和停机流程处理，妥善支撑机械臂并退出旧控制器，随后再配置和启动。
 
 新启动配置从当前安装的官方 `rebotarm_hardware.yaml` 复制生成，只将 RS `overrides.rate` 从默认 500 Hz 调整为 100 Hz；ROS 状态发布采用 30 Hz。原始配置不修改，MIT 增益、SDK 配置、限位、温度保护继续沿用原值。生成文件为 `~/.config/bayhack/rs-desktop-hardware.json`，通过官方 `hardware_config` 启动参数加载。

@@ -162,10 +162,10 @@ def connect_or_start(channel, *, log=lambda message: None):
     with logfile.open("a", encoding="utf-8") as output:
         output.seek(0, 2)
         offset = output.tell()
-        # This command runs only after flock acquires the shared slot, so a
-        # losing client cannot overwrite the log boundary of the active launch.
+        # The flock wrapper owns the slot. Close its FD in the launched command
+        # so a surviving ROS child cannot keep the slot locked after launch exits.
         process = subprocess.Popen(
-            ["flock", "--nonblock", "--conflict-exit-code", str(LOCK_BUSY_EXIT), str(slot),
+            ["flock", "--nonblock", "--close", "--conflict-exit-code", str(LOCK_BUSY_EXIT), str(slot),
              "sh", "-c", 'printf "%s\\n" "$1"\nshift\nexec "$@"', "bayhack-rs", banner,
              "ros2", "launch", "rebotarm_bringup", "bringup.launch.py",
              "model:=rs", f"channel:={channel}", f"hardware_config:={profile}", f"joint_state_rate:={STATE_HZ}.0"],
