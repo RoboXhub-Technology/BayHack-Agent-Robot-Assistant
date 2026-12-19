@@ -192,7 +192,8 @@ class RehabArm:
         finally:
             d.on_spin = previous_poll
 
-    def _move(self, motion, *, verify_travel=True, refresh=None, before_send=None, after_action=None):
+    def _move(self, motion, *, verify_travel=True, refresh=None, before_send=None, after_action=None,
+              on_target=None):
         d = self.driver
         self._confirm_pose(motion.start)
         self._prepare_start(motion)
@@ -226,6 +227,8 @@ class RehabArm:
             if before_send is not None:
                 before_send()
             self.motion = motion
+            if on_target is not None:
+                on_target(motion)
 
         self.port.send(motion, before_send=commit)
         self._wait_action(motion, after_action)

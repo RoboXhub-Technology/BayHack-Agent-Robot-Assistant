@@ -34,12 +34,14 @@ MOTION_PHASES = ("moving", "verifying")
 class Game:
     """A hit changes the score once. Each live mode has its own dispatch condition."""
     def __init__(self, stream, view, signal, plan=None, *, link=None, initial=None,
-                 display_fps=20, scoring=PRESETS["easy"], autonomous_channel=None):
+                 display_fps=20, scoring=PRESETS["easy"], autonomous_channel=None, report=None):
         self.stream, self.view, self.signal = stream, view, signal
         self.scoring = scoring
         self.changed_at = None
         self.plan = plan
         self.autonomous_channel = autonomous_channel
+        self.report = report if autonomous_channel is not None else None
+        self.ready_reported = False
         self.awaiting_send = False
         self.hand_during_verification = False
         self.vision_waiting = False
@@ -197,6 +199,7 @@ class Game:
             return
         if self.phase == "align":
             if self._aligned(sample):
+                self._report_ready()  # Instant scoring can consume the first playable frame before paint.
                 if self.level:
                     accepted = self.level.hit(obs.palm_depth_mm)
                     self._level_changed()
@@ -268,6 +271,21 @@ class Game:
     def _action_finished(self):
         self.phase = "verifying"
         print("控制器已返回轨迹执行成功，正在核验实测位置。", flush=True)
+        if self.target == "Fold":
+            self._report_startup("verifying_fold")
+        elif self.target == "Pose 1":
+            self._report_startup("verifying_first_pose")
+
+    def _report_startup(self, step):
+        if self.report is not None and not self.ready_reported:
+            self.report({"type": "game.state", "phase": "starting", "step": step,
+                         "estimated_ready_in_s": None})
+
+    def _report_ready(self):
+        if self.report is not None and not self.ready_reported:
+            self.ready_reported = True
+            self.report({"type": "game.state", "phase": "ready", "step": "scoring",
+                         "estimated_ready_in_s": 0})
 
     def _color_frame(self):
         # During model startup or inference stalls, raw preview is display only.
@@ -305,6 +323,8 @@ class Game:
             return False
         self.view.show(shown, phase, self.score, self.progress, self.target, self.scoring)
         self.presented, self.shown = shown, scene
+        if phase == "align" and self.report is not None and not self.ready_reported and self._fresh(shown, now):
+            self._report_ready()
         return True
 
     def _event(self, event):
@@ -420,13 +440,15 @@ class Game:
                     print(f"回程已复检到达 {self.name}。", flush=True)
             time.sleep(.002)
 
-    def _auto_move(self, arm, target, move):
+    def _auto_move(self, arm, target, move, *, startup_step=None):
         self.target = target
         while True:
             self.phase = "clear"
             self._reset()
             if self.score:
                 self._start_withdrawal()
+            if startup_step is not None:
+                self._report_startup(startup_step)
             while True:
                 arm.hold()
                 if self.phase == "auto_ready":
@@ -454,8 +476,8 @@ class Game:
             return
 
     def play_autonomous(self, arm):
-        self._auto_move(arm, "Fold", arm.fold)
-        self._auto_move(arm, "Pose 1", arm.move_random)
+        self._auto_move(arm, "Fold", arm.fold, startup_step="waiting_for_fold_clearance")
+        self._auto_move(arm, "Pose 1", arm.move_random, startup_step="waiting_for_first_pose_clearance")
         while True:
             if self.hand_during_verification:
                 self.phase = "rearm"
@@ -485,7 +507,7 @@ class Game:
         if self.autonomous_channel is not None:
             from .rehab_autonomous import AutonomousArm
             with AutonomousArm(driver, self.autonomous_channel, self.poll, self.check_motion_scene,
-                               action_finished=self._action_finished) as arm:
+                               action_finished=self._action_finished, report=self.report) as arm:
                 self.play_autonomous(arm)
             return
         with RehabArm(driver, self.plan.channel, self.poll,
@@ -518,7 +540,7 @@ def mirror(driver, link, signal):
         link.state(state.positions, state.state == "TRAJ_RUNNING")
 
 
-def run(args):
+def run(args, *, report=None):
     with ExitStack() as stack:
         plan, driver = None, None
         link = None
@@ -557,6 +579,9 @@ def run(args):
             print("只用真实腕部相机计分，不连接机械臂。", flush=True)
         signal = stack.enter_context(listen(own_ros=driver is None))
         sensor_options = {"low_latency": True} if autonomous else {}
+        if autonomous and report is not None:
+            report({"type": "game.state", "phase": "starting", "step": "camera_starting",
+                    "estimated_ready_in_s": None})
         stream = stack.enter_context(gemini(args.model, serial, **sensor_options))
         signal.check()
         view = stack.enter_context(GameView(live=autonomous or bool(plan)))
@@ -565,14 +590,15 @@ def run(args):
             print("联机模式。等待 PC 发送关卡和点号。原 ROS 停止指令仍可随时退出。", flush=True)
         game = Game(stream, view, signal, plan, link=link, initial=args.resume_at,
                     display_fps=args.display_fps, scoring=args.scoring,
-                    autonomous_channel=args.channel if autonomous else None)
+                    autonomous_channel=args.channel if autonomous else None, report=report)
         try:
             game.run(driver)
         finally:
             print(f"本轮共命中 {game.score} 次。", flush=True)
 
 
-def main(argv=None):
+def main(argv=None, *, report=None):
+    """Run the game with an optional nonblocking, process-local event reporter."""
     cli = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     mode = cli.add_mutually_exclusive_group()
     mode.add_argument("--execute", action="store_true", help="真机模式，须指定已验收路线")
@@ -613,12 +639,16 @@ def main(argv=None):
     except ValueError as exc:
         cli.error(str(exc))
     try:
-        run(args)
+        run(args, report=report)
         return 0
     except KeyboardInterrupt as exc:
+        if report is not None:
+            report({"type": "worker.exit", "reason": "local_stop", "detail": str(exc) or "用户退出"})
         print(f"{exc or '用户退出'}。不再提交目标。", flush=True)
         return 0 if isinstance(exc, StopRequested) else 130
     except Exception as exc:
+        if report is not None:
+            report({"type": "worker.exit", "reason": "game_error", "detail": str(exc)})
         print(f"康复游戏中止，{exc}", file=sys.stderr)
         return 1
     finally:

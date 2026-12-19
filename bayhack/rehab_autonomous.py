@@ -1,6 +1,7 @@
 """Fold, move and hold through Seeed's cancellable six-joint Action."""
 import math
 import random
+import time
 
 from . import rs_guard as guard
 from .rehab_arm import RehabArm
@@ -14,6 +15,7 @@ FOLDED = (0.,) * 6  # Seeed RS MoveIt SRDF named state "home".
 FOLDED_START_RAD = math.radians(8)
 FOLD_SECONDS = 3.
 MOVE_SECONDS = 4.
+POSE_FEEDBACK_WINDOW_S = 2.
 # Compact training envelope in degrees, intersected with the official limits.
 # Independently sampling the entire URDF joint box can swing past the workcell.
 TRAINING_DEGREES = ((-25, 25), (12, 32), (18, 45), (-25, 25), (-20, 20), (-35, 35))
@@ -22,11 +24,19 @@ TRAINING_RANGES = tuple((max(low, math.radians(a)), min(high, math.radians(b)))
 MAX_CANDIDATES = 32
 
 
-def folded_motion(positions):
+def _joint_degrees(positions):
+    return {f"J{axis}": math.degrees(position) for axis, position in enumerate(positions[:6], 1)}
+
+
+def _check_folded_start(positions):
     feedback_pose(positions)
     require(all(abs(angle) <= FOLDED_START_RAD for angle in positions[:6]),
             "启动姿态离官方折叠位过远；请按工位流程从折叠位启动（六轴各 ±8° 内）")
     require(abs(positions[6]) <= TOLERANCE[6], "启动时夹爪须已空载闭合，接近官方 0 rad")
+
+
+def folded_motion(positions):
+    _check_folded_start(positions)
     return plan_move(positions, FOLDED, FOLD_SECONDS, measured=True, allow_stationary=True)
 
 
@@ -49,12 +59,57 @@ class AutonomousArm(RehabArm):
 
     hold_tolerance = TOLERANCE
 
-    def __init__(self, driver, channel, poll, check_scene, *, action_finished=None):
-        super().__init__(driver, channel, poll)
+    def __init__(self, driver, channel, poll, check_scene, *, action_finished=None, report=None):
+        super().__init__(driver, channel, poll, on_state=self._report_state if report is not None else None)
         self.check_scene = check_scene
         self.action_finished = action_finished
         self.rng = random.SystemRandom()
         self.fold_verified = False
+        self.report = report
+        self.move_number = 0
+        self.next_state_at = 0.
+
+    def _report_state(self, positions, moving):
+        now = time.monotonic()
+        if now >= self.next_state_at:
+            self.next_state_at = now + .2
+            try:
+                _check_folded_start(positions)
+            except ValueError:
+                restart_pose_ok = False
+            else:
+                restart_pose_ok = True
+            self.report({"type": "state", "timestamp": time.time(),
+                         "status": "moving" if moving else "idle", "joints": _joint_degrees(positions),
+                         "restart_pose_ok": restart_pose_ok})
+
+    def _training_move(self, motion, *, refresh, verify_travel=True):
+        target = None
+
+        def planned(checked):
+            nonlocal target
+            self.move_number += 1
+            target = {"type": "arm.target", "move_id": f"move-{self.move_number}",
+                      "target_joints": _joint_degrees(checked.end), "move_duration_s": checked.seconds}
+            self.report({**target, "phase": "planned"})
+            if self.move_number == 1:
+                self.report({"type": "game.state", "phase": "starting", "step": "folding",
+                             "estimated_ready_in_s": None})
+            elif self.move_number == 2:
+                self.report({"type": "game.state", "phase": "starting", "step": "moving_to_first_pose",
+                             "estimated_ready_in_s": checked.seconds + POSE_FEEDBACK_WINDOW_S})
+
+        try:
+            final = self._move(motion, verify_travel=verify_travel, refresh=refresh,
+                               before_send=self.check_scene, after_action=self.action_finished,
+                               on_target=planned if self.report is not None else None)
+        except BaseException:
+            if target is not None:
+                self.report({**target, "phase": "failed"})
+            raise
+        if target is not None:
+            self.report({**target, "phase": "arrived"})
+        return final
 
     def _open_port(self):
         self.driver.check_actions(trajectory_only=True)
@@ -87,7 +142,7 @@ class AutonomousArm(RehabArm):
         if folding:
             print(f"折叠轨迹已执行，正在核验六轴位置（训练容差 ±{TOLERANCE[0]:g} rad）。", flush=True)
         # Allow the same endpoint correction time as the Seeed RS homing SDK.
-        return self.driver.fresh_settled(ENABLED_CODES, motion.end, 3. if folding else 2., self._watch,
+        return self.driver.fresh_settled(ENABLED_CODES, motion.end, 3. if folding else POSE_FEEDBACK_WINDOW_S, self._watch,
                                          after_status=self.before_action, position_only=True)
 
     def fold(self):
@@ -95,8 +150,8 @@ class AutonomousArm(RehabArm):
             require(not self.fold_verified and not self.has_moved, "折叠轨迹只在训练开始时执行一次")
             motion, _ = folded_motion(self._watch().positions)
             print("已规划 Seeed 折叠零位，六轴目标 rad [0, 0, 0, 0, 0, 0]。", flush=True)
-            final = self._move(motion, verify_travel=False, refresh=lambda positions: folded_motion(positions)[0],
-                               before_send=self.check_scene, after_action=self.action_finished)
+            final = self._training_move(motion, verify_travel=False,
+                                        refresh=lambda positions: folded_motion(positions)[0])
             self.fold_verified = True
             measured = [round(math.degrees(angle), 3) for angle in final.positions[:6]]
             print(f"折叠到位已核验，J1–J6 实测（度）{measured}。", flush=True)
@@ -114,5 +169,4 @@ class AutonomousArm(RehabArm):
                       f"最低连杆原点 {geometry['min_height_mm']:.1f} mm。", flush=True)
                 return checked
 
-            return self._move(motion, refresh=refresh, before_send=self.check_scene,
-                              after_action=self.action_finished)
+            return self._training_move(motion, refresh=refresh)
