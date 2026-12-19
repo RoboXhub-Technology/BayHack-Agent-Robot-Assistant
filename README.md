@@ -133,11 +133,13 @@ python3 -m bayhack bench --sample --target "红色方块" --runs 20 > runs/8b-q4
 提供可扩展的 Jetson 桌面程序，支持状态读取、六轴目标运动和自主 J6 往返验证。已移除持久动作锁、限时验证码、终端确认和路线验收许可门禁；保留官方角度/速度/加速度限位、MIT 控制状态、实时反馈与运动学检查。额外 CAN 健康分析改为独立诊断。
 
 ```bash
-sudo apt-get install -y build-essential cmake python3-tk python3-numpy zenity
+sudo apt-get install -y build-essential cmake python3-tk python3-numpy python3-yaml zenity
 bash scripts/build_desktop.sh --install
 ```
 
 在 Jetson 本机编译后，点击桌面 **BayHack Arm** 即可打开；选择“自主往返验证（J6）”并开始任务。可执行程序为 `.runtime/desktop-build/bayhack-arm`，功能源码在 `bayhack/desktop.py` 和 `bayhack/motion_runtime.py`。依赖现有 ROS 2 Humble 与 Seeed 官方工作区。默认使用已有控制器，也可在窗口内启动控制器。关闭窗口保持控制器运行。
+
+窗口适配 1080×720，参数与日志支持滚动，提供独立状态读取和实测角度填入。连接已有控制器时自动对齐其 ROS 环境；新启动使用 100 Hz 控制与 30 Hz 状态发布。遇到 CAN `ENOBUFS` 或温度反馈缺失，请按[更新及 CAN 发送队列故障](docs/jetson-desktop.md#更新及-can-发送队列故障)处理。已有快捷方式更新本仓库后重启应用即可使用新版。
 
 ```bash
 python3 -m bayhack.desktop --simulate  # 无硬件开发

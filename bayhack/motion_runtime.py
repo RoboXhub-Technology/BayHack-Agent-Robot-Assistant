@@ -54,8 +54,11 @@ class SimulatedBackend:
 class RosBackend:
     def __init__(self, stop, update=lambda state: None):
         self.stop, self.update = stop, update
+        self.log = print
 
     def __enter__(self):
+        from .rs_connection import align_controller_environment
+        align_controller_environment(log=self.log)
         from .rs_ros import Driver
         self.driver = Driver(wait_for_feedback=False).__enter__()
         self.next_update = 0.
@@ -81,6 +84,9 @@ class RosBackend:
     def state(self):
         return self.driver.state()
 
+    def prepare_motion(self, channel, *, log):
+        return self.driver.prepare_motion(channel, log=log)
+
     def move(self, channel, motion):
         check_stop(self.stop)
         self.driver.execute(channel, ENABLED_CODES, motion, verify_motion=True)
@@ -99,9 +105,12 @@ class MotionContext:
     def __init__(self, backend, settings, stop, log):
         self.backend, self.settings, self.stop, self.log = backend, settings, stop, log
 
-    def state(self):
+    def snapshot(self):
         check_stop(self.stop)
-        state = self.backend.state()
+        return self.backend.state()
+
+    def state(self):
+        state = self.snapshot()
         state.check(ENABLED_CODES)
         return state
 
@@ -141,7 +150,11 @@ def move_target(context):
 
 
 def read_status(context):
-    context.log(f"MIT / IDLE，七路位置 rad：{context.state().positions}")
+    state = context.snapshot()
+    context.log(f"控制器 {state.mode} / {state.state}，enabled={state.enabled}，"
+                f"control_loop_active={state.active}，状态码={state.codes}，错误={state.errors}")
+    context.log(f"实测六轴（度）：{[round(math.degrees(q), 3) for q in state.positions[:6]]}，"
+                f"夹爪 {state.positions[6]:.6f} rad")
 
 
 @dataclass(frozen=True)
@@ -167,14 +180,22 @@ def run_feature(key, settings, *, simulate=False, stop=None, log=print,
     require(feature is not None, f"未知功能 {key}")
     factory = backend_factory or (SimulatedBackend if simulate else RosBackend)
     from contextlib import nullcontext
-    with nullcontext() if simulate else operator_lock():
+    with nullcontext() if simulate or key == "status" else operator_lock():
         check_stop(stop)
-        with factory(stop, update) as backend:
+        session = factory(stop, update)
+        if hasattr(session, "log"):
+            session.log = log
+        with session as backend:
             if not simulate and hasattr(backend, "driver"):
                 require(backend.driver.identity() == settings.channel, "控制器 CAN 通道不符")
             context = MotionContext(backend, settings, stop, log)
-            update(context.state())
+            update(context.snapshot())
+            if key != "status":
+                prepare = getattr(backend, "prepare_motion", None)
+                if prepare is not None:
+                    prepare(settings.channel, log=log)
+                context.state()
             feature.run(context)
             check_stop(stop)
-            update(context.state())
-    log("模拟任务完成" if simulate else "真机任务完成，已核验反馈")
+            update(context.snapshot() if key == "status" else context.state())
+    log("状态读取完成" if key == "status" else "模拟任务完成" if simulate else "真机任务完成，已核验反馈")

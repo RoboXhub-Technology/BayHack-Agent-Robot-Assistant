@@ -127,6 +127,16 @@ class SocketTests(unittest.TestCase):
             for timeout in (.01, 0., .1):
                 self.assertIsNone(reader.read(timeout))
 
+    def test_mode_verification_excludes_type_24_active_reports(self):
+        with can.PassiveCAN("can2", status_only=True):
+            setup = {(level, option): value for (level, option, value), _ in self.sock.setsockopt.call_args_list}
+            filters = list(struct.iter_unpack("=II", setup[(101, 1)]))
+            self.assertEqual(len(filters), 14)
+            for ident in (STATUS, STATUS | 0x3F0000, 0x950007FD):
+                self.assertEqual(sum(ident & mask == value for value, mask in filters), 1)
+            for ident in (0x980002FD, 0x984503FD):
+                self.assertFalse(any(ident & mask == value for value, mask in filters))
+
     def test_socket_setup_failures_release_the_listener(self):
         for name in ("setsockopt", "bind"):
             with self.subTest(name=name):

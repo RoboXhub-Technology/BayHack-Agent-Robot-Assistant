@@ -36,8 +36,13 @@ def run_demo(name, channel, *, execute=False):
             actual_channel = driver.identity()
             require(actual_channel == channel,
                     f"官方控制器使用 {actual_channel}，请核对 --channel {channel}")
+            if execute:
+                driver.prepare_motion(channel)
             state = driver.state()
-            state.check(RUN_CODES)
+            if execute:
+                state.check(RUN_CODES)
+            else:
+                state.check_controller()
             if execute:
                 if name == "gripper":
                     check_gripper_feedback(state.positions[6])

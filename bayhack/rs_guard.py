@@ -13,6 +13,7 @@ STILL_DURATION_NS = 350_000_000
 def check_channel(driver, channel):
     require(re.fullmatch(r"can[0-9]+", channel), "请指定实际 CAN 接口")
     require(driver.identity() == channel, f"控制器 CAN 通道与 {channel} 不符")
+    driver.prepare_motion(channel)
 
 
 def check_idle(state, *, home=False):

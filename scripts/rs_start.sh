@@ -36,8 +36,13 @@ fi
 # Reserve the controller slot across exec without blocking BayHack clients.
 mkdir -p "$HOME/.config/bayhack"
 exec 9>"$HOME/.config/bayhack/controller.lock"
-flock -n 9 || { echo "未取得控制器启动锁，请勿重复启动。" >&2; exit 1; }
+if ! flock -n 9; then
+    echo "控制器启动槽已占用，正在连接已有实例。"
+    exec /usr/bin/python3 -m bayhack.rs_connection --channel can2
+fi
 /usr/bin/python3 -m bayhack.rs_start --channel can2 --check-controller-start
+rs_hardware_config=$(/usr/bin/python3 -m bayhack.rs_launch profile --channel can2)
 echo "保持本终端运行。见到 reBotArmController started 后在终端 B 运行 bash scripts/rs_start.sh interact"
 echo "若只调试一段六轴动作，终端 B 单独运行 bash scripts/rs_move.sh --execute，勿同时运行两个客户端。"
-exec ros2 launch rebotarm_bringup bringup.launch.py model:=rs channel:=can2
+exec ros2 launch rebotarm_bringup bringup.launch.py model:=rs channel:=can2 \
+    hardware_config:="$rs_hardware_config" joint_state_rate:=30.0

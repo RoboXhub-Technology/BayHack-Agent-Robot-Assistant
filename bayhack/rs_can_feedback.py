@@ -105,6 +105,9 @@ _DROPS = struct.Struct("=I")
 _FILTERS = b"".join(struct.pack("=II", _EFF | kind << 24 | motor << 8 | _HOST,
                                 _EFF | _RTR | 0x1F00FFFF)
                     for kind in _TYPES for motor in _MOTORS)
+_MODE_FILTERS = b"".join(struct.pack("=II", _EFF | kind << 24 | motor << 8 | _HOST,
+                                    _EFF | _RTR | 0x1F00FFFF)
+                        for kind in (_STATUS, _FAULT) for motor in _MOTORS)
 _NS = 1_000_000_000
 _MAX_AGE_NS = 100_000_000
 _CLOCK_MARGIN_NS = 1_000_000
@@ -150,10 +153,11 @@ def _clock_pair():
 class PassiveCAN:
     """Consume only kernel-stamped, nonlocal CAN frames from one interface."""
 
-    def __init__(self, channel):
+    def __init__(self, channel, *, status_only=False):
         if not isinstance(channel, str) or not re.fullmatch(r"can[0-9]+", channel):
             raise ValueError("需要实际 SocketCAN 通道")
         self.channel = channel
+        self.status_only = status_only
         self._socket = None
 
     def __enter__(self):
@@ -164,7 +168,8 @@ class PassiveCAN:
             raise OSError("需要 64 位 Linux SocketCAN")
         sock = socket.socket(socket.AF_CAN, socket.SOCK_RAW, socket.CAN_RAW)
         try:
-            sock.setsockopt(_SOL_CAN_RAW, _CAN_RAW_FILTER, _FILTERS)
+            sock.setsockopt(_SOL_CAN_RAW, _CAN_RAW_FILTER,
+                            _MODE_FILTERS if self.status_only else _FILTERS)
             sock.setsockopt(_SOL_CAN_RAW, _CAN_RAW_ERR_FILTER, 0x1FFFFFFF)
             sock.setsockopt(socket.SOL_SOCKET, _TIMESTAMPNS, 1)
             sock.setsockopt(socket.SOL_SOCKET, _RXQ_OVFL, 1)

@@ -130,6 +130,29 @@ class RuntimeTests(unittest.TestCase):
             connection.__exit__.assert_called_once()
             driver.assert_called_once_with(wait_for_feedback=False)
 
+    def test_status_is_readable_while_disabled_or_with_placeholder_codes(self):
+        raw = replace(self.backend.state(), codes=(0,)*7, enabled=False, active=False)
+        self.backend.state = Mock(return_value=raw)
+        with patch.object(runtime, "operator_lock") as lock, patch("builtins.input", side_effect=AssertionError):
+            runtime.run_feature("status", self.settings, simulate=False, backend_factory=lambda *_: self.backend,
+                                stop=self.stop, log=lambda _: None)
+        self.assertFalse(self.backend.moves)
+        lock.assert_not_called()
+
+    def test_motion_prepares_compatibility_before_validation_and_goal_dispatch(self):
+        raw = replace(self.backend.state(), codes=(0,)*7)
+        ready = raw
+        def state():
+            return replace(ready, positions=self.backend.positions)
+        def prepare(channel, *, log):
+            nonlocal ready
+            ready = replace(raw, codes=rs.ENABLED_CODES)
+        self.backend.state = state
+        self.backend.prepare_motion = Mock(side_effect=prepare)
+        self.run_task()
+        self.backend.prepare_motion.assert_called_once()
+        self.assertEqual(len(self.backend.moves), 4)
+
 
 class PublishedLimitTests(unittest.TestCase):
     def test_custom_step_limit_removed_but_official_envelope_remains(self):

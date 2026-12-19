@@ -119,16 +119,20 @@ class State:
     state: str
     errors: tuple
 
-    def check(self, codes, *, moving=False, expected_state="IDLE"):
+    def check_controller(self, *, moving=False, expected_state="IDLE"):
         require(self.enabled and self.active and not self.errors, "驱动未就绪或报告故障")
         require(self.state == expected_state or (moving and self.state == "TRAJ_RUNNING"),
                 f"控制器状态不允许执行 {self.state}")
-        require(self.codes == codes, f"实时电机状态码与工位不一致 {self.codes}")
         require(self.mode == "mit", "需要处于 MIT 控制模式")
         require(len(self.velocities) == 7 and all(math.isfinite(v) for v in self.velocities),
                 "速度反馈异常")
         # A six-axis trajectory uses the gripper only as observed feedback.
         pose(list(self.positions), gripper_feedback_only=True)
+
+    def check(self, codes, *, moving=False, expected_state="IDLE"):
+        self.check_controller(moving=moving, expected_state=expected_state)
+        require(self.codes == codes,
+                f"实时电机状态码尚未确认运行模式 {self.codes}（RobStride 运行码为 2；0 也可能是驱动占位值）")
 
     def settled(self, target):
         return (all(abs(v) <= SETTLED_SPEED_RAD_S for v in self.velocities)

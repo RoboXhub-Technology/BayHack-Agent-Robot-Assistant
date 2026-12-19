@@ -1,5 +1,5 @@
 """ROS 2 transport for a B601-RS action. No SDK or CAN ownership."""
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import math
 import os
 import sys
@@ -100,6 +100,8 @@ def verify_result(motion, reply):
 
 class Driver:
     def __init__(self, *, wait_for_feedback=True, raw_health=False):
+        from .rs_connection import align_controller_environment
+        align_controller_environment()
         import rclpy
         from rclpy.signals import SignalHandlerOptions
         self.ros = rclpy
@@ -109,6 +111,7 @@ class Driver:
         self.node = None
         self.health = None
         self.raw_health = raw_health
+        self.mode_feedback = None
         self.wait_for_feedback = wait_for_feedback
 
     def __enter__(self):
@@ -139,13 +142,45 @@ class Driver:
                 raise
             print(f"电机监测结束时报告异常，{exc}", file=sys.stderr, flush=True)
         finally:
-            if self.node is not None:
-                self.node.destroy_node()
-            self.ros.try_shutdown()
+            try:
+                observer, self.mode_feedback = getattr(self, "mode_feedback", None), None
+                if observer is not None:
+                    observer.__exit__()
+            finally:
+                if self.node is not None:
+                    self.node.destroy_node()
+                self.ros.try_shutdown()
+
+    def prepare_motion(self, channel, *, log=None):
+        state = self.state()
+        state.check_controller()
+        if state.codes == ENABLED_CODES:
+            return state
+        if not (len(state.codes) == 7 and all(code in (0, 2) for code in state.codes)):
+            state.check(ENABLED_CODES)
+        from .rs_mode_feedback import ModeFeedback
+        note = log or (lambda message: print(message, file=sys.stderr, flush=True))
+        note(f"ROS 电机状态码 {state.codes}，正在只读复核 {channel} 的实际运行模式。")
+        observer = ModeFeedback(channel).__enter__()
+        try:
+            self.wait(observer.ready, 2., "七路实际电机运行模式尚未就绪")
+            observer.check()
+        except ValueError as exc:
+            detail = observer.diagnostic()
+            observer.__exit__(*sys.exc_info())
+            message = str(exc) + (f"；{detail}" if detail else "")
+            raise ValueError(f"无法确认实际电机运行模式：{message}。"
+                             "不会重复启动控制器；可先读取状态核对使能及 CAN 反馈。") from exc
+        except BaseException:
+            observer.__exit__(*sys.exc_info())
+            raise
+        self.mode_feedback = observer
+        note("已通过 CAN 类型 2 反馈确认七路运行模式为 2，继续使用当前官方控制器。")
+        return self.state()
 
     def start_health(self, channel):
         if not getattr(self, "raw_health", False):
-            self.state().check(ENABLED_CODES)
+            self.prepare_motion(channel).check(ENABLED_CODES)
             return
         if self.health is not None:
             self.health.check()
@@ -197,7 +232,14 @@ class Driver:
     def state(self):
         if self.health is not None:
             self.health.check()
-        return snapshot(self.status, self.motors, self.node.get_clock().now().nanoseconds / 1e9)
+        state = snapshot(self.status, self.motors, self.node.get_clock().now().nanoseconds / 1e9)
+        observer = getattr(self, "mode_feedback", None)
+        if observer is not None:
+            modes = observer.check()
+            # A nonzero ROS fault/mode never gets hidden by the compatibility path.
+            if len(state.codes) == 7 and all(code in (0, 2) for code in state.codes):
+                state = replace(state, codes=modes)
+        return state
 
     def feedback_stamps(self):
         stamps = (self.motors[name].header.stamp for name in MOTORS)
@@ -210,7 +252,11 @@ class Driver:
             missing = [topic for name, topic in TOPICS.items() if name not in self.motors]
             if self.status is None:
                 missing.insert(0, STATUS)
-            raise ValueError(f"{error}。缺少 {'、'.join(missing)}") from error
+            from .rs_connection import failure_hint
+            hint = failure_hint()
+            environment = (f"ROS_DOMAIN_ID={os.getenv('ROS_DOMAIN_ID', '0')}，"
+                           f"ROS_LOCALHOST_ONLY={os.getenv('ROS_LOCALHOST_ONLY', '0')}")
+            raise ValueError(f"{error}。缺少 {'、'.join(missing)}。{environment}。{hint}") from error
 
     def controller_parameters(self):
         from rcl_interfaces.srv import GetParameters
