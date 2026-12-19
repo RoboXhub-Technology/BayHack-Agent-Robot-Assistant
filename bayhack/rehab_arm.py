@@ -5,6 +5,7 @@ import time
 
 from . import rs_guard as guard
 from .rs import ENABLED_CODES, MOTORS, TOLERANCE, Motion, check_gripper_feedback, pose, require
+from .rs_limits import check_duration
 from .rs_home import can_sample, check_traffic
 from .sequence_arm import ActionPort
 
@@ -12,18 +13,13 @@ from .sequence_arm import ActionPort
 def _checked_motion(motion):
     require(isinstance(motion, Motion) and motion.name == "rehab" and not motion.gripper,
             "互动仅允许登记的六轴轨迹")
-    require(type(motion.seconds) is int and 2 <= motion.seconds <= 30, "轨迹时长须为 2 至 30 整秒")
     start, end = (pose(list(q), gripper_feedback_only=True) for q in (motion.start, motion.end))
     check_gripper_feedback(start[6], (-.5, 5))
     require(start[6] == end[6], "互动中禁止改变夹爪开度")
     delta = max(abs(a-b) for a, b in zip(start[:6], end[:6]))
-    require(0 < delta <= .30 and delta / motion.seconds <= .10, "轨迹位移或速度超限")
+    require(delta > 0, "六轴目标须有变化")
+    check_duration(start, end, motion.seconds)
     return Motion(motion.name, start, end, motion.seconds)
-
-
-def _marker():
-    stat = guard.LATCH.lstat()
-    return stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_size
 
 
 class RehabArm:
@@ -33,8 +29,9 @@ class RehabArm:
         self.driver, self.channel, self.poll = driver, channel, poll
         self.check_origin = check_origin
         self.on_state = on_state
-        self.port = self.marker = self.motion = None
+        self.port = self.motion = None
         self.closed = self.busy = False
+        self.has_moved = False
 
     def _open_port(self):
         self.driver.check_actions()
@@ -42,7 +39,6 @@ class RehabArm:
 
     def __enter__(self):
         require(not self.closed and self.port is None, "互动会话已开始或结束")
-        guard.require_unlocked()
         d = self.driver
         d.on_spin = self.poll
         try:
@@ -77,10 +73,6 @@ class RehabArm:
     def _watch(self):
         if time.monotonic() >= self.next_check:
             self._traffic(self.bus)
-        if self.marker is None:
-            guard.require_unlocked()
-        else:
-            require(_marker() == self.marker, "互动动作锁发生变化")
         require(self.port.available(), "轨迹或取消接口离线")
         state = self.driver.state()
         moving = self.motion is not None
@@ -155,13 +147,10 @@ class RehabArm:
         d.check_hold()
         self._check_start(self._watch(), motion)
         self.poll()
-        if self.marker is None:
-            require(guard.latch(f"{self.channel} 互动动作未确认，请核查工位"), "已有动作锁")
-            self.marker = _marker()
         bus_before = self.bus
 
         def commit():
-            # Called after durable inhibition, source checks and CAN queue drain.
+            # Called immediately before sending the goal.
             d.check_hold()
             self.poll()
             state = self._watch()
@@ -188,6 +177,7 @@ class RehabArm:
         self._watch()
         self.reference = final.positions
         self.motion = None
+        self.has_moved = True
         self.next_hold = time.monotonic() + .35
         return final
 
@@ -197,29 +187,11 @@ class RehabArm:
         self.closed = True
         self.driver.on_spin = None  # A stop must not interrupt its own cancellation.
         pending = self.port is not None and self.port.current is not None
-        fault = pending or self.motion is not None or (kind is not None and not issubclass(kind, KeyboardInterrupt))
         try:
             if pending:
                 self.port.cancel()  # ActionPort addresses only our outstanding UUID.
-            elif not fault and self.marker is not None:
-                # Do not let a simultaneous stop and fault clear a marker.
+            elif self.has_moved and self.motion is None:
                 self._watch()
                 self.driver.check_hold()
-        except BaseException:
-            fault = True
-            raise
         finally:
-            try:
-                self.driver.finish_health()
-            except BaseException:
-                guard.latch(f"{self.channel} 互动监测结束异常，请核查工位")
-                raise
-            if fault:
-                guard.latch(f"{self.channel} 互动中断或状态异常，请核查工位")
-            elif self.marker is not None:
-                try:
-                    require(_marker() == self.marker, "互动动作锁发生变化")
-                    guard.LATCH.unlink()
-                except BaseException:
-                    guard.latch(f"{self.channel} 互动动作锁异常，请核查工位")
-                    raise
+            self.driver.finish_health()

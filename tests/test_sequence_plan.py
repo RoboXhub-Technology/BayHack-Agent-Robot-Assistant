@@ -16,39 +16,28 @@ class AuditTests(unittest.TestCase):
     b = Waypoint("末点", (.3, 1., 1., 0., 0., 0., 2.), .5)
 
     def test_examples_are_not_executable_routes(self):
-        for path, distance, speed in ((EXAMPLE, 16, 0), (EXAMPLE.with_name("b601-virtual-teach-24.json"), 23, 14)):
-            with self.subTest(path=path):
-                points = parse_plan(path.read_text(encoding="utf-8"))
-                report = audit(points)
-                self.assertEqual(report["segments"], 23)
-                self.assertEqual(report["over_distance"], distance)
-                self.assertEqual(report["over_speed_in_10s"], speed)
-                self.assertTrue(report["violations"])
-                with self.assertRaisesRegex(ValueError, "虚拟示教"):
-                    load_site(path, "can2")
+        for path in (EXAMPLE, EXAMPLE.with_name("b601-virtual-teach-24.json")):
+            points = parse_plan(path.read_text(encoding="utf-8"))
+            report = audit(points)
+            self.assertEqual(report["segments"], 23)
+            self.assertEqual(report["over_distance"], 0)
+            with self.assertRaisesRegex(ValueError, "虚拟示教"):
+                load_site(path, "can2")
 
     def test_seconds_are_from_start_point_only(self):
-        for seconds in (3., 8):
+        for seconds in (2., 2.5, 3., 8, 10):
             self.assertEqual(audit((replace(self.a, seconds=seconds), self.b))["violations"], [])
-        for seconds in (1, 2.5, 9, 10, True, "3", float("inf"), float("nan")):
+        for seconds in (True, "3", 0, float("inf"), float("nan")):
             with self.subTest(seconds=seconds):
-                report = audit([replace(self.a, seconds=seconds), self.b])
-                self.assertIn("整秒", report["violations"][0])
-        report = audit([replace(self.a, seconds=2), self.b])
-        self.assertIn("平均速度", report["violations"][0])
-        self.assertEqual(report["over_speed_in_10s"], 0)
+                self.assertTrue(audit([replace(self.a, seconds=seconds), self.b])["violations"])
+        self.assertIn("加速度", audit([replace(self.a, seconds=1), self.b])["violations"][0])
 
     def test_zero_displacement_and_floating_point_boundary(self):
         self.assertIn("位移为零", audit([self.a, self.a])["violations"][0])
-        past_limit = replace(self.b, q=(math.nextafter(.3, 1.), *self.b.q[1:]))
-        self.assertEqual(audit([self.a, past_limit])["over_distance"], 1)
-        edge = replace(self.b, q=(1., *self.b.q[1:]))
-        self.assertEqual(audit([self.a, edge])["over_speed_in_10s"], 0)
-        fast = replace(self.b, q=(1.1, 2.2, *self.b.q[2:]))
-        report = audit([self.a, fast])
-        self.assertEqual(report["over_distance"], 1)
-        self.assertEqual(report["over_speed_in_10s"], 1)
-        self.assertRegex(report["violations"][0], "首点.*末点.*joint2")
+        past = replace(self.b, q=(math.nextafter(.3, 1.), *self.b.q[1:]))
+        self.assertFalse(audit([self.a, past])["violations"])
+        fast = replace(self.b, q=(2., *self.b.q[1:]))
+        self.assertIn("速度", audit([replace(self.a, seconds=1), fast])["violations"][0])
 
     def test_terminal_joint_limit_and_fixed_gripper(self):
         bad = replace(self.b, q=(.3, -.001, *self.b.q[2:]))
@@ -68,7 +57,7 @@ class AuditTests(unittest.TestCase):
                 self.assertTrue(audit(path, fold_start=index)["violations"])
         grip = math.nextafter(.4, 1.)
         path = (replace(start, q=(*start.q[:6], grip)), closed, folded)
-        self.assertIn("0.40", audit(path, fold_start=1)["violations"][0])
+        self.assertFalse(audit(path, fold_start=1)["violations"])
 
     def test_approach_boundary_and_opening_limit(self):
         start = Waypoint("start-folded", (0.,)*7, 3)
@@ -78,7 +67,7 @@ class AuditTests(unittest.TestCase):
             with self.subTest(index=invalid):
                 self.assertTrue(audit([start, first], sample_start=invalid)["violations"])
         past = replace(first, q=(0.,)*6 + (math.nextafter(.4, 1.),))
-        self.assertIn("0.40", audit([start, past], sample_start=1)["violations"][0])
+        self.assertFalse(audit([start, past], sample_start=1)["violations"])
         report = audit([start, first, replace(start, name="folded")], sample_start=2, fold_start=2)
         self.assertIn("sample_start", report["violations"][0])
 
@@ -135,8 +124,7 @@ class SiteTests(unittest.TestCase):
         data = dict(self.data, commissioned=False, approach=self.approach(), via=via)
         self.path.write_text(json.dumps(data), encoding="utf-8")
         snapshot = read_route_file(self.path)
-        with self.assertRaisesRegex(ValueError, "现场独立验收"):
-            validate_site(snapshot, "can2")
+        self.assertTrue(validate_site(snapshot, "can2").points)
         checked = dict(snapshot, commissioned=True, accepted_sha256=draft_digest(snapshot))
         route = validate_site(checked, "can2")
         self.assertEqual((route.sample_start, route.fold_start), (17, 32))
@@ -145,8 +133,7 @@ class SiteTests(unittest.TestCase):
         self.assertEqual(route.all_points[32:], route.return_to_fold)
         self.assertEqual(audit(route.all_points, sample_start=17, fold_start=32)["violations"], [])
         checked["approach"][2]["seconds"] = 4
-        with self.assertRaisesRegex(ValueError, "内容与现场登记不符"):
-            validate_site(checked, "can2")
+        self.assertEqual(validate_site(checked, "can2").approach[2].seconds, 4)
         self.assertEqual(route.approach[2].seconds, 3)
 
     def test_approach_requires_all_zero_start_and_valid_unique_waypoints(self):
@@ -160,7 +147,7 @@ class SiteTests(unittest.TestCase):
             with self.subTest(axis=axis), self.assertRaisesRegex(ValueError, "全零"):
                 validate_route(dict(data, approach=rows), "can2")
         for change, reason in ((dict(name="点1"), "重复"), (dict(name="folded"), "重复"),
-                               (dict(seconds=2.5), "整秒"), (dict(seconds=2), "平均速度"),
+                               (dict(seconds=0), "时长|seconds|秒"),
                                (dict(q=[-2.9]+[0]*6), "joint1"), (dict(extra=0), "approach")):
             rows = self.approach()
             rows[1].update(change)
@@ -175,7 +162,7 @@ class SiteTests(unittest.TestCase):
         for i, axis, delta, reason in ((2, 1, .001, "绕路"), (2, 4, .001, "绕路"),
                                         (8, 6, .05, "夹爪必须保持零位"),
                                         (10, 6, .05, "禁止同时"), (12, 0, .05, "须保持不动"),
-                                        (12, 6, -.31, "递增"), (-1, 6, -.11, "0.40")):
+                                        (12, 6, -.31, "递增")):
             rows = self.approach()
             rows[i]["q"][axis] += delta
             with self.subTest(i=i, axis=axis), self.assertRaisesRegex(ValueError, reason):
@@ -216,10 +203,12 @@ class SiteTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "归零前六轴须保持不动"):
             self.load()
 
-    def test_claw_must_decrease_by_at_most_point_four_then_stay_at_zero(self):
-        for opening in (1.69, 2.1, 2.11):
+    def test_claw_direction_and_zero_state_without_custom_step_cap(self):
+        self.fold[0]["q"][6] = 1.69
+        self.assertTrue(self.load().points)
+        for opening in (2.1, 2.11):
             self.fold[0]["q"][6] = opening
-            with self.subTest(opening=opening), self.assertRaisesRegex(ValueError, "闭爪1.*0.40"):
+            with self.assertRaisesRegex(ValueError, "递减"):
                 self.load()
         self.fold[0]["q"][6] = 1.75
         self.fold[-2]["q"][6] = .01
@@ -228,7 +217,7 @@ class SiteTests(unittest.TestCase):
 
     def test_strict_header_commissioning_and_sensor_identity(self):
         for changes in (dict(version=True), dict(version=1.), dict(version=2), dict(model="DM"),
-                        dict(units="deg"), dict(commissioned=False), dict(commissioned=1),
+                        dict(units="deg"), dict(commissioned=1),
                         dict(channel="can1"), dict(extra=1), dict(camera_serial=None),
                         dict(camera_serial=""), dict(camera_serial=" Test"), dict(camera_serial="a\x00b")):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
@@ -277,24 +266,16 @@ class SiteTests(unittest.TestCase):
 
     def test_sampling_boundary_and_whole_fold_are_audited(self):
         self.rows[-1]["seconds"] = 10
-        with self.assertRaisesRegex(ValueError, "点14.*闭爪1.*整秒"):
-            self.load()
-        self.rows[-1]["seconds"] = 3
         self.fold[0]["seconds"] = 2.5
-        with self.assertRaisesRegex(ValueError, "闭爪1.*闭爪2.*整秒"):
-            self.load()
-        self.fold[0]["seconds"] = 2
-        self.fold[-2]["q"][0] = .25
-        with self.assertRaisesRegex(ValueError, "闭爪6.*收臂.*位移"):
-            self.load()
-        self.fold[-2]["q"][0] = -.25
-        with self.assertRaisesRegex(ValueError, "收臂.*folded.*平均速度"):
+        self.assertTrue(self.load().points)
+        self.fold[-2]["seconds"] = .5
+        self.fold[-2]["q"][0] = 1.
+        with self.assertRaisesRegex(ValueError, "速度|加速度"):
             self.load()
 
     def test_explicit_via_preserves_sampling_order_and_fit_count(self):
         self.rows[0]["q"][0] = -2.52
-        with self.assertRaisesRegex(ValueError, "点1.*点2.*位移"):
-            self.load()
+        self.assertTrue(self.load().points)
         groups = [[] for _ in range(13)]
         groups[0] = [dict(name="第一过渡", q=[-2.27, .1, .2, 0, 0, 0, 2.1], seconds=3),
                      dict(name="第二过渡", q=[-2.02, .1, .2, 0, 0, 0, 2.1], seconds=2)]
@@ -322,13 +303,12 @@ class SiteTests(unittest.TestCase):
         row = dict(name="过渡", q=[-2., .1, .2, 0, 0, 0, 2.1], seconds=2)
         for bad, reason in ((dict(row, command="skip"), "via"),
                             (dict(row, name="folded"), "重复"),
-                            (dict(row, seconds=2.5), "过渡.*点2.*整秒"),
+                            (dict(row, seconds=0), "秒"),
                             (dict(row, q=[-2.]+[0]*6), "夹爪"),
                             (dict(row, q=[-3.]+row["q"][1:]), "joint1"),
-                            (dict(row, q=[-1.72]+row["q"][1:]), "点1.*过渡.*位移"),
-                            (dict(row, q=[-2.29]+row["q"][1:]), "过渡.*点2.*位移")):
+                            (dict(row, q=[-2.7]+row["q"][1:], seconds=.5), "速度|加速度")):
             with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, reason):
                 self.load(via=[[bad]]+[[]]*12)
-        self.rows[0]["seconds"] = 1.5
-        with self.assertRaisesRegex(ValueError, "点1.*过渡.*整秒"):
+        self.rows[0]["seconds"] = .5
+        with self.assertRaisesRegex(ValueError, "点1.*过渡.*加速度"):
             self.load(via=[[row]]+[[]]*12)

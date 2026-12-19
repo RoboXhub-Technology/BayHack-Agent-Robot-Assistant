@@ -12,6 +12,7 @@ from . import rs_guard as guard
 from .rs import ENABLED_CODES, LIMITS, MOTORS, Motion, TOLERANCE, check_gripper_feedback, require
 from .rs_home import can_sample, check_traffic
 from .rs_ros import GRIPPER_ACTION, TRAJECTORY_ACTION, build_goal, verify_result
+from .rs_limits import check_duration
 
 MOVE_TIMEOUT = 10.0
 ZERO_TOLERANCE = .01
@@ -163,7 +164,6 @@ class SequenceArm:
         self.port = None
 
     def __enter__(self):
-        guard.require_unlocked()
         d = self.driver
         guard.check_channel(d, self.route.channel)
         d.start_health(self.route.channel)
@@ -193,16 +193,12 @@ class SequenceArm:
     def arm(self):
         require(not self.active and self.ready and self.index == 0, "首点未停稳或本轮已启动")
         require(self.port is not None and self.port.available(), "动作和取消接口未就绪")
-        guard.require_unlocked()
         self.driver.check_health()
         if self.sample_start:
             state = self.driver.state()
             guard.check_idle(state)
             _require_zero(state)
             require(state.settled(self.path[0].q), "展开前零位尚未停稳")
-        # The exclusive operator lock protects this particular session. The marker
-        # inhibits future commands after an interrupt, crash or unconfirmed motion.
-        guard.latch(f"{self.route.channel} 自动采样或折叠未确认，请核查工位")
         self.active = True
         self.sampling = not self.sample_start
 
@@ -212,7 +208,6 @@ class SequenceArm:
                 and self.index == self.sample_start and not self.moving and self.result_ok
                 and self.ready and self.holding and self.port.current is None,
                 "展开未确认到达首采点、尚未停稳或本轮已开始采样")
-        require(guard.inhibited(), "采样锁丢失")
         self.driver.check_health()
         require(self.port.available(), "动作或取消接口已离线")
         state = self.driver.state()
@@ -232,7 +227,6 @@ class SequenceArm:
         if time.monotonic() >= self.next_check:
             self._traffic()
         if self.active:
-            require(guard.inhibited(), "采样锁丢失")
             require(self.port.available(), "动作或取消接口已离线")
         # A camera tick can contain more than seven motor callbacks, plus TF,
         # feedback and goal/result updates. Check each update before the next.
@@ -267,7 +261,7 @@ class SequenceArm:
         require(all(a >= b for a, b in zip(stamps, self.last)), "电机反馈时间戳倒退")
         self.last = stamps
         if self.moving:
-            require(time.monotonic() < self.deadline, "展开、换姿或折叠子段超过 10 秒")
+            require(time.monotonic() < self.deadline, "展开、换姿或折叠子段结果超时")
             for actual, a, b, tol in zip(state.positions, self.motion.start, point.q, TOLERANCE):
                 require(min(a, b)-tol <= actual <= max(a, b)+tol, "电机反馈偏离验收区间")
             if not self.result_ok:
@@ -289,16 +283,15 @@ class SequenceArm:
         require(self.active and not self.complete and not self.moving
                 and self.ready and self.index+1 == index < len(self.path), "不允许跳点、重发或未停稳发令")
         require(index <= self.sample_start or self.sampling, "首采点须重新确认开始采样，禁止继续发令")
-        require(guard.inhibited(), "采样锁丢失")
         a, b = self.path[self.index:index+1]
         grip = a.q[6] != b.q[6]
         opening = b.q[6] > a.q[6]
         if opening:
-            require(index <= self.sample_start and a.q[:6] == b.q[:6] == self.route.points[0].q[:6]
-                    and b.q[6]-a.q[6] <= .40, "仅允许展开至首采点六轴姿态后分步空载张爪")
+            require(index <= self.sample_start and a.q[:6] == b.q[:6] == self.route.points[0].q[:6],
+                    "仅允许展开至首采点六轴姿态后空载张爪")
         elif grip:
-            require(index >= self.first_fold and a.q[:6] == b.q[:6] and 0 < a.q[6]-b.q[6] <= .40,
-                    "仅允许收尾时分步空载闭爪")
+            require(index >= self.first_fold and a.q[:6] == b.q[:6] and a.q[6] > b.q[6],
+                    "仅允许收尾时空载闭爪")
         elif index <= self.sample_start:
             require(a.q[6] == 0, "展开六轴期间夹爪目标必须保持零位")
         state = self.driver.state()
@@ -308,22 +301,20 @@ class SequenceArm:
         if self.sample_start and self.sampling and self.index < self.first_fold:
             self._check_opening(state)
         name = "open_gripper" if opening else "close_gripper" if grip else "calibration"
-        motion = Motion(name, a.q, b.q, None if grip else int(a.seconds))
+        motion = Motion(name, a.q, b.q, None if grip else a.seconds)
         state.check_start(motion, ENABLED_CODES)
         require(not at_target(state, b), "目标与当前实测姿态过近，无法验证运动")
         if opening:
-            require(0 < b.q[6]-state.positions[6] <= .40, "实测张爪位移须为正且不超过 0.40 rad")
+            require(b.q[6] > state.positions[6], "实测张爪位移须为正")
         elif grip:
-            require(0 < state.positions[6]-b.q[6] <= .40, "实测闭爪位移须为正且不超过 0.40 rad")
+            require(state.positions[6] > b.q[6], "实测闭爪位移须为正")
         else:
-            delta = max(abs(q-target) for q, target in zip(state.positions[:6], b.q[:6]))
-            require(2 <= motion.seconds <= 8 and delta <= .30 and delta/motion.seconds <= .10,
-                    "从实测起点到目标的位移或速度超限")
+            check_duration(state.positions, b.q, motion.seconds)
         self.motion = motion
         self.ready = self.holding = self.result_ok = False
         self.index, self.moving = index, True
         self.before_action = self.driver.status
-        self.deadline = time.monotonic()+MOVE_TIMEOUT
+        self.deadline = time.monotonic()+(motion.seconds or 5)+2
         self.port.send(motion)
 
     def finish(self):
@@ -346,8 +337,5 @@ class SequenceArm:
                 if kind is None:
                     raise
             finally:
-                guard.latch("自动采集异常，需现场复检")
-                print("中止，后续动作已锁定。控制器仍可能在运动，取消请求不能保证停止或松爪。"
+                print("采集中止。控制器仍可能在运动，取消请求不能保证停止或松爪。"
                       "请按现场安全流程处理，勿自动重试。", file=sys.stderr, flush=True)
-        elif self.complete:
-            guard.LATCH.unlink()

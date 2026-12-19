@@ -1,4 +1,4 @@
-"""ROS 2 transport for one attended B601-RS action. No SDK or CAN ownership."""
+"""ROS 2 transport for a B601-RS action. No SDK or CAN ownership."""
 from dataclasses import asdict
 import math
 import os
@@ -6,8 +6,9 @@ import sys
 import time
 import uuid
 
-from .rs import (JOINTS, MOTORS, SETTLED_SPEED_RAD_S, TOLERANCE, State,
-                 check_gripper_feedback, require)
+from .rs import (ENABLED_CODES, JOINTS, MOTORS, SETTLED_SPEED_RAD_S, TOLERANCE, State,
+                 check_gripper_feedback, pose, require)
+from .rs_limits import check_duration
 
 DRIVER = "reBotArmController"
 CONTROLLER_MISSING = (f"当前 ROS 域未发现 /{DRIVER}。请用 ros2 node list --no-daemon --spin-time 3 "
@@ -54,6 +55,8 @@ def snapshot(status, motors, now):
 
 
 def build_goal(motion):
+    pose(list(motion.start), gripper_feedback_only=not motion.gripper)
+    pose(list(motion.end), gripper_feedback_only=not motion.gripper)
     if motion.gripper:
         from control_msgs.action import GripperCommand
         goal = GripperCommand.Goal()
@@ -63,12 +66,24 @@ def build_goal(motion):
         return GripperCommand, GRIPPER_ACTION, goal
     from control_msgs.action import FollowJointTrajectory
     from trajectory_msgs.msg import JointTrajectoryPoint
+    from .rs_move_plan import _geometry
+    _geometry(motion.start, motion.end)
     goal = FollowJointTrajectory.Goal()
     goal.trajectory.joint_names = list(JOINTS)
-    point = JointTrajectoryPoint()
-    point.positions = list(motion.end[:6])
-    point.time_from_start.sec = motion.seconds
-    goal.trajectory.points = [point]
+    check_duration(motion.start, motion.end, motion.seconds)
+    # The pinned Seeed Action linearly interpolates position waypoints. Sample
+    # a rest-to-rest quintic so the requested envelope follows its MoveIt limits.
+    count = min(5000, max(2, math.ceil(motion.seconds * 50)))
+    points = []
+    for i in range(count + 1):
+        u = i / count
+        s = 10*u**3 - 15*u**4 + 6*u**5
+        point = JointTrajectoryPoint()
+        point.positions = [a + (b-a)*s for a, b in zip(motion.start[:6], motion.end[:6])]
+        ns = round(motion.seconds * u * 1_000_000_000)
+        point.time_from_start.sec, point.time_from_start.nanosec = divmod(ns, 1_000_000_000)
+        points.append(point)
+    goal.trajectory.points = points
     return FollowJointTrajectory, TRAJECTORY_ACTION, goal
 
 
@@ -84,7 +99,7 @@ def verify_result(motion, reply):
 
 
 class Driver:
-    def __init__(self, *, wait_for_feedback=True):
+    def __init__(self, *, wait_for_feedback=True, raw_health=False):
         import rclpy
         from rclpy.signals import SignalHandlerOptions
         self.ros = rclpy
@@ -93,6 +108,7 @@ class Driver:
         self.status = None
         self.node = None
         self.health = None
+        self.raw_health = raw_health
         self.wait_for_feedback = wait_for_feedback
 
     def __enter__(self):
@@ -128,6 +144,12 @@ class Driver:
             self.ros.try_shutdown()
 
     def start_health(self, channel):
+        if not getattr(self, "raw_health", False):
+            self.state().check(ENABLED_CODES)
+            return
+        if self.health is not None:
+            self.health.check()
+            return
         from .motor_health import HealthGuard
         require(self.health is None, "电机监测已经启动")
         guard = HealthGuard(channel)
@@ -138,12 +160,18 @@ class Driver:
         self.wait(guard.ready, 4., "七路电机健康数据不完整")
 
     def check_health(self):
-        require(self.health is not None, "缺少电机健康监测")
-        self.health.before_send()
+        if self.health is None:
+            self.state().check(ENABLED_CODES)
+        else:
+            self.health.before_send()
 
     def check_hold(self):
-        require(self.health is not None, "缺少七路原频反馈，无法验证静止")
-        self.health.check_hold()
+        if self.health is None:
+            state = self.state()
+            state.check(ENABLED_CODES)
+            require(state.settled(state.positions), "机械臂尚未停稳")
+        else:
+            self.health.check_hold()
 
     def finish_health(self):
         if self.health is not None:
@@ -303,19 +331,21 @@ class Driver:
         return self.state()
 
     def execute(self, channel, codes, motion, *, verify_motion=False):
-        from .rs_guard import require_unlocked
-        require_unlocked()
         from rclpy.action import ActionClient
         from action_msgs.srv import CancelGoal
         from unique_identifier_msgs.msg import UUID
         require(self.identity() == channel, "控制器 CAN 通道与工位配置不符")
         self.start_health(channel)
+        from dataclasses import replace
+        initial = self.state()
+        initial.check_start(motion, codes)
+        motion = replace(motion, start=initial.positions)
         kind, endpoint, goal = build_goal(motion)
         client = ActionClient(self.node, kind, endpoint)
         cancel = self.node.create_client(CancelGoal, endpoint + "/_action/cancel_goal")
         self.wait(lambda: client.server_is_ready() and cancel.service_is_ready(), 3, "动作服务器未就绪")
         self.single_source(endpoint + "/_action/status")
-        self.state().check_start(motion, codes)
+        initial.check_start(motion, codes)
         initial = self.fresh_settled(codes, motion.start, 1)
         initial.check_start(motion, codes)
         if verify_motion:
@@ -335,9 +365,13 @@ class Driver:
                 require(min(a, b) - tol <= q <= max(a, b) + tol, "反馈偏离示教区间")
 
         handle = None
-        require_unlocked()
+        submitted = False
         self.check_health()
         try:
+            on_spin = getattr(self, "on_spin", None)
+            if on_spin is not None:
+                on_spin()
+            submitted = True
             pending = client.send_goal_async(goal, goal_uuid=goal_id)
             self.wait(pending.done, 2, "接收目标超时，执行状态未知", watch)
             handle = pending.result()
@@ -351,11 +385,19 @@ class Driver:
                 report["start_rad"] = initial.positions
             return report
         except BaseException:
-            if (handle is None or handle.accepted) and (result is None or not result.done()):
+            if submitted and (handle is None or handle.accepted) and (result is None or not result.done()):
                 # Even if the goal acknowledgement was lost, never cancel other clients' goals.
                 request = CancelGoal.Request()
                 request.goal_info.goal_id = goal_id
-                stopping = cancel.call_async(request)
-                self.wait(stopping.done, 1, "取消请求未获响应，运动状态未知")
-                require(stopping.result().return_code == 0, "无法确认取消，需现场检查")
+                previous_callback = getattr(self, "on_spin", None)
+                self.on_spin = None
+                try:
+                    stopping = cancel.call_async(request)
+                    self.wait(stopping.done, 1, "取消请求未获响应，运动状态未知")
+                    require(stopping.result().return_code == 0, "无法确认取消，需现场检查")
+                finally:
+                    self.on_spin = previous_callback
             raise
+        finally:
+            client.destroy()
+            self.node.destroy_client(cancel)

@@ -72,7 +72,7 @@ class HealthThreadTests(unittest.TestCase):
         self.marker = root / "test.inhibit"
         self.evidence = root / "evidence"
         self.bus = ScriptedCAN()
-        stack.enter_context(patch.object(rs_guard, "LATCH", self.marker))
+        stack.enter_context(patch.object(rs_guard, "LATCH", self.marker, create=True))
         stack.enter_context(patch.object(health, "EVIDENCE_DIR", self.evidence))
         stack.enter_context(patch.object(health, "time", self.bus))
         stack.enter_context(patch.object(health, "PassiveCAN", return_value=self.bus))
@@ -118,7 +118,7 @@ class HealthThreadTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, reason):
             self.close()
         self.assertFalse(self.guard._worker.is_alive())
-        self.assertIn(reason, json.loads(self.marker.read_text(encoding="utf-8"))["reason"])
+        self.assertFalse(self.marker.exists())
         directory, = self.evidence.iterdir()
         report = json.loads((directory / "health.json").read_text(encoding="utf-8"))
         self.assertFalse(report["motion_authorized"])
@@ -136,7 +136,7 @@ class HealthThreadTests(unittest.TestCase):
         self.assertTrue(self.guard._worker.is_alive())
         with self.assertRaisesRegex(ValueError, "CAN bus off"):
             self.guard.ready()
-        self.assertTrue(self.marker.exists())
+        self.assertFalse(self.marker.exists())
         self.bus.teardown.set()
         self.assert_fault("CAN bus off")
 
@@ -148,8 +148,8 @@ class HealthThreadTests(unittest.TestCase):
 
     def test_failed_latch_is_reported_and_does_not_skip_recording(self):
         self.start(QUEUED_HEAT)
-        with patch.object(rs_guard, "latch", side_effect=PermissionError("read-only")):
-            with self.assertRaisesRegex(ValueError, "动作锁写入失败"):
+        with patch.object(rs_guard, "latch", side_effect=PermissionError("read-only"), create=True):
+            with self.assertRaisesRegex(ValueError, "joint2 温度 75.0"):
                 self.close()
         self.assertFalse(self.marker.exists())
         directory, = self.evidence.iterdir()

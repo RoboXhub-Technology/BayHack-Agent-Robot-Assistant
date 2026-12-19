@@ -63,7 +63,7 @@ class HealthReplayTests(unittest.TestCase):
         self.assertIn("位置差分滤波峰速", text)
         self.assertIn("1 个窗口未判定", text)
         self.assertIn("joint2", text)
-        self.assertIn("不授权运动", text)
+        self.assertIn("不发送运动指令", text)
 
     def test_trigger_follows_frozen_frame_not_axis_order_or_later_windows(self):
         data = rs_health.demo("vibration")
@@ -213,7 +213,7 @@ class HealthReplayTests(unittest.TestCase):
             self.assertEqual(rs_health.main(["review", str(path.parent / "missing.json")]), 1)
             for fn in (bus, guard, lock, save, folder):
                 fn.assert_not_called()
-        self.assertIn("不授权运动", output.getvalue())
+        self.assertIn("不发送运动指令", output.getvalue())
         self.assertIn("离线复核失败", error.getvalue())
         self.assertEqual(before, path.read_bytes())
         self.assertEqual(list(path.parent.iterdir()), [path])

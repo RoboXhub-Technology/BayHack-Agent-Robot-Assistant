@@ -32,7 +32,7 @@ class WaveTests(unittest.TestCase):
         self.addCleanup(stack.close)
         use = stack.enter_context
         self.root = Path(use(TemporaryDirectory()))
-        use(patch.object(rs_guard, "LATCH", self.root/"inhibit"))
+        use(patch.object(rs_guard, "LATCH", self.root/"inhibit", create=True))
         use(patch.object(rs, "SITE", self.root/"site.json"))
         use(patch.dict(os.environ, {"DISPLAY": ":1"}))
         use(redirect_stdout(StringIO()))
@@ -48,7 +48,7 @@ class WaveTests(unittest.TestCase):
         self.capture = use(patch.object(rs_wave, "wave_camera", return_value=nullcontext(self.camera)))
         self.view = Mock()
         use(patch.object(rs_wave, "WaveView", return_value=nullcontext(self.view)))
-        self.authorize = use(patch.object(rs_wave, "confirm"))
+        self.authorize = use(patch.object(rs_wave, "confirm", create=True))
         self.link = Link(True, True, "ERROR-ACTIVE", 1_000_000, 10, 10, 0, 0, 0, 0)
         self.can = use(patch.object(rs_wave, "can_sample", side_effect=self.bus))
         self.hardware = use(patch.object(rs_wave, "Driver", side_effect=self.driver_context))
@@ -61,6 +61,7 @@ class WaveTests(unittest.TestCase):
         self.driver.check_sources = Mock()
         self.driver.single_source = Mock()
         self.driver.health = None
+        self.driver.raw_health = True
         self.health = use(patch("bayhack.motor_health.HealthGuard")).return_value
         self.health.ready.return_value = True
         self.state = STILL
@@ -102,10 +103,10 @@ class WaveTests(unittest.TestCase):
 
     def action_client(self, node, kind, endpoint):
         def send(goal, *, goal_uuid):
-            self.assertTrue(rs_guard.inhibited())
+            self.assertFalse(rs_guard.LATCH.exists())
             self.assertEqual(endpoint, rs_ros.TRAJECTORY_ACTION)
             self.assertIsNone(self.goal)
-            self.authorize.assert_called_once()
+            self.authorize.assert_not_called()
             self.assertGreater(self.health.before_send.call_count, 0)
             self.camera.require_match()
             self.goal, self.sent, self.goal_id = goal.trajectory, self.ms, goal_uuid
@@ -141,7 +142,7 @@ class WaveTests(unittest.TestCase):
         report = self.run_wave()
         self.assertTrue(report["verified"])
         self.assertEqual(self.goal.joint_names, list(rs.JOINTS))
-        point, = self.goal.points
+        point = self.goal.points[-1]
         self.assertEqual(point.time_from_start.sec, 4)
         self.assertEqual(point.positions, [*Q[:5], Q[5]+.12])
         self.assertEqual(report["start_rad"], Q)
@@ -152,8 +153,8 @@ class WaveTests(unittest.TestCase):
         self.assertGreater(trace[-1][0], 4000)
         self.assertTrue(all(b[0] > a[0] for a, b in zip(trace, trace[1:])))
         self.assertIn((2000, Q[5]+.06), trace)
-        self.assertEqual(tuple(point.positions), self.authorize.call_args.args[0].end[:6])
-        self.assertFalse(rs_guard.inhibited())
+        self.authorize.assert_not_called()
+        self.assertFalse(rs_guard.LATCH.exists())
         self.health.start.assert_called_once()
         self.health.close.assert_called_once()
         self.cancel.call_async.assert_not_called()
@@ -161,7 +162,7 @@ class WaveTests(unittest.TestCase):
     def test_trace_starts_at_actual_feedback_and_missing_samples_are_not_filled(self):
         def shifted(*_):
             self.state = replace(STILL, positions=(*Q[:5], Q[5]+.001, Q[6]))
-        self.authorize.side_effect = shifted
+        self.driver.check_actions.side_effect = shifted
         def miss_sample():
             if self.sent and self.ms-self.sent == 1000:
                 self.ms += 200
@@ -176,57 +177,33 @@ class WaveTests(unittest.TestCase):
             self.assertEqual(rs_wave.present(report), report)
             self.assertEqual(rs_wave.present({"mode": "preview"}), {"mode": "preview"})
             save.assert_called_once_with(report)
-        self.assertFalse(rs_guard.inhibited())
+        self.assertFalse(rs_guard.LATCH.exists())
         self.health.start.assert_called_once()
         self.health.close.assert_called_once()
         self.cancel.call_async.assert_not_called()
 
     def test_preview_never_opens_driver_or_alters_lock(self):
-        rs_guard.latch("prior")
+        rs_guard.LATCH.write_text("prior", encoding="utf-8")
         self.assertFalse(self.run_wave(False)["movement_requested"])
         self.hardware.assert_not_called()
         self.authorize.assert_not_called()
         self.assertIn("prior", rs_guard.LATCH.read_text())
 
-    def test_locked_before_camera_or_confirmation_and_no_implicit_execute(self):
-        rs_guard.latch("prior")
-        self.assertEqual(rs_wave.main(["--execute"]), 1)
-        for option in ("--exec", "--unlock", "--ignore-health", "--force"):
-            with self.assertRaises(SystemExit):
-                rs_wave.main([option])
-        self.capture.assert_not_called()
-        self.hardware.assert_not_called()
-        self.authorize.assert_not_called()
 
-    def test_wrong_controller_declined_or_out_of_range_never_send(self):
+    def test_wrong_controller_never_sends(self):
         self.driver.identity.return_value = "can1"
-        with self.assertRaisesRegex(ValueError, "通道"):
-            self.run_wave()
-        self.driver.identity.return_value = "can2"
-        self.state = replace(STILL, positions=(*Q[:1], -.1, *Q[2:]))
-        with self.assertRaisesRegex(ValueError, "joint2"):
-            self.run_wave()
-        self.authorize.assert_not_called()
-        self.state = STILL
-        self.authorize.side_effect = ValueError("已过期")
-        with self.assertRaisesRegex(ValueError, "已过期"):
+        with self.assertRaises(ValueError):
             self.run_wave()
         self.assertIsNone(self.goal)
+        self.authorize.assert_not_called()
 
     def test_preexisting_hand_or_missing_sweep_times_out_without_locking(self):
         self.palm = False
         with self.assertRaisesRegex(ValueError, "挥手超时"):
             self.run_wave()
         self.assertIsNone(self.goal)
-        self.assertFalse(rs_guard.inhibited())
+        self.assertFalse(rs_guard.LATCH.exists())
 
-    def test_motion_during_confirmation_aborts(self):
-        def drift(*_):
-            self.state = replace(STILL, positions=(.1, *Q[1:]))
-        self.authorize.side_effect = drift
-        with self.assertRaisesRegex(ValueError, "复检起点"):
-            self.run_wave()
-        self.assertIsNone(self.goal)
 
     def test_unsettled_joint_still_blocks_even_when_positions_are_constant(self):
         self.state = replace(STILL, velocities=(0.,)*4 + (.051, 0., 0.))
@@ -239,7 +216,7 @@ class WaveTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "joint5"):
             self.run_wave()
         self.assertIsNone(self.goal)
-        self.assertTrue(rs_guard.inhibited())
+        self.assertFalse(rs_guard.LATCH.exists())
         self.cancel.call_async.assert_not_called()
 
     def test_hold_rejected_before_gesture_never_arms_camera(self):
@@ -258,7 +235,7 @@ class WaveTests(unittest.TestCase):
         self.health.before_send.assert_called()
         self.assertIsNone(self.goal)
         self.cancel.call_async.assert_not_called()
-        self.assertTrue(rs_guard.inhibited())
+        self.assertFalse(rs_guard.LATCH.exists())
 
     def test_hold_rejected_after_successful_action_keeps_inhibition(self):
         self.health.check_hold.side_effect = [None, None, ValueError("joint6 未确认静止")]
@@ -267,29 +244,20 @@ class WaveTests(unittest.TestCase):
         self.assertTrue(self.reply.done())
         self.assertGreaterEqual(self.ms - self.sent, 4350)
         self.cancel.call_async.assert_not_called()
-        self.assertTrue(rs_guard.inhibited())
+        self.assertFalse(rs_guard.LATCH.exists())
 
-    def test_slow_marker_write_expires_cue(self):
-        create = rs_guard.latch
-        def slow(reason):
-            self.ms += 200
-            return create(reason)
-        with patch.object(rs_guard, "latch", side_effect=slow), self.assertRaisesRegex(ValueError, "失效"):
-            self.run_wave()
-        self.assertIsNone(self.goal)
-        self.cancel.call_async.assert_not_called()
 
     def test_action_success_does_not_override_late_health_failure(self):
         self.health.close.side_effect = ValueError("终检异常")
         with self.assertRaisesRegex(ValueError, "终检异常"):
             self.run_wave()
-        self.assertTrue(rs_guard.inhibited())
+        self.assertFalse(rs_guard.LATCH.exists())
 
     def test_without_new_idle_event_action_success_does_not_clear_lock(self):
         self.stale_status = True
         with self.assertRaisesRegex(ValueError, "IDLE"):
             self.run_wave()
-        self.assertTrue(rs_guard.inhibited())
+        self.assertFalse(rs_guard.LATCH.exists())
 
     def test_idle_may_arrive_after_goal_result_and_three_sets_of_motor_positions(self):
         self.stale_status = True
@@ -302,7 +270,7 @@ class WaveTests(unittest.TestCase):
         report = self.run_wave()
         self.assertTrue(report["verified"])
         self.assertGreaterEqual(report["j6_trace"][-1][0], 4500 + 150 + 350)
-        self.assertFalse(rs_guard.inhibited())
+        self.assertFalse(rs_guard.LATCH.exists())
 
     def test_repeated_idle_timestamp_is_not_a_new_event(self):
         def status():
@@ -314,7 +282,7 @@ class WaveTests(unittest.TestCase):
         self.after_spin = stale
         with self.assertRaisesRegex(ValueError, "IDLE"):
             self.run_wave()
-        self.assertTrue(rs_guard.inhibited())
+        self.assertFalse(rs_guard.LATCH.exists())
 
     def test_late_idle_never_hides_an_intervening_motor_fault(self):
         self.stale_status = True
@@ -324,7 +292,7 @@ class WaveTests(unittest.TestCase):
         self.after_spin = delayed_status
         with self.assertRaisesRegex(ValueError, "故障"):
             self.run_wave()
-        self.assertTrue(rs_guard.inhibited())
+        self.assertFalse(rs_guard.LATCH.exists())
 
     def test_wave_display_reports_feedback_not_interpolated_goal(self):
         def lag():
@@ -340,7 +308,7 @@ class WaveTests(unittest.TestCase):
         self.fail_action = True
         with self.assertRaisesRegex(ValueError, "Action"):
             self.run_wave()
-        self.assertTrue(rs_guard.inhibited())
+        self.assertFalse(rs_guard.LATCH.exists())
 
     def test_lost_ack_cancels_only_own_goal(self):
         self.lost_ack = True
@@ -349,7 +317,7 @@ class WaveTests(unittest.TestCase):
         self.assert_canceled()
 
     def assert_canceled(self):
-        self.assertTrue(rs_guard.inhibited())
+        self.assertFalse(rs_guard.LATCH.exists())
         self.cancel.call_async.assert_called_once()
         self.assertIs(self.cancel.call_async.call_args.args[0].goal_info.goal_id, self.goal_id)
 

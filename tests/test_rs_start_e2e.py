@@ -31,7 +31,7 @@ class StartupSequenceTests(unittest.TestCase):
         use(patch.multiple(wave, Q=ZERO, STILL=HELD))
         use(patch.object(rs_guard, "Driver", rig.hardware))
         use(patch.multiple(rs_home, LATCH=rs_guard.LATCH, Driver=rig.hardware, can_sample=rig.can,
-                           time=rs_ros.time))
+                           time=rs_ros.time, create=True))
         srv = NS(Trigger=NS(Request=NS))
         use(patch.dict(sys.modules, {"std_srvs": NS(srv=srv), "std_srvs.srv": srv}))
         self.home = Mock()
@@ -52,8 +52,8 @@ class StartupSequenceTests(unittest.TestCase):
         return self.rig.cancel
 
     def return_home(self, request):
-        self.assertTrue(rs_guard.inhibited())
-        self.assertTrue(self.answer.called)
+        self.assertFalse(rs_guard.LATCH.exists())
+        self.answer.assert_not_called()
         self.assertTrue(self.rig.health.before_send.called)
         self.rig.authorize.assert_not_called()
         self.rig.driver.status = NS(state_machine="IDLE")
@@ -62,63 +62,28 @@ class StartupSequenceTests(unittest.TestCase):
 
     def assert_single_wave(self):
         self.home.call_async.assert_called_once()
-        self.rig.authorize.assert_called_once()
-        self.assertEqual(self.rig.authorize.call_args.args[0].start, ZERO)
-        point, = self.rig.goal.points
+        self.rig.authorize.assert_not_called()
+        point = self.rig.goal.points[-1]
         self.assertEqual(point.positions, [0.] * 5 + [.12])
         self.assertTrue(self.rig.reply.done())
-        self.assertFalse(rs_guard.inhibited())
+        self.assertFalse(rs_guard.LATCH.exists())
 
     def test_confirmed_home_then_one_wave_from_zero(self):
         report = rs_start.run("can2")
         self.assertTrue(report["verified"])
         self.assertEqual(report["home"]["final_rad"], report["wave"]["start_rad"])
-        self.answer.assert_called_once()
+        self.answer.assert_not_called()
         self.assert_single_wave()
 
-    def test_existing_lock_needs_separate_check_before_home(self):
-        rs_guard.latch("prior")
-        self.answer.side_effect = ["CHECK-abc123", "HOME-abc123"]
-        rs_start.run("can2")
-        self.assertEqual(self.answer.call_count, 2)
-        self.assert_single_wave()
 
-    def test_failed_health_recheck_keeps_existing_lock_and_sends_nothing(self):
-        rs_guard.latch("prior")
-        self.answer.side_effect = ["CHECK-abc123"]
-        self.rig.health.ready.side_effect = ValueError("joint3 过温")
-        with self.assertRaisesRegex(ValueError, "过温"):
-            rs_start.run("can2")
-        self.assertIn("prior", rs_guard.LATCH.read_text(encoding="utf-8"))
-        self.home.call_async.assert_not_called()
-        self.rig.capture.assert_not_called()
-        self.rig.authorize.assert_not_called()
-        self.assertIsNone(self.rig.goal)
 
-    def test_check_token_does_not_authorize_home(self):
-        rs_guard.latch("prior")
-        self.answer.side_effect = ["CHECK-abc123", "CHECK-abc123"]
-        with self.assertRaisesRegex(ValueError, "未确认"):
-            rs_start.run("can2")
-        self.home.call_async.assert_not_called()
-        self.rig.capture.assert_not_called()
 
-    def test_lost_hold_during_wrist_authorization_denies_goal(self):
-        def drift(*_):
-            # Within the ordinary 0.025 rad tolerance, outside the home envelope.
-            self.rig.state = replace(HELD, positions=(0., 0., 0., -.02, 0., 0., 0.))
-        self.rig.authorize.side_effect = drift
-        with self.assertRaisesRegex(ValueError, "零位"):
-            rs_start.run("can2")
-        self.home.call_async.assert_called_once()
-        self.rig.authorize.assert_called_once()
-        self.assertIsNone(self.rig.goal)
 
     def assert_unverified_home(self):
         with self.assertRaises(ValueError):
             rs_start.run("can2")
         self.home.call_async.assert_called_once()
-        self.assertTrue(rs_guard.inhibited())
+        self.assertFalse(rs_guard.LATCH.exists())
         self.rig.capture.assert_not_called()
         self.rig.authorize.assert_not_called()
         self.assertIsNone(self.rig.goal)

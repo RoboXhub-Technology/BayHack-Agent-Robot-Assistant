@@ -3,7 +3,7 @@ set -euo pipefail
 
 usage() {
     echo "运行 bash scripts/test_rs_gripper.sh [open|close] [--example|--preview|--execute]"
-    echo "默认离线预览 open 示例。--preview 读取本机示教配置，--execute 需现场手输确认。"
+    echo "默认离线预览 open 示例。--preview 读取本机示教配置，--execute 直接执行，无验证码。"
 }
 
 direction=${1:-open}

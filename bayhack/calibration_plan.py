@@ -9,10 +9,9 @@ import re
 import numpy as np
 
 from .handeye_samples import similar_pose
+from .rs_limits import LIMITS
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "examples/b601-virtual-calibration.json"
-LIMITS = ((-2.8, 2.8), (0, 3.14), (0, 3.14), (-1.57, 1.57),
-          (-1.57, 1.57), (-3.14, 3.14), (0, 5))
 _HEADER = {"format": "bayhack.rs.virtual-teach", "version": 1, "model": "B601-RS", "units": "rad"}
 
 

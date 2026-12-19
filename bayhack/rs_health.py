@@ -76,7 +76,7 @@ def watch(channel, seconds, out):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     sub = parser.add_subparsers(dest="command", required=True)
-    sim = sub.add_parser("demo", help="离线演示，不打开总线或改变动作锁", allow_abbrev=False)
+    sim = sub.add_parser("demo", help="离线演示，不打开总线", allow_abbrev=False)
     sim.add_argument("--scenario", choices=("heat", "vibration", "fault", "drop", "normal"), default="heat")
     replay = sub.add_parser("review", help="只读复核 health.json 的逐帧窗口，不授权运动", allow_abbrev=False)
     replay.add_argument("report", type=Path, help="保存的 health.json 文件")
@@ -97,7 +97,7 @@ def main(argv=None):
         if args.command == "demo":
             report = demo(args.scenario)
             save_report(report, out)
-            print("离线演示，未连接设备或更改动作锁。")
+            print("离线演示，未连接设备。")
             print(report["fault"]["reason"] if report["fault"] else "模拟数据中无告警。")
         else:
             require(re.fullmatch(r"can[0-9]+", args.channel), "需要实际 SocketCAN 通道")
@@ -111,7 +111,7 @@ def main(argv=None):
         return 130
     except Exception as exc:
         if args.command == "review":
-            print(f"离线复核失败，{exc}。不授权运动，不改变动作锁。", file=sys.stderr)
+            print(f"离线复核失败，{exc}。不发送运动指令。", file=sys.stderr)
         else:
             print(f"监测中止，{exc}", file=sys.stderr)
         return 1

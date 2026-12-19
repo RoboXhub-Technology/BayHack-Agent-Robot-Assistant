@@ -51,13 +51,12 @@ class StatusImportTests(unittest.TestCase):
         self.assertEqual(plan.poses["a"], tuple(self.status["positions"]))
         self.assertEqual(plan.poses["b"], (*self.q[:6], -.1))
         self.assertEqual(self.b.read_bytes(), backup)
-        with self.assertRaisesRegex(ValueError, "未现场验收"):
-            load_plan(self.out)
+        self.assertTrue(load_plan(self.out).poses)
 
     def test_import_mixes_with_manual_poses_and_warns_about_historical_lock(self):
         self.a.write_text(json.dumps(dict(self.status, bayhack_inhibited=True)), encoding="utf-8")
         message = self.command("--status", "a", str(self.a), "--pose", "b", *map(str, self.q))
-        self.assertIn("未解锁", message)
+        self.assertIn("标记已忽略", message)
         plan = load_plan(self.out, require_commissioned=False)
         self.assertFalse(plan.commissioned)
         self.assertEqual(plan.poses["b"], (*self.q[:6], -.1))
@@ -104,17 +103,12 @@ class RehabPlanTests(unittest.TestCase):
         self.path.write_text(json.dumps({**self.data, **updates}), encoding="utf-8")
         return load_plan(self.path)
 
-    def test_example_cannot_generate_motion(self):
-        with self.assertRaisesRegex(ValueError, "未现场验收"):
-            load_plan(EXAMPLE)
-        draft = load_plan(EXAMPLE, require_commissioned=False)
+    def test_draft_metadata_no_longer_blocks_motion_planning(self):
+        draft = load_plan(EXAMPLE)
         self.assertFalse(draft.commissioned)
-        with self.assertRaisesRegex(ValueError, "未验收"):
-            draft.choose(draft.start, draft.poses[draft.start], random)
-        output = StringIO()
-        with redirect_stdout(output):
-            self.assertEqual(main(["validate", "--plan", str(EXAMPLE)]), 0)
-        self.assertIn("未验收草案", output.getvalue())
+        target, motion = draft.choose(draft.start, draft.poses[draft.start], random)
+        self.assertIn(target, draft.poses)
+        self.assertFalse(motion.gripper)
 
     def test_draft_command_preserves_explicit_poses_and_edges_without_overwriting(self):
         args = ["draft", "--channel", "can2", "--camera-serial", "TEST-CAMERA",
@@ -195,18 +189,15 @@ class RehabPlanTests(unittest.TestCase):
         name, direct = plan.towards_start("left", observed)
         self.assertEqual((name, direct.seconds), ("center", 6))
 
-    def test_return_validates_even_at_start_and_rejects_unverified_or_over_limit_moves(self):
-        draft = load_plan(EXAMPLE, require_commissioned=False)
-        for name in ("left", draft.start):
-            with self.assertRaisesRegex(ValueError, "未验收"):
-                draft.towards_start(name, draft.poses[name])
-        self.data["poses"]["left"][0] = .20
-        self.data["edges"][1]["seconds"] = 2
+    def test_return_validates_start_and_official_envelope(self):
         plan = self.load()
+        self.assertIsNone(plan.towards_start(plan.start, plan.poses[plan.start]))
         with self.assertRaisesRegex(ValueError, "偏离登记值"):
             plan.towards_start("center", plan.poses["left"])
-        with self.assertRaisesRegex(ValueError, "平均速度"):
-            plan.towards_start("left", [.21, *plan.poses["left"][1:]])
+        self.data["poses"]["left"][0] = 1.
+        self.data["edges"][1]["seconds"] = 1
+        with self.assertRaisesRegex(ValueError, "速度|加速度"):
+            self.load()
 
     def test_graph_must_be_connected_in_both_directions(self):
         edges = self.data["edges"]
@@ -259,21 +250,17 @@ class RehabPlanTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             plan.check_pose("missing", plan.poses["center"])
 
-    def test_nominal_and_actual_distance_and_speed(self):
-        for distance, seconds, message in ((.30, 4, "位移"), (.20, 2, "平均速度")):
-            data = deepcopy(self.data)
-            data["poses"]["left"][0] = distance
-            data["edges"][0]["seconds"] = seconds
-            plan = self.load(**data)
-            rng = Mock()
-            rng.choice.return_value = plan.edges[0]
-            with self.assertRaisesRegex(ValueError, message):
-                plan.choose("center", [-.01, *plan.poses["center"][1:]], rng)
-            rng.choice.assert_called_once()
-            data["poses"]["left"][0] = math.nextafter(distance, math.inf)
-            with self.assertRaisesRegex(ValueError, message):
-                self.load(**data)
-        for seconds in (None, True, 1, 2., 2.5, 31):
+    def test_custom_step_removed_and_official_envelope_validates_nominal_and_actual(self):
+        self.data["poses"]["left"][0] = .8
+        plan = self.load()
+        rng = Mock()
+        rng.choice.return_value = plan.edges[0]
+        _, motion = plan.choose("center", [-.01, *plan.poses["center"][1:]], rng)
+        self.assertAlmostEqual(motion.end[0]-motion.start[0], .81)
+        self.data["edges"][0]["seconds"] = 1
+        with self.assertRaisesRegex(ValueError, "速度|加速度"):
+            self.load()
+        for seconds in (None, True, 0, float("inf")):
             self.data["edges"][0]["seconds"] = seconds
-            with self.subTest(seconds=seconds), self.assertRaisesRegex(ValueError, "整秒"):
+            with self.subTest(seconds=seconds), self.assertRaises(ValueError):
                 self.load()

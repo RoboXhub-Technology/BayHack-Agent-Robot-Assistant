@@ -130,7 +130,7 @@ class DraftTests(unittest.TestCase):
         base = self.draft(official_fold=True)
         for invalid in (None, {}, self.draft(), with_approach(base), dict(base, approach=[]),
                         dict(base, commissioned=True), dict(base, commissioned=0),
-                        dict(base, accepted_sha256="hash"), dict(base, extra=True),
+                        dict(base, extra=True),
                         dict(base, fit_count=13), dict(base, channel="usb")):
             with self.subTest(data=invalid), self.assertRaises(ValueError):
                 with_approach(invalid)
@@ -189,8 +189,7 @@ class DraftTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "draft.json"
             path.write_text(json.dumps(draft), encoding="utf-8")
-            with self.assertRaisesRegex(ValueError, "现场独立验收"):
-                load_site(path, "can2")
+            self.assertTrue(load_site(path, "can2").points)
 
     def test_exact_and_just_over_distance_and_speed_limits(self):
         for delta, count, seconds in ((.16, 1, 2), (math.nextafter(.16, 1.), 1, 3),

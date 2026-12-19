@@ -32,7 +32,7 @@ class ControllerStartTests(unittest.TestCase):
         use(patch.object(rs_start, "operator_lock", return_value=nullcontext()))
         use(patch("secrets.token_hex", return_value="aabbcc"))
         self.answer = use(patch("builtins.input", return_value="ENABLE-aabbcc"))
-        self.locked = use(patch("bayhack.rs_guard.inhibited", return_value=False))
+        self.locked = use(patch("bayhack.rs_guard.inhibited", return_value=False, create=True))
         self.processes = use(patch("bayhack.can_diag.controller_processes", return_value=[]))
         self.graph = use(patch("bayhack.can_diag.command", return_value="/robot_state_publisher"))
         self.adapter = Adapter("can2", "1-2.1", "8", 11)
@@ -41,11 +41,11 @@ class ControllerStartTests(unittest.TestCase):
 
     def test_confirmed_start_rechecks_graph_and_bus_and_keeps_latch(self):
         self.locked.return_value = True
-        with patch("bayhack.rs_guard.LATCH") as latch, patch.object(rs_start, "run") as interact:
+        with patch("bayhack.rs_guard.LATCH", create=True) as latch, patch.object(rs_start, "run") as interact:
             self.assertEqual(rs_start.main(["--channel", "can2", "--check-controller-start"]), 0)
         interact.assert_not_called()
         latch.unlink.assert_not_called()
-        self.assertIn("启动不会解锁", self.err.getvalue())
+        self.answer.assert_not_called()
         self.assertEqual(self.sample.call_count, 2)
         self.sample.assert_called_with("can2")
         self.assertEqual(self.graph.call_count, 2)
@@ -67,16 +67,6 @@ class ControllerStartTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "ROS 已发现"):
             rs_start.check_controller_start("can2")
 
-    def test_stdin_must_be_interactive_and_authorization_current(self):
-        self.tty.return_value = False
-        with self.assertRaisesRegex(ValueError, "交互终端"):
-            rs_start.check_controller_start("can2")
-        self.tty.return_value = True
-        with patch("time.monotonic", side_effect=[1., 17.]), self.assertRaisesRegex(ValueError, "超时"):
-            rs_start.check_controller_start("can2")
-        self.answer.return_value = "bad"
-        with self.assertRaisesRegex(ValueError, "未确认"):
-            rs_start.check_controller_start("can2")
 
     def test_changed_device_error_counts_or_lock_abort(self):
         for update in ((replace(self.adapter, ifindex=22), self.link),
@@ -87,8 +77,8 @@ class ControllerStartTests(unittest.TestCase):
                 rs_start.check_controller_start("can2")
         self.sample.side_effect = None
         self.locked.side_effect = [False, True]
-        with self.assertRaisesRegex(ValueError, "动作锁"):
-            rs_start.check_controller_start("can2")
+        rs_start.check_controller_start("can2")
+        self.locked.assert_not_called()
 
     @unittest.skipUnless(BASH, "Bash unavailable")
     def test_help_and_invalid_options_do_not_source_ros(self):

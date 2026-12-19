@@ -222,14 +222,9 @@ class HealthGuard:
 
     def _announce(self):
         # Set the memory fault first. Never hold the sample lock doing I/O.
-        from .rs_guard import latch
         fault = self.recorder.fault
         if fault and not self._announced:
             self._announced = True
-            try:
-                latch(f"{self.channel} 电机监测中止，{fault['reason']}")
-            except OSError as exc:
-                print(f"动作锁写入失败，{exc}。请立即按现场安全流程处理。", file=sys.stderr, flush=True)
             print(f"电机监测报警，{fault['reason']}。控制器仍可能在运行，请按现场安全流程处理。",
                   file=sys.stderr, flush=True)
 
@@ -358,7 +353,6 @@ class HealthGuard:
 
     def close(self, *, out=None):
         """Called after cancellation if needed. No post-trigger wait before inhibition."""
-        from .rs_guard import latch
         r = self.recorder
         with self._lock:
             try:
@@ -370,13 +364,7 @@ class HealthGuard:
         with self._lock:
             if self._worker.is_alive():
                 r.trip(time.monotonic(), "电机监测线程退出超时")
-        lock_status = "BayHack 已锁定"
-        if r.fault:
-            try:
-                latch(f"{self.channel} 电机监测中止，{r.fault['reason']}")
-            except OSError as exc:
-                lock_status = f"动作锁写入失败（{exc}），请勿执行任何动作"
-        # Diagnostic work must never precede or mask the fallback latch.
+        lock_status = "诊断已结束，未写入持久动作锁"
         try:
             with self._lock:
                 report = r.report(time.monotonic())

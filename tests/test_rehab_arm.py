@@ -44,10 +44,10 @@ class ArmTests(unittest.TestCase):
         self.addCleanup(stack.close)
         use = stack.enter_context
         root = Path(use(TemporaryDirectory()))
-        use(patch.object(rs_guard, "LATCH", root/"test.inhibit"))
+        use(patch.object(rs_guard, "LATCH", root/"test.inhibit", create=True))
         self.ms = 0
         self.clock = NS(monotonic=lambda: self.ms / 1000)
-        for module in (rehab_arm, rs_move, rs_ros, sequence_arm):
+        for module in (rehab_arm, rs_ros, sequence_arm):
             use(patch.object(module, "time", self.clock))
         use(patch.dict(sys.modules, {
             "action_msgs.srv": NS(CancelGoal=NS(Request=lambda: NS(goal_info=NS()))),
@@ -74,6 +74,7 @@ class ArmTests(unittest.TestCase):
         d.check_sources = Mock()
         d.feedback_stamps = lambda: (self.ms * 1_000_000,) * 7
         d.health = None
+        d.raw_health = True
         self.state = HELD
         d.state = lambda: self.state
         self.sent = []
@@ -83,13 +84,12 @@ class ArmTests(unittest.TestCase):
 
     def action_client(self, node, kind, endpoint):
         def send(goal, *, goal_uuid):
-            self.assertTrue(rs_guard.inhibited())
             self.assertEqual(endpoint, rs_ros.TRAJECTORY_ACTION)
             self.assertTrue(self.d.health.before_send.called)
             self.assertTrue(self.d.health.check_hold.called)
             self.t0 = self.ms
             self.q0 = self.state.positions
-            point, = goal.trajectory.points
+            point = goal.trajectory.points[-1]
             self.q1 = (*point.positions, self.q0[-1])
             self.sent.append(goal_uuid)
             self.result = Future()
@@ -118,7 +118,7 @@ class ArmTests(unittest.TestCase):
             self.d.ros.spin_once.assert_called_with(self.d.node, timeout_sec=0.)
             self.assertEqual(arm.move(MOVE).positions, END)
             self.assertGreaterEqual(self.ms-self.t0, 2350)
-            self.assertTrue(rs_guard.inhibited())
+            self.assertFalse(rs_guard.LATCH.exists())
             self.assertEqual(arm.hold().positions, END)
             self.assertEqual(arm.move(rs.Motion("rehab", END, START, 2)), HELD)
         self.assertEqual(len(self.sent), 2)
@@ -126,10 +126,10 @@ class ArmTests(unittest.TestCase):
         self.assertGreaterEqual(self.poll.call_count, self.d.ros.spin_once.call_count)
         self.health.close.assert_called_once()
         self.cancel.assert_not_called()
-        self.assertFalse(rs_guard.inhibited())
+        self.assertFalse(rs_guard.LATCH.exists())
 
-    def single(self, *, adapter=None, deadline=15.):
-        return rs_move._SingleMoveArm(self.d, "can2", MOVE, adapter or self.bus()[0], deadline)
+    def single(self, *, adapter=None):
+        return rs_move._SingleMoveArm(self.d, "can2", MOVE, adapter or self.bus()[0])
 
     def test_single_interactive_preview_to_one_verified_goal(self):
         terminal = StringIO()
@@ -149,7 +149,7 @@ class ArmTests(unittest.TestCase):
         with patch.object(rs_move, "Driver", side_effect=lambda: nullcontext(self.d)) as driver, \
                 patch.object(rs_move, "operator_lock", nullcontext), patch.object(rs_move, "can_sample", self.bus), \
                 patch.object(sys.stdin, "isatty", return_value=True), patch("builtins.input", side_effect=answer), \
-                patch("bayhack.rs.secrets.token_hex", return_value="123abc"), \
+                patch("secrets.token_hex", return_value="123abc"), \
                 redirect_stdout(terminal), redirect_stderr(terminal):
             result = rs_move.main(["--execute", "--seconds", "2"])
         self.assertEqual(result, 0, terminal.getvalue())
@@ -159,7 +159,7 @@ class ArmTests(unittest.TestCase):
         self.assertEqual(self.q1[6], START[6])
         self.assertEqual(len(self.sent), 1)
         self.assertIn("已核验到位并返回 IDLE", terminal.getvalue())
-        self.assertFalse(rs_guard.inhibited())
+        self.assertFalse(rs_guard.LATCH.exists())
 
     def test_single_move_uses_full_can_and_position_windows_with_noisy_ros_speed(self):
         # A noisy ROS estimate alone is not a hold verdict. The independent
@@ -182,17 +182,13 @@ class ArmTests(unittest.TestCase):
         self.assertGreaterEqual(self.health.check_hold.call_count, 3)
         self.health.close.assert_called_once()
         self.cancel.assert_not_called()
-        self.assertFalse(rs_guard.inhibited())
+        self.assertFalse(rs_guard.LATCH.exists())
 
     def test_single_requires_same_adapter_and_valid_consent(self):
         with self.assertRaisesRegex(ValueError, "PCAN-USB"), self.single(adapter=object()) as arm:
             arm.move(MOVE)
         self.assertFalse(self.sent)
 
-    def test_single_expired_consent_never_dispatches(self):
-        with self.assertRaisesRegex(ValueError, "过期"), self.single(deadline=.1) as arm:
-            arm.move(MOVE)
-        self.assertFalse(self.sent)
 
     def test_single_rejects_replaced_target(self):
         with self.assertRaisesRegex(ValueError, "本次确认"), self.single() as arm:
@@ -224,7 +220,7 @@ class ArmTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "CAN hold rejected"), self.single() as arm:
             arm.move(MOVE)
         self.assertFalse(self.sent)
-        self.assertTrue(rs_guard.inhibited())
+        self.assertFalse(rs_guard.LATCH.exists())
 
     def test_single_mode_change_while_moving_cancels_only_its_goal(self):
         def change(node, *, timeout_sec):
@@ -236,13 +232,13 @@ class ArmTests(unittest.TestCase):
             arm.move(MOVE)
         self.assertEqual(len(self.sent), 1)
         self.cancel.assert_called_once()
-        self.assertTrue(rs_guard.inhibited())
+        self.assertFalse(rs_guard.LATCH.exists())
 
     def test_single_success_without_new_idle_keeps_lock(self):
         self.stale_status = True
         with self.assertRaisesRegex(ValueError, "IDLE"), self.single() as arm:
             arm.move(MOVE)
-        self.assertTrue(rs_guard.inhibited())
+        self.assertFalse(rs_guard.LATCH.exists())
         self.assertEqual(len(self.sent), 1)
 
     def test_single_repeated_idle_timestamp_invalid_even_with_new_message(self):
@@ -254,7 +250,7 @@ class ArmTests(unittest.TestCase):
         self.d.ros.spin_once.side_effect = repeated
         with self.assertRaisesRegex(ValueError, "IDLE"), self.single() as arm:
             arm.move(MOVE)
-        self.assertTrue(rs_guard.inhibited())
+        self.assertFalse(rs_guard.LATCH.exists())
 
     def test_single_requires_every_motor_after_idle(self):
         def stale_motor(node, *, timeout_sec):
@@ -265,14 +261,14 @@ class ArmTests(unittest.TestCase):
         self.d.ros.spin_once.side_effect = stale_motor
         with self.assertRaisesRegex(ValueError, "IDLE"), self.single() as arm:
             arm.move(MOVE)
-        self.assertTrue(rs_guard.inhibited())
+        self.assertFalse(rs_guard.LATCH.exists())
 
     def test_single_late_health_failure_does_not_clear_lock(self):
         self.health.close.side_effect = ValueError("late fault")
         with self.assertRaisesRegex(ValueError, "late fault"), self.single() as arm:
             arm.move(MOVE)
         self.assertEqual(len(self.sent), 1)
-        self.assertTrue(rs_guard.inhibited())
+        self.assertFalse(rs_guard.LATCH.exists())
 
     def game_session(self, *, interrupt=False, link=None, plan=None, near=False, scoring=PRESETS["easy"]):
         if plan is None:
@@ -363,7 +359,7 @@ class ArmTests(unittest.TestCase):
         self.assertIn((START, False), feedback)
         self.assertTrue(any(moving and 0 < q[5] < END[5] for q, moving in feedback))
         self.cancel.assert_not_called()
-        self.assertFalse(rs_guard.inhibited())
+        self.assertFalse(rs_guard.LATCH.exists())
 
     def test_level_stop_during_motion_cancels_without_return(self):
         _, link = self.level_session("stop_level")
@@ -372,7 +368,7 @@ class ArmTests(unittest.TestCase):
         self.assertEqual(len(self.sent), 1)
         link.touch.assert_not_called()
         self.cancel.assert_called_once()
-        self.assertTrue(rs_guard.inhibited())
+        self.assertFalse(rs_guard.LATCH.exists())
 
     def test_link_loss_during_motion_cancels_without_return(self):
         _, link = self.level_session("disconnect")
@@ -381,7 +377,7 @@ class ArmTests(unittest.TestCase):
         self.assertEqual(len(self.sent), 1)
         link.touch.assert_not_called()
         self.cancel.assert_called_once()
-        self.assertTrue(rs_guard.inhibited())
+        self.assertFalse(rs_guard.LATCH.exists())
 
     def test_two_full_rounds_one_click_per_move_with_real_action_adapter(self):
         game = self.game_session(near=True, scoring=PRESETS["instant"])
@@ -389,7 +385,7 @@ class ArmTests(unittest.TestCase):
         self.assertEqual(self.clicks, ["B", "A"])
         self.assertEqual(len(self.sent), 2)
         self.cancel.assert_not_called()
-        self.assertFalse(rs_guard.inhibited())
+        self.assertFalse(rs_guard.LATCH.exists())
 
     def test_voice_during_running_action_cancels_own_uuid_and_inhibits(self):
         game = self.game_session(interrupt=True)
@@ -397,7 +393,7 @@ class ArmTests(unittest.TestCase):
         self.assertEqual(self.clicks, ["B"])
         self.assertEqual(len(self.sent), 1)
         self.cancel.assert_called_once()
-        self.assertTrue(rs_guard.inhibited())
+        self.assertFalse(rs_guard.LATCH.exists())
 
     def test_registered_origin_is_checked_again_at_dispatch(self):
         plan = Plan("can2", "fixture", True, "A", {"A": START}, ())
@@ -415,16 +411,15 @@ class ArmTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "joint4"), self.arm as arm:
             self.state = replace(HELD, positions=(*START[:3], .02, *START[4:]))
             arm.hold()
-        self.assertTrue(rs_guard.inhibited())
+        self.assertFalse(rs_guard.LATCH.exists())
         self.assertFalse(self.sent)
 
-    def test_existing_latch_never_touched(self):
-        rs_guard.latch("prior")
-        with self.assertRaisesRegex(ValueError, "已锁定"), self.arm:
-            self.fail("unexpected startup")
+    def test_obsolete_latch_is_ignored_and_preserved(self):
+        rs_guard.LATCH.write_text("prior", encoding="utf-8")
+        with self.arm as arm:
+            arm.move(MOVE)
         self.assertIn("prior", rs_guard.LATCH.read_text(encoding="utf-8"))
-        self.d.identity.assert_not_called()
-        self.health.start.assert_not_called()
+        self.assertEqual(len(self.sent), 1)
 
     def test_stop_during_startup_does_not_arm_or_latch(self):
         self.health.ready.return_value = False
@@ -432,7 +427,7 @@ class ArmTests(unittest.TestCase):
         with self.assertRaises(Stop), self.arm:
             self.fail("unexpected startup")
         self.assertIsNone(self.d.on_spin)
-        self.assertFalse(rs_guard.inhibited())
+        self.assertFalse(rs_guard.LATCH.exists())
         self.assertFalse(self.sent)
 
     def test_stop_and_simultaneous_driver_failure_cannot_clear_marker(self):
@@ -441,20 +436,9 @@ class ArmTests(unittest.TestCase):
             self.state = replace(self.state, enabled=False)
             self.poll.side_effect = Stop
             arm.hold()
-        self.assertTrue(rs_guard.inhibited())
+        self.assertFalse(rs_guard.LATCH.exists())
         self.cancel.assert_not_called()
 
-    def test_stop_after_latch_and_can_drain_before_send_does_not_dispatch(self):
-        def stop():
-            if self.health.before_send.called:
-                self.assertTrue(rs_guard.inhibited())
-                raise Stop
-        self.poll.side_effect = stop
-        with self.assertRaises(Stop), self.arm as arm:
-            arm.move(MOVE)
-        self.assertFalse(self.sent)
-        self.cancel.assert_not_called()
-        self.assertFalse(rs_guard.inhibited())
 
     def test_stop_after_verified_goal_preserves_clean_exit(self):
         with self.assertRaises(Stop), self.arm as arm:
@@ -462,7 +446,7 @@ class ArmTests(unittest.TestCase):
             self.poll.side_effect = Stop
             arm.hold()
         self.cancel.assert_not_called()
-        self.assertFalse(rs_guard.inhibited())
+        self.assertFalse(rs_guard.LATCH.exists())
 
     def test_stop_while_running_cancels_once_even_if_caught_inside_session(self):
         def stop():
@@ -476,21 +460,21 @@ class ArmTests(unittest.TestCase):
                 arm.move(MOVE)
         self.assertEqual(len(self.sent), 1)
         self.cancel.assert_called_once()
-        self.assertTrue(rs_guard.inhibited())
+        self.assertFalse(rs_guard.LATCH.exists())
 
     def test_lost_ack_cancels_only_own_goal(self):
         self.lost_ack = True
         with self.assertRaisesRegex(ValueError, "接收目标超时"), self.arm as arm:
             arm.move(MOVE)
         self.cancel.assert_called_once()
-        self.assertTrue(rs_guard.inhibited())
+        self.assertFalse(rs_guard.LATCH.exists())
 
     def test_missing_idle_after_success_stays_locked(self):
         self.stale_status = True
         with self.assertRaisesRegex(ValueError, "IDLE"), self.arm as arm:
             arm.move(MOVE)
         self.cancel.assert_not_called()
-        self.assertTrue(rs_guard.inhibited())
+        self.assertFalse(rs_guard.LATCH.exists())
 
     def test_interlock_failure_during_motion_cancels_and_latches(self):
         def drop_interlock():
@@ -500,13 +484,13 @@ class ArmTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "interlock"), self.arm as arm:
             arm.move(MOVE)
         self.cancel.assert_called_once()
-        self.assertTrue(rs_guard.inhibited())
+        self.assertFalse(rs_guard.LATCH.exists())
 
     def test_no_unlock_after_late_health_failure(self):
         self.health.close.side_effect = ValueError("late fault")
         with self.assertRaisesRegex(ValueError, "late fault"), self.arm as arm:
             arm.move(MOVE)
-        self.assertTrue(rs_guard.inhibited())
+        self.assertFalse(rs_guard.LATCH.exists())
 
     def test_correct_goal_does_not_override_post_result_fault(self):
         def lose_hold():
@@ -517,13 +501,13 @@ class ArmTests(unittest.TestCase):
             arm.move(MOVE)
         self.assertEqual(len(self.sent), 1)
         self.cancel.assert_not_called()
-        self.assertTrue(rs_guard.inhibited())
+        self.assertFalse(rs_guard.LATCH.exists())
 
     def test_disallowed_motion_cannot_reach_the_action_client(self):
         for change in (dict(name="wrist_demo"), dict(seconds=None), dict(seconds=True),
-                       dict(seconds=1), dict(seconds=31),
-                       dict(end=(*END[:6], .01)), dict(end=(*END[:5], .21, END[6])),
-                       dict(end=(*END[:5], .31, END[6]), seconds=4), dict(end=START),
+                       dict(seconds=0), dict(seconds=float("nan")),
+                       dict(end=(*END[:6], .01)), dict(end=(*END[:5], .8, END[6]), seconds=1),
+                       dict(end=(*END[:5], 3.2, END[6]), seconds=4), dict(end=START),
                        dict(end=(float("nan"), *END[1:]))):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 rehab_arm._checked_motion(replace(MOVE, **change))

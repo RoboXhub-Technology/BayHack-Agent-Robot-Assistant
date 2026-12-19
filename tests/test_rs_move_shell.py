@@ -68,9 +68,9 @@ class MoveLauncherTests(unittest.TestCase):
     def test_explicit_reinspection_is_separate_and_cannot_start_motion(self):
         self.install_stub()
         result = self.launch("unlock")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.splitlines(), ["base,overlay:42:1", "-m", "bayhack.rs",
-                                                      "unlock", "--channel", "can2"])
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("unlock", result.stderr)
         result = self.launch("unlock", "--execute")
         self.assertEqual(result.returncode, 2)
         self.assertEqual(result.stdout, "")

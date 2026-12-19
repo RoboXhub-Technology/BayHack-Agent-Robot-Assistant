@@ -10,7 +10,7 @@ import time
 
 from . import rs_guard as guard
 from .orbbec import add_orbbec_selection
-from .rs import (ENABLED_CODES, MOTORS, TOLERANCE, check_gripper_feedback, confirm,
+from .rs import (ENABLED_CODES, MOTORS, TOLERANCE, check_gripper_feedback,
                  operator_lock, require)
 from .rs_demo import plan_demo
 from .rs_home import can_sample, check_traffic
@@ -39,7 +39,6 @@ def _reference(driver, channel, *, from_home=False):
 
 
 def _prepare(driver, channel):
-    guard.require_unlocked()
     guard.check_channel(driver, channel)
     driver.start_health(channel)
     driver.check_actions()
@@ -48,8 +47,8 @@ def _prepare(driver, channel):
     return bus, port
 
 
-def _gesture(driver, channel, motion, camera, view, deadline, bus, port, *, from_home=False):
-    """The gesture controls timing only. The whole target was confirmed in the TTY."""
+def _gesture(driver, channel, motion, camera, view, bus, port, *, from_home=False):
+    """The gesture controls timing; the target comes from the measured wrist pose."""
     # Window creation can stall the ROS thread on a cold desktop. Refresh all
     # seven axes, then recheck the confirmed pose before accepting a gesture.
     before = driver.feedback_stamps()
@@ -73,7 +72,6 @@ def _gesture(driver, channel, motion, camera, view, deadline, bus, port, *, from
             bus = current
             next_check = time.monotonic()+.5
             require(port.available(), "轨迹或取消接口离线")
-            require(guard.inhibited() == moving, "动作锁状态改变")
         state = driver.state()
         state.check(ENABLED_CODES, moving=moving)
         require(state.mode == "mit", "控制模式发生变化")
@@ -116,9 +114,7 @@ def _gesture(driver, channel, motion, camera, view, deadline, bus, port, *, from
         status_before = driver.status
         moving_until = time.monotonic()+motion.seconds
 
-    guard.require_unlocked()
-    require(time.monotonic() < deadline, "本次确认已过期")
-    camera.begin(min(deadline, time.monotonic()+20))
+    camera.begin(time.monotonic()+20)
     print("请在隔离区外用同一只手依次停在 1、2 圈，经过画面中央。保持到腕轴开始运动。", flush=True)
     driver.wait(supervise, 20, "等待挥手超时，未发令")
 
@@ -127,13 +123,11 @@ def _gesture(driver, channel, motion, camera, view, deadline, bus, port, *, from
 
     driver.fresh_settled(ENABLED_CODES, motion.start, 1, still_matched)
     driver.check_sources()
-    guard.require_unlocked()
     still_matched()
     verify_start()
     view.poll()
     camera.require_match()
     before_motion = bus
-    require(guard.latch(f"{channel} 挥手动作结果未确认，请核查工位"), "已有动作锁")
     try:
         # Disk I/O and UI events precede the final CAN and cue freshness checks.
         view.poll()
@@ -148,14 +142,12 @@ def _gesture(driver, channel, motion, camera, view, deadline, bus, port, *, from
         driver.check_hold()
         driver.check_sources()
         check_traffic(before_motion, can_sample(channel))
-        require(guard.inhibited(), "动作锁丢失")
         return final.positions, j6
     except BaseException:
         try:
             port.cancel()
         finally:
-            guard.latch(f"{channel} 挥手动作中断，请核查工位")
-            print("动作结果未确认，后续动作已锁定。取消不能保证停止，请按工位安全流程处理。",
+            print("动作结果未确认。取消不能保证停止，请按工位安全流程处理。",
                   file=sys.stderr, flush=True)
         raise
 
@@ -165,17 +157,13 @@ def _execute(channel, camera, *, from_home=False):
         motion = _reference(driver, channel, from_home=from_home)
     print("仅限已验收、空载、隔离的腕轴路径。确认后，单手依次命中两圈将触发一次动作。"
           "全程保持防坠、隔离联锁和急停可用。", flush=True)
-    confirm(motion, channel)
-    deadline = time.monotonic()+30
-    guard.require_unlocked()
     print("正在复核控制器、七路 CAN 和实测起点，等待窗口出现。", flush=True)
     with Driver() as driver:
         bus, port = _prepare(driver, channel)
         with WaveView() as view:
-            final, samples = _gesture(driver, channel, motion, camera, view, deadline, bus, port,
+            final, samples = _gesture(driver, channel, motion, camera, view, bus, port,
                                       from_home=from_home)
     # A fault during health teardown must not be hidden by an Action success.
-    guard.LATCH.unlink()
     # Only observations from this command. Preserve the final reading if
     # several messages share a millisecond. Never interpolate a missing frame.
     by_ms = {(ns-samples[0][0])//1_000_000: angle for ns, angle in samples}
@@ -200,18 +188,14 @@ def present(wave):
 
 
 def check_terminal(execute):
-    if execute:
-        require(sys.stdin.isatty() and sys.stderr.isatty(), "真机须由操作员在本机终端确认")
     if sys.platform == "linux":
         require(os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY"), "请在 Jetson 桌面终端运行")
 
 
 def wave_in_session(channel, *, execute, serial=None, ip=None, from_home=False):
     """Caller owns the operator lock for hardware sessions."""
-    if execute:
-        guard.require_unlocked()
     check_terminal(execute)
-    print("真机模式，腕轴动作尚未授权。" if execute else "仅预览手势，不连接机械臂。", flush=True)
+    print("真机模式，手势将触发一次腕轴动作。" if execute else "仅预览手势，不连接机械臂。", flush=True)
     print("正在打开 Orbbec。单手从左圈到右圈，各停约半秒。Q 或 Esc 退出。", flush=True)
     with wave_camera(MODEL, serial, ip) as camera:
         return _execute(channel, camera, from_home=from_home) if execute else _preview(camera)
@@ -226,7 +210,7 @@ def run(args):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--channel", default="can2", help="官方控制器 CAN 通道，默认 can2")
-    parser.add_argument("--execute", action="store_true", help="现场手输确认后允许挥手触发一次空载腕轴动作")
+    parser.add_argument("--execute", action="store_true", help="允许挥手触发一次空载腕轴动作，无验证码")
     add_orbbec_selection(parser.add_mutually_exclusive_group())
     args = parser.parse_args(argv)
     try:

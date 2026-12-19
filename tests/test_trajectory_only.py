@@ -71,7 +71,7 @@ class TrajectoryOnlyTests(unittest.TestCase):
         self.sources.assert_called_once_with(TRAJ + "/_action/status")
         self.driver.check_health.assert_called_once()
         goal = self.action.send_goal_async.call_args
-        self.assertEqual(goal.args[0].trajectory.points[0].positions, list(MOVE.end[:6]))
+        self.assertEqual(goal.args[0].trajectory.points[-1].positions, list(MOVE.end[:6]))
         self.cancel.call_async.return_value.result.return_value.return_code = 0
         port.cancel()
         self.assertIs(self.cancel.call_async.call_args.args[0].goal_info.goal_id, goal.kwargs["goal_uuid"])

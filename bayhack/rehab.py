@@ -16,7 +16,7 @@ from .rehab_view import GameView
 from .rehab_vision import Observation, PRESETS, Scoring
 from .rgbd import Frame, MAX_FRAME_AGE_S
 from .rs import operator_lock, require
-from .rs_guard import check_channel, inhibited, require_unlocked
+from .rs_guard import check_channel
 from .rs_ros import Driver
 
 MODEL = Path(__file__).resolve().parents[1] / ".runtime/hand-models/hand_landmarker.task"
@@ -350,7 +350,6 @@ def run(args):
             require(not serial or serial == plan.camera_serial, "相机序列号与互动工位不符")
             serial = plan.camera_serial
             stack.enter_context(operator_lock())
-            require_unlocked()
             print("真机模式。仅限已验收的腕载工位。人员须始终在隔离区外，空载、急停和独立防护有效。"
                   "每次 NEXT 授权一次实际运动。", flush=True)
             driver = stack.enter_context(Driver())
@@ -408,9 +407,6 @@ def main(argv=None):
         return 0
     except KeyboardInterrupt as exc:
         print(f"{exc or '用户退出'}。不再提交目标。", flush=True)
-        if args.execute and inhibited():
-            print("动作未确认或存在故障锁。BayHack 已锁定，请按工位流程复检。", file=sys.stderr)
-            return 1
         return 0 if isinstance(exc, StopRequested) else 130
     except Exception as exc:
         print(f"康复游戏中止，{exc}", file=sys.stderr)

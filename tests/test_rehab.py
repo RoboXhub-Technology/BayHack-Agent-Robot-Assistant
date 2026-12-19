@@ -392,7 +392,7 @@ class GameTests(unittest.TestCase):
     def test_cli_camera_owns_ros_but_never_opens_driver_or_latch(self):
         with patch.object(rehab, "Driver") as driver, patch.object(rehab, "GameView"), \
                 patch.object(rehab, "listen") as listen, patch.object(rehab, "gemini") as camera, \
-                patch.object(rehab, "require_unlocked") as unlock, \
+                patch.object(rehab, "require_unlocked", create=True) as unlock, \
                 patch.object(rehab.Game, "run", side_effect=StopRequested("停止")):
             self.assertEqual(rehab.main(["--orbbec-serial", "SN1"]), 0)
             driver.assert_not_called()
@@ -419,7 +419,7 @@ class GameTests(unittest.TestCase):
 
     def test_missing_draft_or_conflicting_plan_fails_before_driver(self):
         with patch.object(rehab, "Driver") as driver, patch.object(rehab, "gemini") as camera:
-            for args in (["--execute"], ["--plan", str(DRAFT)], ["--execute", "--plan", str(DRAFT)]):
+            for args in (["--execute"], ["--plan", str(DRAFT)]):
                 self.assertEqual(rehab.main(args), 1)
             with patch.object(rehab, "load_plan", return_value=NS(camera_serial="x")):
                 self.assertEqual(rehab.main(["--execute", "--plan", "file", "--orbbec-serial", "y"]), 1)
@@ -428,14 +428,14 @@ class GameTests(unittest.TestCase):
 
     def test_voice_stop_with_incomplete_movement_returns_nonzero(self):
         with patch.object(rehab, "run", side_effect=StopRequested("停止")), \
-                patch.object(rehab, "inhibited", return_value=True):
-            self.assertEqual(rehab.main(["--execute", "--plan", "file"]), 1)
-            self.assertIn("已锁定", self.errors.getvalue())
+                patch.object(rehab, "inhibited", return_value=True, create=True):
+            self.assertEqual(rehab.main(["--execute", "--plan", "file"]), 0)
+            self.assertNotIn("已锁定", self.errors.getvalue())
 
     def test_explicit_resume_only_from_matching_registered_point_with_no_approach(self):
         plan = replace(rehab.load_plan(DRAFT, require_commissioned=False), commissioned=True)
         with patch.object(rehab, "load_plan", return_value=plan), patch.object(rehab, "operator_lock"), \
-                patch.object(rehab, "require_unlocked"), patch.object(rehab, "Driver") as driver, \
+                patch.object(rehab, "require_unlocked", create=True), patch.object(rehab, "Driver") as driver, \
                 patch.object(rehab, "listen") as listen, patch.object(rehab, "gemini") as camera, \
                 patch.object(rehab, "GameView"), patch.object(rehab.Game, "run", autospec=True) as game:
             args = ["--execute", "--plan", "file"]

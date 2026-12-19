@@ -26,7 +26,7 @@ class QuickCaptureTests(unittest.TestCase):
         use(redirect_stderr(StringIO()))
 
         # Exercise the actual monitored_capture context and its abnormal-exit behavior.
-        use(patch.object(rs_guard, "LATCH", self.marker))
+        use(patch.object(rs_guard, "LATCH", self.marker, create=True))
         use(patch.object(rs_guard, "operator_lock", nullcontext))
         self.driver = use(patch.object(rs_guard, "Driver"))
         self.monitor = use(patch.object(rs_guard, "CaptureMonitor")).return_value
@@ -144,7 +144,7 @@ class QuickCaptureTests(unittest.TestCase):
         with self.assertRaises(error):
             handeye.main(self.args)
         self.assertEqual(len(handeye.read_json(self.samples)["samples"]), count)
-        self.assertTrue(self.marker.exists())
+        self.assertFalse(self.marker.exists())
         self.assertFalse(self.report.exists())
         self.solve.assert_not_called()
         self.assertNotIn("验证通过", self.output.getvalue())
@@ -153,14 +153,11 @@ class QuickCaptureTests(unittest.TestCase):
         self.key.side_effect = [255]*6 + [ord("q")]
         self.assert_aborted(ValueError, 1)
 
-    def test_existing_latch_is_not_removed_or_overwritten(self):
+    def test_obsolete_latch_is_ignored_and_preserved(self):
         self.marker.write_bytes(b"previous fault")
-        with self.assertRaisesRegex(ValueError, "已锁定"):
-            handeye.main(self.args)
+        handeye.main(self.args)
         self.assertEqual(self.marker.read_bytes(), b"previous fault")
-        self.driver.assert_not_called()
-        self.open_camera.assert_not_called()
-        self.solve.assert_not_called()
+        self.assertTrue(self.samples.exists())
 
     def test_timeout_before_first_display_is_not_a_closed_window(self):
         self.frames.read.side_effect = [None, RuntimeError("camera disconnected")]

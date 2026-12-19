@@ -16,6 +16,7 @@ import re
 from typing import Sequence
 
 from .calibration_plan import Waypoint, _angles, _unique_fields, parse_plan, validate_calibration
+from .rs_limits import check_duration
 
 
 SITE_PLAN = Path.home() / ".config" / "bayhack" / "b601-rs-calibration.json"
@@ -62,8 +63,8 @@ def _approach_issue(a, b, first):
     if a[:6] == first[:6]:
         if a[:6] != b[:6]:
             return "到达首点六轴姿态后只能分步张爪，六轴须保持不动"
-        if not 0 < b[6] - a[6] <= .40:
-            return "张爪时目标须逐段递增，每段不超过 0.40 rad"
+        if not b[6] > a[6]:
+            return "张爪时目标须递增"
         return None
     if a[6] != 0 or b[6] != 0:
         return "展开六轴期间夹爪必须保持零位，禁止同时展开和张爪"
@@ -112,10 +113,9 @@ def audit(points: Sequence[Waypoint], *, sample_start: int = 0, fold_start: int 
         a, b = angles[i - 1], angles[i]
         issues = []
         seconds = start.seconds
-        valid_time = (type(seconds) in (float, int) and 2 <= seconds <= 8
-                      and int(seconds) == seconds)
+        valid_time = type(seconds) in (float, int) and 0 < seconds <= 30
         if not valid_time:
-            issues.append("起点 seconds 须为 2 至 8 整秒，10 秒内还须停稳")
+            issues.append("起点 seconds 须为 0 至 30 秒内的正数")
         if a is not None and b is not None:
             changes = [abs(x - y) for x, y in zip(a[:6], b[:6])]
             delta = max(changes)
@@ -129,21 +129,18 @@ def audit(points: Sequence[Waypoint], *, sample_start: int = 0, fold_start: int 
             elif folding and a[6] > 0:
                 if delta != 0:
                     issues.append("夹爪目标归零前六轴须保持不动，禁止同时闭爪和折臂")
-                if not 0 < a[6] - b[6] <= .40:
-                    issues.append("闭爪时目标须逐段递减，每段不超过 0.40 rad")
+                if not a[6] > b[6]:
+                    issues.append("闭爪时目标须递减")
             else:
                 if a[6] != b[6]:
                     issues.append("折臂期间夹爪必须保持零位" if folding else "夹爪开度须保持不变")
                 if delta == 0:
                     issues.append("六轴位移为零")
-            if delta > .30:
-                over_distance += 1
-                issues.append(f"{joint} 位移 {delta!r} rad 超过 0.30 rad")
-            if delta / 10 > .10:
-                over_speed_in_10s += 1
-                issues.append(f"{joint} 即使用满 10 秒平均速度仍超过 0.10 rad/s")
-            elif valid_time and delta / seconds > .10:
-                issues.append(f"{joint} 在 {seconds:g} 秒内平均速度超过 0.10 rad/s")
+            if valid_time:
+                try:
+                    check_duration(a, b, seconds)
+                except ValueError as exc:
+                    issues.append(str(exc))
         if issues:
             violations.append(f"第 {i} 段 {start.name} → {end.name}，" + "，".join(issues))
     return {"segments": max(0, len(points) - 1), "over_distance": over_distance,
@@ -176,8 +173,7 @@ def read_route_file(path):
 def _check_header(data):
     if not isinstance(data, dict) or data.get("format") != "bayhack.rs.calibration-route":
         raise ValueError("需要已验收的标定工位路径，不能直接使用虚拟示教文件")
-    fields = _FIELDS | {"accepted_sha256"} if data.get("commissioned") is True else _FIELDS
-    if (data.keys() - {"via", "approach"} != fields or type(data["commissioned"]) is not bool
+    if (data.keys() - {"via", "approach", "accepted_sha256"} != _FIELDS or type(data["commissioned"]) is not bool
             or type(data["version"]) is not int or data["version"] != 1
             or data["model"] != "B601-RS" or data["units"] != "rad"):
         raise ValueError("工位路径须严格符合 B601-RS calibration-route v1 弧度格式")
@@ -196,14 +192,8 @@ def load_site(path, channel) -> Route:
 
 
 def validate_site(data, channel) -> Route:
-    """对同一份已读取的工位数据核对验收标志、全路径和登记摘要。"""
-    _check_header(data)
-    if data["commissioned"] is not True:
-        raise ValueError("展开、采样、过渡及收尾路径均须现场独立验收")
-    route = validate_route(data, channel)
-    if data["accepted_sha256"] != draft_digest(data):
-        raise ValueError("工位文件内容与现场登记不符，请重新核对验收记录")
-    return route
+    """Validate route data; legacy acceptance metadata no longer gates execution."""
+    return validate_route(data, channel)
 
 
 def validate_route(data, channel) -> Route:

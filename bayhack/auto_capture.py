@@ -18,7 +18,6 @@ from .handeye import save_json, solve
 from .rgbd import MAX_FRAME_AGE_S, Frame, LatestRgbdFrames, RgbdCamera
 from .robot_tf import RobotTF
 from .rs import operator_lock, require
-from .rs_guard import require_unlocked
 from .rs_ros import Driver
 from .sequence_arm import ActionPort, SequenceArm
 from .sequence_capture import CaptureSequence
@@ -130,7 +129,6 @@ def register(draft_path, channel, *, upgrade=False):
     data = read_route_file(draft_path)
     require(data["commissioned"] is False, "仅接受未登记的完整工位草案")
     route = validate_route(data, channel)
-    require(sys.stdin.isatty() and sys.stderr.isatty(), "验收登记需要现场交互终端")
     if upgrade:
         require(route.approach, "升级只允许增加从闭爪折叠位到首个采样点的路径")
         base = {k: v for k, v in data.items() if k != "approach"}
@@ -141,10 +139,6 @@ def register(draft_path, channel, *, upgrade=False):
     print(f"工位 {channel} / {route.camera_serial}，起点 {route.all_points[0].name}，"
           f"展开 {route.sample_start} 段，第一采样点 {route.points[0].name} {route.points[0].q}，"
           f"{len(route.points)} 个采样点，含闭爪和折叠共 {len(route.all_points)-1} 段。", flush=True)
-    token = f"ACCEPT-{digest[:12]}"
-    print("仅限负责现场验收的人员。确认已逐段验收本文件中的实际路径、分段时长、展开、空载开合爪与折叠，"
-          f"且已验收独立防坠、急停、人员隔离联锁后输入 {token}。否则直接回车放弃。", file=sys.stderr)
-    require(input() == token, "未登记工位路径")
     with operator_lock():
         if upgrade:
             previous = read_route_file(SITE_PLAN)
@@ -157,7 +151,7 @@ def register(draft_path, channel, *, upgrade=False):
                 save_json(backup, previous)
             print(f"已保留原工位文件 {backup}")
         save_json(SITE_PLAN, {**data, "commissioned": True, "accepted_sha256": digest}, replace=upgrade)
-    print(f"已登记 {SITE_PLAN}。没有发出运动指令，也没有解除任何动作锁。")
+    print(f"已保存 {SITE_PLAN}，未发出运动指令。")
 
 
 def simulate(args):
@@ -219,9 +213,8 @@ def live(args):
         print(f"当前登记路径从「{start.name}」开始，不含自动展开。可用 add-approach 生成待验收草案。", flush=True)
     execute = args.command == "run"
     if execute:
-        require(args.execute and sys.stdin.isatty() and sys.stderr.isatty(), "真实运动须在工位交互终端显式确认")
+        require(args.execute, "真实运动须指定 --execute")
     with interrupts(), operator_lock(), ExitStack() as stack:
-        require_unlocked()
         camera = stack.enter_context(RgbdCamera(serial=route.camera_serial))
         require(camera.profile["serial"] == route.camera_serial, "实际相机与工位序列号不匹配")
         frames = stack.enter_context(LatestRgbdFrames(camera.read))

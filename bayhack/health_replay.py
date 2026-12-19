@@ -200,7 +200,7 @@ def review(path: Path):
     windows = data.get("windows")
     require(isinstance(windows, dict), "缺少原始窗口统计")
     source = "模拟数据" if data["synthetic"] else "实机记录"
-    lines = [f"离线复核（{source}）。不授权运动，不改变动作锁。"]
+    lines = [f"离线复核（{source}），不发送运动指令。"]
     if data.get("fault") is not None:
         lines.append("原报告有告警。本次复核不能排除故障。")
         if data.get("strict_reversals") is False and isinstance(data["fault"], dict):

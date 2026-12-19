@@ -2,7 +2,7 @@
   "model": "B601-RS",
   "channel": "can0",
   "commissioned": false,
-  "healthy_codes": [0, 0, 0, 0, 0, 0, 0],
+  "healthy_codes": [2, 2, 2, 2, 2, 2, 2],
   "poses": {
     "start": [0, 1.0, 1.2, 0, 0, 0, 2.1],
     "inspect": [0.05, 1.0, 1.2, 0, 0, 0, 2.1],

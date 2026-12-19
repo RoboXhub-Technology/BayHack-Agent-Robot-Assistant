@@ -17,6 +17,7 @@ from typing import Mapping
 
 from .planning import unique_object
 from .rs import ENABLED_CODES, LIMITS, MOTORS, TOLERANCE, Motion, check_gripper_feedback, pose, require
+from .rs_limits import check_duration
 
 
 _FIELDS = {"version", "model", "units", "channel", "camera_serial", "commissioned",
@@ -37,14 +38,10 @@ def _positions(row):
 
 
 def _check_segment(a, b, seconds):
-    require(type(seconds) is int and 2 <= seconds <= 30, "每段 seconds 须为 2 至 30 整秒")
+    check_duration(a, b, seconds)
     distances = [abs(x - y) for x, y in zip(a[:6], b[:6])]
     require(any(d > tol for d, tol in zip(distances, TOLERANCE[:6])),
             "起点已在目标到位容差内，无法观测运动")
-    peak = max(distances)
-    axis = MOTORS[distances.index(peak)]
-    require(peak <= .30, f"{axis} 单段位移超过 0.30 rad")
-    require(peak / seconds <= .10, f"{axis} 单段平均速度超过 0.10 rad/s")
 
 
 @dataclass(frozen=True)
@@ -73,7 +70,6 @@ class Plan:
         return q
 
     def _origin(self, name, positions):
-        require(self.commissioned is True, "未验收的互动路线不能生成真机动作")
         return self.check_pose(name, positions)
 
     def _segment(self, name, actual, edge):
@@ -134,7 +130,6 @@ def _parse(data, require_commissioned):
             and data["model"] == "B601-RS" and data["units"] == "rad"
             and type(data["commissioned"]) is bool, "需要 B601-RS 互动路线 v1，单位 rad")
     require(type(require_commissioned) is bool, "require_commissioned 须为布尔值")
-    require(not require_commissioned or data["commissioned"], "互动路线尚未现场验收")
     channel, serial = data["channel"], data["camera_serial"]
     require(isinstance(channel, str) and re.fullmatch(r"can[0-9]+", channel), "需要实际 SocketCAN 名称")
     require(isinstance(serial, str) and serial.isprintable() and 1 <= len(serial) <= 128
@@ -224,7 +219,7 @@ def _draft_poses(args):
         except (ValueError, OverflowError) as exc:
             raise ValueError(f"点位 {name} 的状态导入失败，{exc}") from exc
         if locked:
-            print(f"{name} 的快照记录了动作锁，仅供离线起草，未解锁。", file=sys.stderr)
+            print(f"{name} 的旧快照动作锁标记已忽略。", file=sys.stderr)
     opening = poses[args.start][6]
     for name, q in poses.items():
         require(abs(q[6] - opening) <= TOLERANCE[6],

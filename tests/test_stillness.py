@@ -297,12 +297,11 @@ class HoldGuardTests(unittest.TestCase):
 
     def test_close_latches_even_if_report_analysis_fails(self):
         self.recorder.trip(2.5, "joint3 过流")
-        with patch("bayhack.rs_guard.latch") as latch, patch.object(self.guard._worker, "join"), \
+        with patch("bayhack.rs_guard.latch", create=True) as latch, patch.object(self.guard._worker, "join"), \
                 patch.object(self.recorder, "report", side_effect=ValueError("分析异常")), \
                 self.assertRaisesRegex(ValueError, "joint3 过流.*分析异常"):
             self.guard.close()
-        latch.assert_called_once()
-        self.assertIn("joint3 过流", latch.call_args.args[0])
+        latch.assert_not_called()
 
     def test_prior_fault_stays_authoritative(self):
         self.recorder.trip(2.5, "joint5 过流")

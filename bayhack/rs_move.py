@@ -1,14 +1,14 @@
-"""B601-RS 六轴单段调试。默认只读预览，指定 --execute 并现场确认后才发送一次轨迹。"""
+"""B601-RS 六轴单段调试。默认只读预览，指定 --execute 后直接发送一次轨迹。"""
 import argparse
 from contextlib import nullcontext
 import math
 import sys
-import time
 
 from . import rs_guard as guard
 from .rehab_arm import RehabArm
-from .rs import LIMITS, MOTORS, TOLERANCE, confirm, operator_lock, require
+from .rs import LIMITS, MOTORS, TOLERANCE, operator_lock, require
 from .rs_home import can_sample
+from .rs_limits import MAX_VELOCITY, MAX_ACCELERATION, check_duration
 from .rs_move_plan import plan_move
 from .rs_ros import Driver, status_stamp_ns
 from .sequence_arm import ActionPort
@@ -17,11 +17,10 @@ from .sequence_arm import ActionPort
 class _SingleMoveArm(RehabArm):
     """Reuse the monitored Action lifecycle, with one frozen target and no gripper client."""
 
-    def __init__(self, driver, channel, motion, adapter, deadline):
+    def __init__(self, driver, channel, motion, adapter):
         super().__init__(driver, channel, lambda: None)
         self.confirmed = motion
         self.adapter = adapter
-        self.deadline = deadline
         self.departure = None
 
     def _open_port(self):
@@ -44,7 +43,6 @@ class _SingleMoveArm(RehabArm):
         guard.check_idle(state)
         require(self.bus[0] == self.adapter, "确认期间 PCAN-USB 发生变化")
         require(state.positions == self.departure and motion == self.confirmed, "发令前起点或目标发生变化")
-        require(time.monotonic() <= self.deadline, "本次确认已过期，未发送动作")
 
     def _arrival(self, motion):
         d = self.driver
@@ -94,7 +92,8 @@ def _degrees(row):
 
 def _ranges(start, seconds):
     # Round inwards for display. Only the exact radian values authorize a plan.
-    span = min(.30, .10 * seconds)
+    span = min(min(MAX_VELOCITY)*seconds/1.875,
+               min(MAX_ACCELERATION)*seconds**2/(10/math.sqrt(3)))
     ranges = []
     for i, (q, (lo, hi)) in enumerate(zip(start[:6], LIMITS), 1):
         low = math.ceil(math.degrees(max(lo, q-span))*10) / 10
@@ -120,8 +119,6 @@ def _preview(motion, geometry):
 
 def run(args):
     with operator_lock() if args.execute else nullcontext():
-        if args.execute:
-            guard.require_unlocked()
         with Driver() as driver:
             guard.check_channel(driver, args.channel)
             start = guard.stationary(driver).positions
@@ -141,12 +138,9 @@ def run(args):
             print("只读预览结束，未发令。")
             return
 
-        guard.require_unlocked()
-        confirm(motion, args.channel)
-        deadline = time.monotonic() + 15
-        print("已确认，正在复核实测起点和电机状态。通过后只发送一段六轴轨迹。", flush=True)
+        print("正在复核实测起点和 MIT 状态。通过后发送一段六轴轨迹。", flush=True)
         with Driver() as driver:
-            with _SingleMoveArm(driver, args.channel, motion, adapter, deadline) as arm:
+            with _SingleMoveArm(driver, args.channel, motion, adapter) as arm:
                 final = arm.move(motion)
         print(f"已核验到位并返回 IDLE。实测  {_degrees(final.positions)}")
         print("实测变化  " + _degrees(tuple(b-a for a, b in zip(arm.departure, final.positions))))
@@ -156,15 +150,15 @@ def run(args):
 def main(argv=None):
     cli = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     cli.add_argument("--channel", default="can2", help="官方控制器通道，默认 can2")
-    cli.add_argument("--seconds", default=4, type=int, help="轨迹时长 2 至 30 整秒，默认 4")
+    cli.add_argument("--seconds", default=4, type=float, help="轨迹时长（秒），默认 4；校验官方速度/加速度上限")
     unit = cli.add_mutually_exclusive_group()
     for flag, label in (("--deg", "度"), ("--rad", "弧度")):
         unit.add_argument(flag, nargs=6, type=_angle, metavar=("J1", "J2", "J3", "J4", "J5", "J6"),
                           help=f"六轴绝对角度，单位为{label}。= 保持实测值。缺省在终端按度输入")
-    cli.add_argument("--execute", action="store_true", help="预览后现场确认一次，执行一段")
+    cli.add_argument("--execute", action="store_true", help="预览后直接执行单段六轴轨迹，无验证码")
     args = cli.parse_args(argv)
     try:
-        require(2 <= args.seconds <= 30, "轨迹时长须为 2 至 30 整秒")
+        check_duration((0.,)*6, (0.,)*6, args.seconds)
         run(args)
         return 0
     except (Exception, KeyboardInterrupt) as exc:

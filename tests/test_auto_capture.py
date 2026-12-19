@@ -32,7 +32,7 @@ class AutoCaptureTests(unittest.TestCase):
         self.draft = self.temp / "candidate.json"
         self.use(patch.object(auto, "SITE_PLAN", self.site))
         self.use(patch.object(auto, "operator_lock", ExitStack))
-        self.use(patch.object(auto, "require_unlocked"))
+        self.use(patch.object(auto, "require_unlocked", create=True))
         self.driver = self.use(patch.object(auto, "Driver", side_effect=AssertionError))
         self.camera = self.use(patch.object(auto, "RgbdCamera", side_effect=AssertionError))
         self.port = self.use(patch.object(auto, "ActionPort", side_effect=AssertionError))
@@ -46,43 +46,31 @@ class AutoCaptureTests(unittest.TestCase):
                                     "--out", str(self.draft)]), 0)
         return json.loads(self.draft.read_text(encoding="utf-8"))
 
-    def test_virtual_files_and_uncommissioned_drafts_cannot_open_devices(self):
-        draft = self.draft_plan()
-        self.assertFalse(draft["commissioned"])
-        for path in (PLAN, self.draft):
-            self.site.write_bytes(path.read_bytes())
-            self.assertEqual(auto.main(self.args), 1)
+    def test_virtual_format_rejected_but_route_draft_metadata_is_accepted(self):
+        self.site.write_bytes(PLAN.read_bytes())
+        self.assertEqual(auto.main(self.args), 1)
         self.camera.assert_not_called()
         self.driver.assert_not_called()
-        self.port.assert_not_called()
-        self.assertFalse(self.out.exists())
-
-    def test_register_needs_a_local_confirmation_and_does_not_move(self):
         draft = self.draft_plan()
+        self.assertFalse(draft["commissioned"])
+        self.assertTrue(auto.validate_route(draft, "can2").points)
+
+    def test_register_saves_once_without_prompt_or_hardware(self):
+        self.draft_plan()
         args = ["register", "--channel", "can2", "--draft", str(self.draft)]
-        self.use(patch.object(auto.sys.stdin, "isatty", return_value=True))
-        self.use(patch.object(auto.sys.stderr, "isatty", return_value=True))
-        with patch("builtins.input", return_value=""):
-            self.assertEqual(auto.main(args), 1)
-            self.assertFalse(self.site.exists())
-        token = "ACCEPT-" + hashlib.sha256(json.dumps(draft, sort_keys=True).encode()).hexdigest()[:12]
-        with patch("builtins.input", return_value=token):
+        with patch("builtins.input", side_effect=AssertionError("no prompt")):
             self.assertEqual(auto.main(args), 0)
             self.assertEqual(auto.main(args), 1)
         self.assertEqual(len(load_site(self.site, "can2").all_points), 141)
-        self.assertFalse(json.loads(self.draft.read_text(encoding="utf-8"))["commissioned"])
         self.assertFalse(self.camera.called or self.driver.called or self.port.called)
 
-    def test_editing_a_registered_duration_or_changing_only_the_flag_blocks_live_use(self):
+    def test_old_acceptance_digest_no_longer_gates_route_loading(self):
         draft = self.draft_plan()
-        draft["commissioned"] = True
-        auto.save_json(self.site, draft)
-        self.assertEqual(auto.main(self.args), 1)
-        draft["accepted_sha256"] = auto.draft_digest(draft)
+        draft.update(commissioned=True, accepted_sha256="old metadata")
         draft["points"][0]["seconds"] += 1
-        auto.save_json(self.site, draft, replace=True)
-        self.assertEqual(auto.main(self.args), 1)
-        self.assertIn("内容与现场登记不符", self.errors.getvalue())
+        auto.save_json(self.site, draft)
+        route = load_site(self.site, "can2")
+        self.assertEqual(route.points[0].seconds, draft["points"][0]["seconds"])
         self.assertFalse(self.camera.called or self.driver.called or self.port.called)
 
     def test_existing_site_upgrade_keeps_verified_tail_and_original_backup(self):
@@ -100,8 +88,6 @@ class AutoCaptureTests(unittest.TestCase):
         register = ["register", "--channel", "can2", "--draft", str(candidate)]
         self.assertEqual(auto.main(register), 1)
         args = [*register, "--upgrade"]
-        with patch("builtins.input", return_value=""):
-            self.assertEqual(auto.main(args), 1)
         self.assertEqual(json.loads(self.site.read_text(encoding="utf-8")), original)
         modified = dict(base, camera_serial="Test-02")
         auto.save_json(candidate, modified, replace=True)

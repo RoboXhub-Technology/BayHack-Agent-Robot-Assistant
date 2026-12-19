@@ -1,14 +1,12 @@
 """Standalone, attended Seeed B601-RS homing. Never used as an exception handler."""
-import json
 from math import degrees
-import secrets
 import sys
 import time
 
 from .can_diag import adapters, healthy_link, read_link, usb_devices
 from .rs import (ENABLED_CODES, MOTORS, SETTLED_SPEED_RAD_S, TOLERANCE,
                  check_gripper_feedback, operator_lock, require)
-from .rs_guard import LATCH, check_channel, check_idle, latch, position_errors, require_unlocked, stationary
+from .rs_guard import check_channel, check_idle, position_errors, stationary
 from .rs_ros import CONTROLLER_MISSING, DRIVER, PREFIX, Driver, has_unique_controller, status_stamp_ns
 
 HOME = PREFIX + "safe_home"
@@ -50,19 +48,6 @@ def _joint_delta_deg(positions):
     return {f"J{i}": round(degrees(-q), 2) or 0.0 for i, q in enumerate(positions[:6], 1)}
 
 
-def confirm_home(positions, channel):
-    require(sys.stdin.isatty() and sys.stderr.isatty(), "回位需要现场操作员在交互终端确认")
-    token = f"HOME-{secrets.token_hex(3)}"
-    changes = "  ".join(f"{axis} {delta:+.2f}°" for axis, delta in _joint_delta_deg(positions).items())
-    print(f"{channel} 当前角度 rad {json.dumps(positions)}。Seeed 将先闭爪再让六轴回零。\n"
-          f"六轴角度变化（零位减去实测角度，仅比较起终点，不预测轨迹）\n{changes}\n"
-          "只有完成检修、核对电机温度与故障、恢复独立防护、确认空载、人员已隔离、"
-          "整段路径及零位已验收、急停可用后，"
-          f"才可在 15 秒内手输 {token}。退出客户端不能取消回位。", file=sys.stderr, flush=True)
-    started = time.monotonic()
-    require(input() == token and time.monotonic() - started <= 15, "未确认或确认已过期")
-
-
 def _preflight_error(latest, settled, reference):
     """Explain the rejected snapshot without polling ROS again."""
     lines = ["回位前复检未通过，未发送回位请求。以下按未舍入的反馈值判定。"]
@@ -86,6 +71,8 @@ def preflight(driver, channel, *, reference=None, adapter=None):
     before = can_sample(channel)
     require(adapter is None or adapter == before[0], "确认期间 PCAN-USB 发生变化")
     settled = stationary(driver, home=True, reference=reference)
+    from .rs_move_plan import _geometry
+    _geometry(settled.positions, (0.,)*7)
     after = can_sample(channel)
     check_traffic(before, after)
     check_service(driver)
@@ -111,7 +98,7 @@ def send_once(driver, client, channel, bus):
         require(state.state in ("IDLE", "SAFE_HOMING"), "回位期间控制器状态异常")
         state.check(ENABLED_CODES, expected_state=state.state)
         require(state.mode == "mit", "回位期间控制模式发生变化")
-        check_gripper_feedback(state.positions[6], (0, TOLERANCE[6]))
+        check_gripper_feedback(state.positions[6], (-.5, 5))
         current = driver.feedback_stamps()
         require(all(a >= b for a, b in zip(current, stamps)), "回位反馈时间戳倒退")
         stamps = current
@@ -171,7 +158,6 @@ def run_home(channel, *, execute=False):
 
 def home_in_session(channel, *, execute):
     """Caller holds operator_lock across preflight, confirmation and verification."""
-    require_unlocked()
     with Driver() as driver:
         start, _, bus = preflight(driver, channel)
     report = {"channel": channel, "service": HOME, "start_rad": start,
@@ -179,17 +165,12 @@ def home_in_session(channel, *, execute):
     if not execute:
         return {**report, "mode": "preview", "verified": False}
     print("健康及回位预检通过。", flush=True)
-    confirm_home(start, channel)
-    require_unlocked()
     with Driver() as driver:
         _, client, bus = preflight(driver, channel, reference=start, adapter=bus[0])
-        require_unlocked()
-        require(latch(f"{channel} 官方回位结果未确认，请现场核查"), "已有动作锁")
         try:
             final = send_once(driver, client, channel, bus)
         except BaseException:
-            print("回位结果未确认，后续 BayHack 动作已锁定。控制器仍可能在运动。"
+            print("回位结果未确认，控制器仍可能在运动。"
                   "请按现场安全流程处理，勿重试。", file=sys.stderr, flush=True)
             raise
-    LATCH.unlink()
     return {**report, "mode": "executed", "verified": True, "final_rad": final}

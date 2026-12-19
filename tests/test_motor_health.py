@@ -106,7 +106,7 @@ class RecorderTests(unittest.TestCase):
 class HealthCliTests(unittest.TestCase):
     def test_offline_demo_has_no_can_or_ros_requirements_or_lock_writes(self):
         with TemporaryDirectory() as root, patch.object(health, "PassiveCAN") as can, \
-                patch.object(rs_guard, "latch") as lock, redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+                patch.object(rs_guard, "latch", create=True) as lock, redirect_stdout(StringIO()), redirect_stderr(StringIO()):
             target = Path(root)/"demo"
             args = ["demo", "--out", str(target)]
             self.assertEqual(rs_health.main(args), 0)
@@ -139,5 +139,7 @@ class HealthCliTests(unittest.TestCase):
             driver.__exit__(None)
         driver.node.destroy_node.assert_called_once()
         driver.ros.try_shutdown.assert_called_once()
-        with self.assertRaisesRegex(ValueError, "缺少电机"):
-            driver.check_health()
+        from bayhack.rs import State, ENABLED_CODES
+        driver.state = Mock(return_value=State((0.,)*7, (0.,)*7, ENABLED_CODES, True, True, "mit", "IDLE", ()))
+        driver.check_health()
+        driver.state.assert_called_once()

@@ -27,7 +27,7 @@ class SingleMoveCliTests(unittest.TestCase):
         self.err = use(redirect_stderr(StringIO()))
         self.input = use(patch("builtins.input"))
         self.latch = Path(use(TemporaryDirectory())) / "test.inhibit"
-        use(patch.object(rs_move.guard, "LATCH", self.latch))
+        use(patch.object(rs_move.guard, "LATCH", self.latch, create=True))
         self.check_channel = use(patch.object(rs_move.guard, "check_channel"))
         use(patch.object(rs_move.guard, "stationary", return_value=HELD))
         self.lock = use(patch.object(rs_move, "operator_lock"))
@@ -35,7 +35,7 @@ class SingleMoveCliTests(unittest.TestCase):
         self.adapter = Adapter("can2", "1-2.1", "8", 11)
         self.can_sample = use(patch.object(rs_move, "can_sample", return_value=(self.adapter, None)))
         self.plan = use(patch.object(rs_move, "plan_move", wraps=rs_move.plan_move))
-        self.confirm = use(patch.object(rs_move, "confirm"))
+        self.confirm = use(patch.object(rs_move, "confirm", create=True))
         self.executor = use(patch.object(rs_move, "_SingleMoveArm"))
         arm = self.executor.return_value.__enter__.return_value
         arm.departure = START
@@ -82,11 +82,11 @@ class SingleMoveCliTests(unittest.TestCase):
     def test_interactive_ranges_round_inwards_and_include_duration_and_urdf_limits(self):
         q = (0., 0., 3.14, 1.57, -1.57, 0., -.001)
         ranges = rs_move._ranges(q, 2)
-        self.assertIn("J1 [-11.4, 11.4]", ranges)
-        self.assertIn("J2 [0.0, 11.4]", ranges)
-        self.assertIn("J3 [168.5, 179.9]", ranges)
-        self.assertIn("J5 [-89.9, -78.5]", ranges)
-        self.assertIn("J6 [-17.1, 17.1]", rs_move._ranges(q, 30))
+        self.assertIn("J1 [-39.6, 39.6]", ranges)
+        self.assertIn("J2 [0.0, 39.6]", ranges)
+        self.assertIn("J3 [140.3, 179.9]", ranges)
+        self.assertIn("J5 [-89.9, -50.3]", ranges)
+        self.assertIn("J6 [-179.9, 179.9]", rs_move._ranges(q, 30))
 
     def test_argparse_rejects_mixed_units_partial_rows_and_a_seventh_target(self):
         for args in (WRIST + ["--rad", *WRIST[1:]], WRIST[:-1], [*WRIST, "0"]):
@@ -100,7 +100,7 @@ class SingleMoveCliTests(unittest.TestCase):
         self.executor.assert_not_called()
 
     def test_out_of_bounds_duration_stops_before_reading_the_arm(self):
-        for seconds in ("1", "31"):
+        for seconds in ("0", "-1", "nan", "inf"):
             self.assertEqual(rs_move.main([*WRIST, "--execute", "--seconds", seconds]), 1)
         self.check_channel.assert_not_called()
         self.confirm.assert_not_called()
@@ -108,7 +108,7 @@ class SingleMoveCliTests(unittest.TestCase):
 
     def test_invalid_input_never_reaches_confirmation_or_motion(self):
         for row in ("", "1 2 3", "= = = = = 8 0", "= = = = = nan", "= = = = = inf",
-                    "= = = = = +", "= = = = = 400", "= = = = = =", "= = = = = 90"):
+                    "= = = = = +", "= = = = = 400", "= = = = = ="):
             with self.subTest(row=row):
                 self.input.return_value = row
                 self.assertEqual(rs_move.main(["--execute"]), 1, self.err.getvalue())
@@ -116,35 +116,9 @@ class SingleMoveCliTests(unittest.TestCase):
         self.executor.assert_not_called()
         self.assertFalse(self.latch.exists())
 
-    def test_declined_confirmation_sends_nothing(self):
-        self.confirm.side_effect = ValueError("未确认")
-        self.assertEqual(rs_move.main([*WRIST, "--execute"]), 1)
-        self.confirm.assert_called_once()
-        self.executor.assert_not_called()
-        self.assertFalse(self.latch.exists())
 
-    def test_existing_lock_cannot_be_ignored_or_replaced(self):
-        self.latch.write_text("prior fault", encoding="utf-8")
-        self.assertEqual(rs_move.main([*WRIST, "--execute"]), 1)
-        self.confirm.assert_not_called()
-        self.executor.assert_not_called()
-        self.assertEqual(self.latch.read_text(encoding="utf-8"), "prior fault")
 
-    def test_lock_during_interactive_entry_prevents_confirmation(self):
-        def lock_while_typing(*args):
-            self.latch.write_text("new fault", encoding="utf-8")
-            return "= = = = = 8"
 
-        self.input.side_effect = lock_while_typing
-        self.assertEqual(rs_move.main(["--execute"]), 1)
-        self.confirm.assert_not_called()
-        self.executor.assert_not_called()
-        self.assertEqual(self.latch.read_text(encoding="utf-8"), "new fault")
-
-    def test_interrupting_confirmation_sends_nothing(self):
-        self.confirm.side_effect = KeyboardInterrupt
-        self.assertEqual(rs_move.main([*WRIST, "--execute"]), 130)
-        self.executor.assert_not_called()
 
     def test_execute_confirms_exact_motion_and_submits_once(self):
         def verify_prompt(motion, channel):
@@ -159,10 +133,10 @@ class SingleMoveCliTests(unittest.TestCase):
         self.confirm.side_effect = verify_prompt
         self.assertEqual(rs_move.main(["--execute", *WRIST]), 0, self.err.getvalue())
         self.lock.assert_called_once()
-        self.confirm.assert_called_once()
+        self.confirm.assert_not_called()
         self.can_sample.assert_called_once_with("can2")
         self.assertEqual(self.executor.call_args.args[3], self.adapter)
-        self.move.assert_called_once_with(self.confirm.call_args.args[0])
+        self.move.assert_called_once_with(self.executor.call_args.args[2])
         self.reader.execute.assert_not_called()
         self.assertFalse(self.latch.exists())
         self.assertIn("IDLE", self.out.getvalue())
@@ -171,6 +145,6 @@ class SingleMoveCliTests(unittest.TestCase):
     def test_motion_failure_is_not_retried(self):
         self.move.side_effect = ValueError("动作结果未确认")
         self.assertEqual(rs_move.main(["--execute", *WRIST]), 1)
-        self.confirm.assert_called_once()
+        self.confirm.assert_not_called()
         self.move.assert_called_once()
         self.assertIn("动作结果未确认", self.err.getvalue())

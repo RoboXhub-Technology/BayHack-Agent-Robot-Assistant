@@ -3,7 +3,7 @@ set -euo pipefail
 
 usage() {
     echo "运行 bash scripts/test_rs_arm.sh [inspect_pose|retreat] [--example|--preview|--execute]"
-    echo "默认离线预览 inspect_pose 示例。--preview 读取本机示教配置，--execute 需现场手输确认。"
+    echo "默认离线预览 inspect_pose 示例。--preview 读取本机示教配置，--execute 直接执行，无验证码。"
 }
 
 motion=${1:-inspect_pose}

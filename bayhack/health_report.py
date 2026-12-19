@@ -76,7 +76,7 @@ footer{margin-top:12px}footer p{margin:6px 0}
 <input type="range" min="0" step="1" id="time" aria-label="回放采样时间"><output id="clock" for="time"></output></div>
 <p id="hint" hidden></p>
 <section id="stillPanel" hidden aria-labelledby="stillTitle">
-<div class="row"><h2 id="stillTitle"></h2><small>仅分析该轴在各时段内的反馈。静止分析不授权运动，也不会解除动作锁。</small></div>
+<div class="row"><h2 id="stillTitle"></h2><small>仅分析该轴在各时段内的反馈。静止分析不发送运动指令。</small></div>
 <div class="table"><table>
 <thead><tr>
 <th>时段 s</th><th>判定</th><th>原始峰速<br>rad/s</th><th>滤波后峰速<br>rad/s</th><th>编码器峰速<br>rad/s</th>

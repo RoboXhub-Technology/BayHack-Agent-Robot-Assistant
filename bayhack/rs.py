@@ -6,17 +6,14 @@ import json
 import math
 from pathlib import Path
 import re
-import secrets
 import sys
-import time
 
 from .planning import STEPS, unique_object
+from .rs_limits import LIMITS, check_duration
 
 JOINTS = tuple(f"joint{i}" for i in range(1, 7))
 MOTORS = JOINTS + ("gripper",)
 # Six RS URDF joints followed by the independent gripper MOTOR (not finger travel).
-LIMITS = ((-2.8, 2.8), (0, 3.14), (0, 3.14), (-1.57, 1.57),
-          (-1.57, 1.57), (-3.14, 3.14), (0, 5))
 SITE = Path.home() / ".config" / "bayhack" / "b601-rs.json"
 EXAMPLE = Path(__file__).resolve().parents[1] / "skills/rebot-b601-rs/references/example.json"
 TOLERANCE = (0.025,) * 6 + (0.08,)
@@ -64,7 +61,7 @@ class Motion:
     name: str
     start: tuple
     end: tuple
-    seconds: int | None
+    seconds: float | None
 
     @property
     def gripper(self):
@@ -79,8 +76,8 @@ def parse_site(raw, *, example=False):
     data = json.loads(raw, object_pairs_hook=unique_object)
     required = {"model", "channel", "commissioned", "healthy_codes", "poses", "skills"}
     require(isinstance(data, dict) and data.keys() == required, "工位字段不符合规范")
-    require(data["model"] == "B601-RS" and data["commissioned"] is (not example),
-            "仅接受现场验收的 B601-RS 工位，示例只能预览")
+    require(data["model"] == "B601-RS" and type(data["commissioned"]) is bool,
+            "需要 B601-RS 工位配置")
     channel, codes = data["channel"], data["healthy_codes"]
     require(isinstance(channel, str) and re.fullmatch(r"can[0-9]+", channel), "需要实际 SocketCAN 名称")
     require(isinstance(codes, list) and len(codes) == 7 and all(
@@ -100,15 +97,15 @@ def parse_site(raw, *, example=False):
         seconds = spec.get("seconds")
         if grip:
             distance = (b[6] - a[6]) * (1 if name == "open_gripper" else -1)
-            require(a[:6] == b[:6] and 0 < distance <= 0.5,
+            require(a[:6] == b[:6] and distance > 0,
                     "夹爪方向、幅度或六轴姿态不符合约束")
         else:
-            require(type(seconds) is int and 2 <= seconds <= 30, "手臂时长须为 2 至 30 整秒")
+            check_duration(a, b, seconds)
             delta = max(abs(x - y) for x, y in zip(a[:6], b[:6]))
-            require(a[6] == b[6] and 0 < delta <= 0.30 and delta / seconds <= 0.10,
-                    "单段六轴位移或平均速度超限，或试图同时改变夹爪")
+            require(a[6] == b[6] and delta > 0, "六轴目标须有变化且夹爪保持不动")
         motions[name] = Motion(name, a, b, seconds)
-    return channel, tuple(codes), motions
+    # Keep the legacy field readable, but use the official ENABLED mapping.
+    return channel, ENABLED_CODES, motions
 
 
 @dataclass(frozen=True)
@@ -127,6 +124,7 @@ class State:
         require(self.state == expected_state or (moving and self.state == "TRAJ_RUNNING"),
                 f"控制器状态不允许执行 {self.state}")
         require(self.codes == codes, f"实时电机状态码与工位不一致 {self.codes}")
+        require(self.mode == "mit", "需要处于 MIT 控制模式")
         require(len(self.velocities) == 7 and all(math.isfinite(v) for v in self.velocities),
                 "速度反馈异常")
         # A six-axis trajectory uses the gripper only as observed feedback.
@@ -142,27 +140,15 @@ class State:
         if motion.gripper:
             check_gripper_feedback(self.positions[6])
             d = motion.end[6] - self.positions[6]
-            require(0 < (d if motion.name == "open_gripper" else -d) <= 0.5,
+            require((d if motion.name == "open_gripper" else -d) > 0,
                     "实测夹爪位移方向或幅度异常")
         else:
-            delta = max(abs(x - y) for x, y in zip(self.positions[:6], motion.end[:6]))
-            require(delta <= 0.30 and delta / motion.seconds <= 0.10, "按实测起点计算的位移或速度超限")
-
-
-def confirm(motion, channel):
-    require(sys.stdin.isatty() and sys.stderr.isatty(), "真机执行需要操作员在交互终端确认")
-    token = f"RS-{secrets.token_hex(3)}"
-    print(json.dumps({"channel": channel, **motion.summary()}, indent=2), file=sys.stderr)
-    print("仅限空载调试。确认工位、路径、限位、人员隔离、急停均已核验。"
-          f"15 秒内手输 {token} 才发送本次动作，其他输入退出。", file=sys.stderr)
-    started = time.monotonic()
-    answer = input()
-    require(answer == token and time.monotonic() - started <= 15, "未确认或确认已过期")
+            check_duration(self.positions, motion.end, motion.seconds)
 
 
 @contextmanager
 def operator_lock():
-    """Serialize local operators, including offline lockout on the development PC."""
+    """Prevent concurrent command streams; the OS releases this mutex on exit."""
     lock_path = SITE.with_suffix(".lock")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with lock_path.open("a", encoding="utf-8") as lock:
@@ -180,19 +166,13 @@ def operator_lock():
 
 
 def dispatch(args):
-    from .rs_guard import inhibited, lock_motion, require_unlocked, unlock_motion
-
-    if args.command == "lock":
-        return lock_motion()
-    if args.command == "unlock":
-        return unlock_motion(args.channel)
     if args.command == "safe-home":
         from .rs_home import run_home
         return run_home(args.channel, execute=args.execute)
     if args.command == "status":
         from .rs_ros import Driver
         with Driver() as driver:
-            return {**driver.describe(check_actions=args.check_actions), "bayhack_inhibited": inhibited()}
+            return driver.describe(check_actions=args.check_actions)
     if args.command == "demo":
         from .rs_demo import run_demo
         return run_demo(args.demo, args.channel, execute=args.execute)
@@ -200,8 +180,6 @@ def dispatch(args):
     example = getattr(args, "example", False)
     path = EXAMPLE if example else SITE
     with operator_lock() if args.command == "execute" else nullcontext():
-        if args.command == "execute":
-            require_unlocked()
         channel, codes, motions = parse_site(path.read_text(encoding="utf-8"), example=example)
         if args.command == "preview":
             selected = motions.values()
@@ -212,7 +190,6 @@ def dispatch(args):
                     "motions": [m.summary() for m in selected]}
         require(not example and args.skill in motions, "动作未在本机工位登记")
         motion = motions[args.skill]
-        confirm(motion, channel)
         from .rs_ros import Driver
         with Driver() as driver:
             return driver.execute(channel, codes, motion, verify_motion=args.verify_motion)
@@ -223,22 +200,19 @@ def main(argv=None):
     sub = cli.add_subparsers(dest="command", required=True)
     status = sub.add_parser("status", help="只读已有 ROS 驱动的状态")
     status.add_argument("--check-actions", action="store_true", help="核对官方节点公布的两个动作接口")
-    sub.add_parser("lock", help="离线锁定本用户后续 BayHack 动作，不急停")
-    unlock = sub.add_parser("unlock", help="现场检修验收并通过只读复检后解除动作锁")
-    unlock.add_argument("--channel", required=True)
     home = sub.add_parser("safe-home", allow_abbrev=False, help="只读预检 Seeed 闭爪及六轴回零")
     home.add_argument("--channel", required=True)
-    home.add_argument("--execute", action="store_true", help="仅在防护恢复且现场确认后执行一次")
+    home.add_argument("--execute", action="store_true", help="直接请求一次官方回零")
     preview = sub.add_parser("preview", help="离线检查示教动作")
     preview.add_argument("--example", action="store_true", help="仅检查内置示例")
     preview.add_argument("--skill", choices=AVAILABLE, help="仅显示指定动作")
-    run = sub.add_parser("execute", help="操作员确认后执行单个本地示教动作")
+    run = sub.add_parser("execute", help="执行单个本地示教动作，无验证码")
     run.add_argument("skill", choices=AVAILABLE)
     run.add_argument("--verify-motion", action="store_true", help="测试时要求至少一个目标轴的起点在到位容差外")
     demo = sub.add_parser("demo", help="预览或执行一个内置空载演示")
     demo.add_argument("demo", choices=("wrist", "gripper"))
     demo.add_argument("--channel", default="can2", help="官方驱动使用的 SocketCAN 通道，默认 can2")
-    demo.add_argument("--execute", action="store_true", help="现场手输确认后执行，默认只读预览")
+    demo.add_argument("--execute", action="store_true", help="直接执行，默认只读预览")
     args = cli.parse_args(argv)
     try:
         print(json.dumps(dispatch(args), ensure_ascii=False, indent=2, allow_nan=False))

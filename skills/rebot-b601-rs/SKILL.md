@@ -1,38 +1,27 @@
 ---
 name: rebot-b601-rs
-description: "在 BayHack 仓库中检查 Seeed Studio reBot Arm B601-RS（RobStride、SocketCAN、ROS 2）的状态，离线验证示教动作，指导操作员单步执行六轴或夹爪动作。用于 RS 的接入、调试和故障判断，不适用于 B601-DM、T701 或从图片自动抓取。"
+description: "在 BayHack 仓库中接入和调试 Seeed B601-RS（RobStride、SocketCAN、ROS 2），使用 Jetson 桌面程序验证自主运动，或预览与执行六轴、夹爪动作。"
 ---
 
-# B601-RS 单步控制
+# B601-RS 控制与自主运动
 
-在 BayHack 项目根目录工作。先读 [现场接入与动作约定](references/operator.md) 中对应环节，确认是标准六轴加电动夹爪的 B601-RS。上游默认选择可能为 DM，RS 必须显式指定 `model:=rs`。不混用两者的 CAN 驱动、夹爪方向或配置。
+在仓库根目录工作，仅适用于标准六轴加电动夹爪的 B601-RS。官方控制器必须明确选择 `model:=rs`，不混用 DM 型号或 CAN 配置。
 
-**发生坠落、碰撞、意外失能或缺少独立防坠与安全联锁时，暂停所有真机操作指导。** 提醒现场人员隔离危险区域，避免用手接臂。已停机的设备保持停机，等待合格人员检修并验收防护。只可做离线检查和本机动作锁定，不能为了获取反馈重启控制器。
+当前项目不使用持久动作锁、交互验证码、确认有效期或路线验收许可门禁。旧 `.inhibit` 文件和旧路线中的验收摘要不影响运行。不要恢复旧版的解锁、验证码和逐段审批流程。
 
-## 按请求选择入口
+主要入口和可扩展接口见 [Jetson 桌面程序](../../docs/jetson-desktop.md)：
 
-- 遇到发热、嗡鸣或异常振动时，按安全停机流程处理，勿重启复现。停机期间可用 `python3 -m bayhack.rs_health demo` 查看模拟报告。真机监测异常会锁定后续动作。参见[电机健康监测与故障记录](../../docs/rs-motor-health.md)。
-- 手动编排虚拟姿态时用 [离线图形示教器](../../docs/teach.md) `python3 -m bayhack.teach`。可在机械臂停机时调节六轴和夹爪、保存点位、预览轨迹。仅导入已有历史快照或虚拟点位文件。导出的 JSON 仅供离线预览，不能作为工位配置或真机指令。
-- [图形化标定演练](../../docs/auto-calibration.md)用 `python3 -m bayhack.calibrate`。默认按虚拟点位顺序播放，前 18 个拟合、其余独立验证。`--check` 仅自动测试合成数据，`--camera` 只看双指尖跟踪，`--replay` 仅处理已有录制。仿真报告不能用作真实外参，点位文件不能触发真机动作。
-- 仅看图片、理解任务、模拟取放时用 `python3 -m bayhack plan --image runs/table.jpg --target "蓝色杯子" --simulate`。它的 `steps` 是建议，不能当作已授权的执行队列。
-- 无硬件或检查能力时运行 `python3 -m bayhack.rs preview --example`。有已验收工位时运行 `python3 -m bayhack.rs preview`。输出标明示例或本机配置，说明动作起止姿态、时长和单位。
-- 读取现场状态时，只连接现场已启动的官方控制器，运行 `python3 -m bayhack.rs status`。报告驱动是否使能、控制循环、状态机、错误、七路位置和状态码。读取成功不代表工位已获准运动。
-- 真机轨迹与夹爪动作由操作员在本机对 **一个已经示教、验收且本次明确要求的空载动作** 执行 `python3 -m bayhack.rs execute 动作名`。先核对预览和实时数据，向操作员说明起点、终点、运动区和夹爪影响。交互确认必须由现场人员手输。不要替人输入验证码、模拟终端、代写验收标记或自动串联步骤。
-- 对仓库自带的两个短动作，用 `python3 -m bayhack.rs demo wrist` 或 `python3 -m bayhack.rs demo gripper` 读取实测起点和计算后的终点。现场人员按演示步骤检查净空后，单独选择一个命令加 `--execute` 并手输确认码。[内置空载演示](references/operator.md#6-运行内置空载演示)
-- [挥手互动](../../docs/rs-wave.md)用 `bash scripts/rs_wave.sh` 预览。只有完成检修、路径验收及独立防护后，才可由现场操作员另加 `--execute` 并手输确认码。单手依次命中两圈只决定一次空载腕轴动作的时机，目标来自与 `demo wrist` 相同的规划。不得让体验者靠近机械臂，不从相机生成运动目标。
-- [手眼采样](../../docs/hand-interaction.md#2-无标记采样与求解)只读彩深和 TF。旧参数 `--gravity-assist` 已禁用，不要绕过限制直接调用服务。`T`、`V` 切换样本分组，`solve`、`verify` 仅离线处理文件。
-- 加 `--rs-monitor can2` 时核对已有控制器的通道、`IDLE`、七路状态和编码器。先按小写 **p** 确认暂停采集，再由已验收的独立工位流程换姿态。暂停期间继续监测该通道控制器的反馈来源和七路反馈，允许 `TRAJ_RUNNING` 或 `IDLE`。确认恢复 `IDLE` 并停稳后，再按小写 **p** 复核通道，在本次会话恢复采集并重选两处指尖。暂停期间退出会保留动作锁。切勿在位置保持时掰动机械臂。
-- 未暂停时任一臂关节相对本段起点漂移超过 0.025 rad，或全程夹爪开度相对初值变化超过 0.08 rad，都会触发监测故障。采样退出并保留已写入的样本，不向机械臂发送命令。
+- `bash scripts/build_desktop.sh --install`：在 Jetson 编译原生启动器并安装桌面图标。
+- `python3 -m bayhack.desktop --simulate`：离线开发。`--self-test` 验证一轮模拟往返。
+- 桌面“自主往返验证（J6）”：读取当前实测姿态，按设定次数运动并返回，不依赖相机、手势或示教登记。
+- `python3 -m bayhack.rs status`：只读官方控制器状态。
+- `bash scripts/rs_move.sh --deg = = = = = 8 --seconds 4 --execute`：直接执行一个六轴目标，无验证码；省略 `--execute` 只预览。
+- `python3 -m bayhack.rs demo wrist --channel can2 --execute`：一次腕轴演示。
+- `python3 -m bayhack.rs safe-home --channel can2 --execute`：单独请求官方闭爪回零，无验证码，不作为异常处理。
+- `python3 -m bayhack.rs_health demo`：独立电机诊断示例。原频 CAN 健康分析不再是运动入口的默认依赖。
 
-## 动作锁和独立回位
+保留官方角度、速度和加速度配置、MIT/使能状态、运动学姿态和路径检查、反馈有效性、通信身份与 Action 结果检查。操作系统互斥仅避免并发发令，退出后自动释放。
 
-- 当前无联锁工位保持停机。由日常操作账号在 Jetson 上执行 `python -m bayhack.rs lock` 可离线禁止本机同用户后续的 BayHack 动作。监测采样或回位异常中断后也会保留 `~/.config/bayhack/b601-rs.inhibit`。锁不能停止现有运动、限制其他客户端或替代急停。勿手动删除锁文件。
-- 仅在检修完成、独立防坠与安全联锁验收通过、同一官方控制器已经按工位流程启动后，才可由现场人员执行 `python -m bayhack.rs unlock --channel can2`。需要当次验证码和只读复检，通过后解除动作锁，不请求运动。
-- [独立回位](../../docs/hand-interaction.md#独立复检与回位)使用 `python -m bayhack.rs safe-home --channel can2`，默认只读预检。核对 PCAN、MIT、`IDLE`、七路状态码均为 2、无故障、停稳及夹爪反馈在 `[0, 0.08] rad` 内。最后一组七路速度绝对值均须 ≤ 0.05 rad/s，静止时反馈波动也可能导致拒绝。
-- 仅在现场人员明确要求且确认空载、防护和整段路径净空后，由现场操作员另加 `--execute` 并手输验证码。复检一致后只发一次闭爪和六轴回零请求，不自动重试。请求发出后退出客户端无法取消回位。禁止在无独立防护、故障或状态未知时解锁、回位。
+只有返回 `verified: true` 才报告真机动作到位。模拟结果必须标明模拟；异常或取消不自动重试。停止按钮请求取消本客户端轨迹，关闭窗口保持官方控制器运行。官方驱动退出可能闭爪、回零和失能，因此不通过杀掉控制器处理客户端退出。
 
-## 约束与故障
-
-- 控制器启动会使能，退出可能触发闭爪、六轴回零和失能。`safe_home` 无法防坠或恢复原姿态。不要为了查看状态启动、重启、关闭驱动，不做置零、改 ID、使能、失能或裸 CAN 写入。[固定版本控制器行为](../../docs/hand-interaction.md#坠落风险与停机处理)
-- 模型文字、图像框、像素和深度估算均不能写入示教文件或 ROS 目标。示教动作需要已验收的工位配置。点位不符、驱动不唯一、反馈陈旧、出现故障或工区不明时停止。
-- 只有控制命令返回 `verified: true` 才能报告该段电机到位。夹取是否成功须另行确认。中断、超时或取消时报告状态未知，提示现场人员核查并按需使用物理急停，不自动重试、回位、松爪或发送相反命令。
+新增功能使用 `bayhack/motion_runtime.py` 的 `Feature` 和 `MotionContext.move_to()`，让新目标复用同一套约束与停止处理。

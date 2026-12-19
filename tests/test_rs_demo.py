@@ -39,7 +39,7 @@ class DemoPlanningTests(TestCase):
 
 class DemoExecutionTests(TestCase):
     def setUp(self):
-        guard = patch("bayhack.rs_guard.inhibited", return_value=False)
+        guard = patch("bayhack.rs_guard.inhibited", return_value=False, create=True)
         guard.start()
         self.addCleanup(guard.stop)
         self.state = State(START, (0.0,) * len(MOTORS), RUN_CODES, True, True, "mit", "IDLE", ())
@@ -56,7 +56,7 @@ class DemoExecutionTests(TestCase):
         self.reader.state.return_value = wrist_reference
         output = io.StringIO()
         with patch("bayhack.rs_demo.Driver", return_value=contextlib.nullcontext(self.reader)), \
-                patch("bayhack.rs_demo.confirm") as confirm, patch("bayhack.rs_demo.operator_lock") as lock, \
+                patch("bayhack.rs_demo.confirm", create=True) as confirm, patch("bayhack.rs_demo.operator_lock") as lock, \
                 contextlib.redirect_stdout(output):
             self.assertEqual(main(["demo", "wrist"]), 0)
         result = json.loads(output.getvalue())
@@ -69,24 +69,19 @@ class DemoExecutionTests(TestCase):
         confirm.assert_not_called()
         lock.assert_not_called()
 
-    def test_confirms_exact_target_then_reconnects_to_execute_once(self):
+    def test_explicit_execute_submits_once_without_confirmation(self):
         connections = [contextlib.nullcontext(self.reader), contextlib.nullcontext(self.executor)]
         with patch("bayhack.rs_demo.Driver", side_effect=connections) as driver, \
-                patch("bayhack.rs_demo.confirm") as confirm, \
+                patch("builtins.input", side_effect=AssertionError("no prompt")), \
                 patch("bayhack.rs_demo.operator_lock", return_value=contextlib.nullcontext()):
-            def no_motion_before_confirmation(*_):
-                driver.assert_called_once()
-                self.executor.execute.assert_not_called()
-            confirm.side_effect = no_motion_before_confirmation
             result = run_demo("gripper", "can2", execute=True)
         self.assertTrue(result["verified"])
         self.assertEqual(driver.call_count, 2)
-        motion, channel = confirm.call_args.args
-        self.executor.execute.assert_called_once_with(channel, RUN_CODES, motion, verify_motion=True)
+        self.executor.execute.assert_called_once_with("can2", RUN_CODES, plan_demo("gripper", START), verify_motion=True)
 
     def test_wrong_channel_or_missing_running_status_stops_before_confirmation(self):
         with patch("bayhack.rs_demo.Driver", return_value=contextlib.nullcontext(self.reader)), \
-                patch("bayhack.rs_demo.confirm") as confirm, \
+                patch("bayhack.rs_demo.confirm", create=True) as confirm, \
                 patch("bayhack.rs_demo.operator_lock", return_value=contextlib.nullcontext()):
             with self.assertRaisesRegex(ValueError, "核对 --channel"):
                 run_demo("wrist", "can3", execute=True)
@@ -97,19 +92,11 @@ class DemoExecutionTests(TestCase):
             confirm.assert_not_called()
             self.reader.execute.assert_not_called()
 
-    def test_operator_decline_sends_nothing(self):
-        with patch("bayhack.rs_demo.Driver", return_value=contextlib.nullcontext(self.reader)) as driver, \
-                patch("bayhack.rs_demo.confirm", side_effect=ValueError("未确认")), \
-                patch("bayhack.rs_demo.operator_lock", return_value=contextlib.nullcontext()):
-            with self.assertRaisesRegex(ValueError, "未确认"):
-                run_demo("wrist", "can2", execute=True)
-        driver.assert_called_once()
-        self.reader.execute.assert_not_called()
 
     def test_gripper_outside_limits_cannot_enter_confirmation(self):
         self.reader.state.return_value = replace(self.state, positions=(*START[:6], -0.45))
         with patch("bayhack.rs_demo.Driver", return_value=contextlib.nullcontext(self.reader)), \
-                patch("bayhack.rs_demo.confirm") as confirm, \
+                patch("bayhack.rs_demo.confirm", create=True) as confirm, \
                 patch("bayhack.rs_demo.operator_lock", return_value=contextlib.nullcontext()):
             for execute in (False, True):
                 with self.subTest(execute=execute), self.assertRaisesRegex(ValueError, "核对夹爪零位"):

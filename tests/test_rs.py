@@ -11,6 +11,7 @@ from unittest.mock import Mock, patch
 
 from bayhack import rs
 from bayhack.rs_demo import plan_demo
+from bayhack.rs_move_plan import _geometry
 from bayhack.rs_ros import ACTION_TYPES, Driver, build_goal, snapshot, verify_result
 
 
@@ -21,16 +22,18 @@ def fixture():
 
 
 def state(q, **changes):
-    values = dict(positions=q, velocities=(0.0,) * 7, codes=(0,) * 7,
+    values = dict(positions=q, velocities=(0.0,) * 7, codes=(2,) * 7,
                   enabled=True, active=True, mode="mit", state="IDLE", errors=())
     return rs.State(**{**values, **changes})
 
 
 class ConfigTests(unittest.TestCase):
-    def test_examples_are_not_live_sites(self):
+    def test_example_metadata_is_not_an_execution_gate(self):
         raw = rs.EXAMPLE.read_text(encoding="utf-8")
-        with self.assertRaises(ValueError):
-            rs.parse_site(raw)
+        self.assertEqual(rs.parse_site(raw)[0], "can0")
+        legacy = json.loads(raw)
+        legacy["healthy_codes"] = [0]*7
+        self.assertEqual(rs.parse_site(json.dumps(legacy))[1], rs.ENABLED_CODES)
         with patch("bayhack.rs_ros.Driver", side_effect=AssertionError), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(rs.main(["preview", "--example"]), 0)
 
@@ -52,29 +55,20 @@ class ConfigTests(unittest.TestCase):
             rs.parse_site('{"model":"B601-RS",' + json.dumps(fixture())[1:])
 
     def test_limits_and_direction(self):
-        for index, value in [(0, 0.4), (0, 0.26), (1, -0.5), (2, 3.2), (3, float("nan")),
+        for index, value in [(0, 2.81), (0, -2.81), (1, -0.5), (2, 3.2), (3, float("nan")),
                              (4, True), (5, float("inf")), (6, 2.2)]:
             data = fixture()
             data["skills"] = {"inspect_pose": {"from": "start", "to": "inspect", "seconds": 2}}
             data["poses"]["inspect"][index] = value
             with self.subTest(index=index, value=value), self.assertRaises(ValueError):
                 rs.parse_site(json.dumps(data))
-        for value in (1.7, 3.0, 5.1):
+        for value in (2.1, 5.1):
             data = fixture()
             data["poses"]["wider"][6] = value
             with self.assertRaises(ValueError):
                 rs.parse_site(json.dumps(data))
 
-    def test_no_terminal_no_motion(self):
-        with patch.object(sys.stdin, "isatty", return_value=False), self.assertRaises(ValueError):
-            rs.confirm(None, "can0")
 
-    def test_expired_confirmation(self):
-        motion = rs.parse_site(json.dumps(fixture()))[2]["inspect_pose"]
-        with patch.object(sys.stdin, "isatty", return_value=True), patch.object(sys.stderr, "isatty", return_value=True), \
-                patch("bayhack.rs.secrets.token_hex", return_value="abc"), patch("builtins.input", return_value="RS-abc"), \
-                patch("bayhack.rs.time.monotonic", side_effect=[0, 16]), patch("builtins.print"), self.assertRaises(ValueError):
-            rs.confirm(motion, "can0")
 
     def test_only_local_config(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(rs, "SITE", Path(tmp) / "missing.json"), \
@@ -94,7 +88,7 @@ class FeedbackTests(unittest.TestCase):
         state(q).check_start(self.move, self.codes)
         for changes in (dict(enabled=False), dict(active=False), dict(state="TRAJ_RUNNING"),
                         dict(state="GRAVITY_COMP"), dict(state="SAFE_HOMING"), dict(errors=("fault",)),
-                        dict(codes=(2,) * 7), dict(velocities=(0.1,) * 7), dict(positions=self.move.end)):
+                        dict(codes=(0,) * 7), dict(velocities=(0.1,) * 7), dict(positions=self.move.end)):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 state(q, **changes).check_start(self.move, self.codes)
 
@@ -213,7 +207,7 @@ class ControllerDiscoveryTests(unittest.TestCase):
 class TransportTests(unittest.TestCase):
     """Run the actual ROS dispatch against in-memory action clients and messages."""
     def setUp(self):
-        guard = patch("bayhack.rs_guard.inhibited", return_value=False)
+        guard = patch("bayhack.rs_guard.inhibited", return_value=False, create=True)
         guard.start()
         self.addCleanup(guard.stop)
         self.channel, self.codes, self.moves = rs.parse_site(json.dumps(fixture()))
@@ -237,6 +231,7 @@ class TransportTests(unittest.TestCase):
         self.driver = Driver.__new__(Driver)
         self.driver.node = Mock()
         self.driver.health = None
+        self.driver.raw_health = True
         health = patch("bayhack.motor_health.HealthGuard")
         self.health = health.start().return_value
         self.addCleanup(health.stop)
@@ -260,8 +255,8 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(self.driver.fresh_settled.call_count, 2)
         traj = self.action.send_goal_async.call_args.args[0].trajectory
         self.assertEqual(traj.joint_names, list(rs.JOINTS))
-        self.assertEqual(traj.points[0].positions, list(move.end[:6]))
-        self.assertEqual(traj.points[0].time_from_start.sec, 4)
+        self.assertEqual(traj.points[-1].positions, list(move.end[:6]))
+        self.assertEqual(traj.points[-1].time_from_start.sec, 4)
         self.cancel.call_async.assert_not_called()
 
     def test_health_failure_before_dispatch_neither_sends_nor_cancels(self):
@@ -272,6 +267,37 @@ class TransportTests(unittest.TestCase):
             self.driver.execute(self.channel, self.codes, move)
         self.action.send_goal_async.assert_not_called()
         self.cancel.call_async.assert_not_called()
+
+    def test_stop_before_submission_neither_sends_nor_cancels(self):
+        move = self.moves["inspect_pose"]
+        self.driver.state = lambda: state(move.start)
+        self.driver.on_spin = Mock(side_effect=KeyboardInterrupt("stop"))
+        with self.assertRaises(KeyboardInterrupt):
+            self.driver.execute(self.channel, self.codes, move)
+        self.action.send_goal_async.assert_not_called()
+        self.cancel.call_async.assert_not_called()
+        self.action.destroy.assert_called_once()
+
+    def test_stop_does_not_interrupt_its_own_cancellation_wait(self):
+        from concurrent.futures import Future
+        move = self.moves["inspect_pose"]
+        self.driver.state = lambda: state(move.start)
+        self.handle.get_result_async.return_value = Future()
+        cancelled = Future()
+        self.cancel.call_async.return_value = cancelled
+        def spin(*_, **kwargs):
+            if self.cancel.call_async.called and not cancelled.done():
+                cancelled.set_result(NS(return_code=0))
+        self.driver.ros = NS(spin_once=spin)
+        self.driver.on_spin = Mock(side_effect=KeyboardInterrupt("stop"))
+        # Stop arrives after send, while waiting for the result.
+        self.action.send_goal_async.side_effect = lambda *a, **k: (
+            setattr(self.driver.on_spin, "side_effect", KeyboardInterrupt("stop")) or completed(self.handle))
+        self.driver.on_spin.side_effect = None
+        with self.assertRaises(KeyboardInterrupt):
+            self.driver.execute(self.channel, self.codes, move)
+        self.cancel.call_async.assert_called_once()
+        self.assertTrue(cancelled.done())
 
     def test_motor_fault_during_action_still_allows_cancel(self):
         move = self.moves["inspect_pose"]
@@ -321,7 +347,7 @@ class TransportTests(unittest.TestCase):
         report = self.driver.execute(self.channel, self.codes, motion, verify_motion=True)
         self.assertTrue(report["verified"])
         self.assertEqual(report["final_rad"][6], start[6])
-        target = self.action.send_goal_async.call_args.args[0].trajectory.points[0]
+        target = self.action.send_goal_async.call_args.args[0].trajectory.points[-1]
         self.assertEqual(target.positions, list(motion.end[:6]))
 
     def test_gripper_motion_cancels_on_out_of_range_feedback(self):

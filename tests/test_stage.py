@@ -107,12 +107,12 @@ class StageTests(unittest.TestCase):
             latch = Path(root) / "old.inhibit"
             latch.write_text("joint5 trip")
             output = Path(root) / "desk.json"
-            with patch.object(rs_guard, "LATCH", latch), patch.object(rs_guard, "Driver") as driver, \
+            with patch.object(rs_guard, "LATCH", latch, create=True), patch.object(rs_guard, "Driver") as driver, \
                     patch.object(stage_camera, "camera_packets", fake_packets), \
                     patch.object(stage, "show", close_browser):
                 args = ["--desk","--model",__file__,"--out",str(output)]
                 self.assertEqual(stage.main(args),130)
-                self.assertTrue(rs_guard.inhibited())
+                self.assertTrue(rs_guard.LATCH.exists())
                 driver.assert_not_called()
             data = json.loads(output.read_bytes())
             self.assertFalse(data["handeye_calibration"] or data["robot_motion"] or data["complete"])

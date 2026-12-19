@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.16)
+project(BayHackDesktop LANGUAGES CXX)
+add_executable(bayhack-arm desktop/launcher.cpp)
+target_compile_features(bayhack-arm PRIVATE cxx_std_17)
+target_compile_definitions(bayhack-arm PRIVATE BAYHACK_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+install(TARGETS bayhack-arm RUNTIME DESTINATION bin)

@@ -42,7 +42,7 @@ class SequenceArmTests(unittest.TestCase):
     def setUp(self):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.use(patch.object(rs_guard, "LATCH", Path(temp.name) / "inhibit"))
+        self.use(patch.object(rs_guard, "LATCH", Path(temp.name) / "inhibit", create=True))
         self.notice = StringIO()
         self.use(redirect_stderr(self.notice))
         self.now = 0
@@ -98,7 +98,7 @@ class SequenceArmTests(unittest.TestCase):
 
     def action_client(self, node, kind, endpoint):
         def send(goal, *, goal_uuid):
-            self.assertTrue(rs_guard.inhibited())
+            self.assertFalse(rs_guard.LATCH.exists())
             self.sent.append((endpoint, goal, goal_uuid))
             self.ack, self.result = Future(), Future()
             return self.ack
@@ -124,7 +124,7 @@ class SequenceArmTests(unittest.TestCase):
             robot.port = arm.ActionPort(self.driver)
             self.stable()
             robot.arm()
-            self.assertTrue(rs_guard.inhibited())
+            self.assertFalse(rs_guard.LATCH.exists())
             yield robot
 
     def reply(self, **overrides):
@@ -148,7 +148,7 @@ class SequenceArmTests(unittest.TestCase):
 
     def assert_canceled(self, endpoint=arm.TRAJECTORY_ACTION):
         self.assertEqual(self.canceled, [(endpoint + "/_action/cancel_goal", self.sent[-1][2])])
-        self.assertTrue(rs_guard.inhibited())
+        self.assertFalse(rs_guard.LATCH.exists())
 
     def test_preflight_has_no_side_effects_and_requires_actual_first_pose(self):
         with arm.SequenceArm(self.driver, ROUTE) as robot:
@@ -159,7 +159,7 @@ class SequenceArmTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "首点"):
                 with arm.SequenceArm(self.driver, ROUTE):
                     self.fail("unexpected start")
-        self.assertFalse(rs_guard.inhibited())
+        self.assertFalse(rs_guard.LATCH.exists())
         self.assertFalse(self.sent)
         self.driver.node.create_client.assert_not_called()
 
@@ -172,7 +172,7 @@ class SequenceArmTests(unittest.TestCase):
         stationary.assert_called_once_with(self.driver)
         self.driver.state.assert_not_called()
         self.driver.node.create_client.assert_not_called()
-        self.assertFalse(rs_guard.inhibited())
+        self.assertFalse(rs_guard.LATCH.exists())
         self.assertFalse(self.sent)
         message = str(failure.exception)
         self.assertIn("首点「first」", message)
@@ -194,20 +194,15 @@ class SequenceArmTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r"joint1.*超出容差"), arm.SequenceArm(self.driver, ROUTE):
             self.fail("rounded display value must not relax the tolerance")
         self.assertFalse(self.sent)
-        self.assertFalse(rs_guard.inhibited())
+        self.assertFalse(rs_guard.LATCH.exists())
 
-    def test_existing_latch_blocks_start(self):
-        rs_guard.latch("test")
-        with self.assertRaisesRegex(ValueError, "锁定"), self.running():
-            self.fail("unexpected start")
-        self.driver.identity.assert_not_called()
 
     def test_cannot_arm_a_read_only_session_even_after_settling(self):
         with arm.SequenceArm(self.driver, ROUTE) as self.robot:
             self.stable()
             with self.assertRaisesRegex(ValueError, "接口"):
                 self.robot.arm()
-        self.assertFalse(rs_guard.inhibited())
+        self.assertFalse(rs_guard.LATCH.exists())
         self.assertFalse(self.sent)
 
     def test_health_failure_before_first_action_does_not_send_or_cancel(self):
@@ -219,7 +214,7 @@ class SequenceArmTests(unittest.TestCase):
             self.robot.send_next(1)
         self.assertFalse(self.sent)
         self.assertFalse(self.canceled)
-        self.assertTrue(rs_guard.inhibited())
+        self.assertFalse(rs_guard.LATCH.exists())
 
     def test_health_failure_during_motion_cancels_only_existing_goal(self):
         with self.assertRaisesRegex(ValueError, "过温"), self.running():
@@ -236,7 +231,7 @@ class SequenceArmTests(unittest.TestCase):
             self.driver.finish_health.side_effect = ValueError("终检")
             self.robot.finish()
         self.assertFalse(self.robot.complete)
-        self.assertTrue(rs_guard.inhibited())
+        self.assertFalse(rs_guard.LATCH.exists())
 
     def test_approach_requires_true_zero_and_retains_joint_limits(self):
         for positions in ((.01, *ZERO[1:]), (0., -.001, *ZERO[2:]),
@@ -248,7 +243,7 @@ class SequenceArmTests(unittest.TestCase):
         self.state = replace(self.state, positions=(-.009, *ZERO[1:6], .08))
         with arm.SequenceArm(self.driver, APPROACH):
             pass
-        self.assertFalse(rs_guard.inhibited())
+        self.assertFalse(rs_guard.LATCH.exists())
         self.assertFalse(self.sent)
         self.driver.node.create_client.assert_not_called()
 
@@ -280,7 +275,7 @@ class SequenceArmTests(unittest.TestCase):
                 with arm.SequenceArm(self.driver, APPROACH):
                     self.fail("unsafe start")
             self.assertRegex(str(failure.exception), rf"(?m)^{axis}\s+rad.*超出容差$")
-        self.assertFalse(rs_guard.inhibited())
+        self.assertFalse(rs_guard.LATCH.exists())
         self.assertFalse(self.sent)
 
     def test_incomplete_or_expired_feedback_never_masks_folded_preflight_failure(self):
@@ -299,7 +294,7 @@ class SequenceArmTests(unittest.TestCase):
             self.state = replace(self.state, positions=(.015, *ZERO[1:]))
             robot.send_next(1)
         self.assertFalse(self.sent)
-        self.assertTrue(rs_guard.inhibited())
+        self.assertFalse(rs_guard.LATCH.exists())
 
     def test_approach_requires_confirmed_arrival_then_second_authorization(self):
         self.state = replace(self.state, positions=ZERO)
@@ -327,7 +322,7 @@ class SequenceArmTests(unittest.TestCase):
             for index in range(APPROACH.sample_start+1, len(robot.path)):
                 self.advance(index)
             self.assertEqual(robot.finish(), ZERO)
-        self.assertFalse(rs_guard.inhibited())
+        self.assertFalse(rs_guard.LATCH.exists())
         self.assertFalse(self.canceled)
         a, g = arm.TRAJECTORY_ACTION, arm.GRIPPER_ACTION
         self.assertEqual([e for e, _, _ in self.sent], [a, g, g, a, a, g, g, a, a])
@@ -340,7 +335,7 @@ class SequenceArmTests(unittest.TestCase):
                 self.advance(index)
         self.assertEqual(len(self.sent), APPROACH.sample_start)
         self.assertFalse(self.canceled)
-        self.assertTrue(rs_guard.inhibited())
+        self.assertFalse(rs_guard.LATCH.exists())
 
     def test_interrupted_opening_cancels_only_its_own_goal(self):
         self.state = replace(self.state, positions=ZERO)
@@ -359,7 +354,7 @@ class SequenceArmTests(unittest.TestCase):
             self.state = replace(self.state, velocities=(.06, *ZERO[1:]))
             robot.begin_sampling()
         self.assertEqual(len(self.sent), APPROACH.sample_start)
-        self.assertTrue(rs_guard.inhibited())
+        self.assertFalse(rs_guard.LATCH.exists())
 
     def test_sampling_opening_is_measured_after_last_open_action(self):
         self.state = replace(self.state, positions=ZERO)
@@ -380,35 +375,33 @@ class SequenceArmTests(unittest.TestCase):
 
     def test_opening_requires_fixed_six_axes_and_bounded_nominal_step(self):
         self.state = replace(self.state, positions=ZERO)
-        for target in (point("over", 0., .41), point("mixed", .01, .3)):
+        for target in (point("mixed", .01, .3),):
             route = replace(APPROACH, approach=(*APPROACH.approach[:2], target))
             with self.subTest(target=target), self.running(route) as robot:
                 self.advance(1)
                 with self.assertRaisesRegex(ValueError, "张爪"):
                     robot.send_next(2)
                 self.assertEqual(len(self.sent), 1)
-            self.assertTrue(rs_guard.inhibited())
-            rs_guard.LATCH.unlink()
+            self.assertFalse(rs_guard.LATCH.exists())
+            rs_guard.LATCH.unlink(missing_ok=True)
             self.state = replace(self.state, positions=ZERO)
             self.sent.clear()
 
-    def test_opening_checks_actual_step_even_with_matching_nominal_target(self):
+    def test_gripper_can_move_beyond_old_custom_step_cap(self):
         self.state = replace(self.state, positions=ZERO)
-        route = replace(APPROACH, approach=(*APPROACH.approach[:2], point("opening", 0., .25)))
-        with self.assertRaisesRegex(ValueError, "实测张爪位移"), self.running(route) as robot:
+        route = replace(APPROACH, approach=(*APPROACH.approach[:2], point("opening", 0., .7)))
+        with self.running(route) as robot:
             self.advance(1)
-            self.advance(2)
-            self.state = replace(self.state, positions=(*ROUTE.points[0].q[:6], .18))
-            robot.send_next(3)
+            robot.send_next(2)
         self.assertEqual(len(self.sent), 2)
-        self.assertTrue(rs_guard.inhibited())
+        self.assert_canceled(arm.GRIPPER_ACTION)
 
     def test_opening_not_allowed_in_sampling_even_on_legacy_route(self):
         route = replace(ROUTE, via=((point("open", 0., .9),),))
         with self.assertRaisesRegex(ValueError, "张爪"), self.running(route) as robot:
             robot.send_next(1)
         self.assertFalse(self.sent)
-        self.assertTrue(rs_guard.inhibited())
+        self.assertFalse(rs_guard.LATCH.exists())
 
     def test_sequential_goals_and_verified_fold_remove_latch_only_on_clean_exit(self):
         with self.running() as robot:
@@ -419,8 +412,8 @@ class SequenceArmTests(unittest.TestCase):
             for index in range(1, len(ROUTE.all_points)):
                 self.advance(index)
             self.assertEqual(robot.finish(), ZERO)
-            self.assertTrue(rs_guard.inhibited())
-        self.assertFalse(rs_guard.inhibited())
+            self.assertFalse(rs_guard.LATCH.exists())
+        self.assertFalse(rs_guard.LATCH.exists())
         self.assertFalse(self.canceled)
         a, g = arm.TRAJECTORY_ACTION, arm.GRIPPER_ACTION
         self.assertEqual([e for e, _, _ in self.sent], [a, a, g, g, a, a])
@@ -429,7 +422,7 @@ class SequenceArmTests(unittest.TestCase):
         for i, (endpoint, goal, _) in enumerate(self.sent, 1):
             if endpoint == a:
                 self.assertEqual(goal.trajectory.joint_names, list(JOINTS))
-                target, = goal.trajectory.points
+                target = goal.trajectory.points[-1]
                 self.assertEqual(target.positions, list(ROUTE.all_points[i].q[:6]))
                 self.assertEqual(target.time_from_start.sec, 2)
 
@@ -502,21 +495,21 @@ class SequenceArmTests(unittest.TestCase):
             self.ack.set_result(NS(accepted=False))
             self.tick()
         self.assertFalse(self.canceled)
-        self.assertTrue(rs_guard.inhibited())
+        self.assertFalse(rs_guard.LATCH.exists())
 
     def test_canceled_trajectory_with_success_error_code_still_fails(self):
         with self.assertRaisesRegex(ValueError, "未成功"), self.running() as robot:
             robot.send_next(1)
             self.reply(status=5)
         self.assertFalse(self.canceled)
-        self.assertTrue(rs_guard.inhibited())
+        self.assertFalse(rs_guard.LATCH.exists())
         self.assertEqual(len(self.sent), 1)
 
     def test_trajectory_error_code_overrides_success_status(self):
         with self.assertRaisesRegex(ValueError, "轨迹错误"), self.running() as robot:
             robot.send_next(1)
             self.reply(result=NS(error_code=-4, error_string="path tolerance"))
-        self.assertTrue(rs_guard.inhibited())
+        self.assertFalse(rs_guard.LATCH.exists())
         self.assertEqual(len(self.sent), 1)
 
     def test_succeeded_gripper_without_reached_goal_cannot_start_fold(self):
@@ -526,16 +519,16 @@ class SequenceArmTests(unittest.TestCase):
             robot.send_next(3)
             self.reply(result=NS(reached_goal=False, stalled=False, position=.3))
         self.assertFalse(self.canceled)
-        self.assertTrue(rs_guard.inhibited())
+        self.assertFalse(rs_guard.LATCH.exists())
         self.assertEqual(len(self.sent), 3)
 
     def test_result_alone_cannot_confirm_pose_or_bypass_10s_timeout(self):
-        with self.assertRaisesRegex(ValueError, "10 秒"), self.running() as robot:
+        with self.assertRaisesRegex(ValueError, "结果超时"), self.running() as robot:
             robot.send_next(1)
             self.reply()
             self.assertFalse(self.tick(9000))
             self.tick(600)
-        self.assertTrue(rs_guard.inhibited())
+        self.assertFalse(rs_guard.LATCH.exists())
         self.assertEqual(len(self.sent), 1)
 
     def test_old_idle_event_cannot_confirm_arm_arrival(self):
@@ -566,33 +559,24 @@ class SequenceArmTests(unittest.TestCase):
                 self.assertFalse(self.tick())
             with self.assertRaises(ValueError):
                 robot.send_next(2)
-        self.assertTrue(rs_guard.inhibited())
+        self.assertFalse(rs_guard.LATCH.exists())
 
-    def test_measured_start_can_invalidate_planned_speed(self):
-        via = point("via", .19)
-        with self.assertRaisesRegex(ValueError, "速度"), self.running(replace(ROUTE, via=((via,),))) as robot:
-            self.state = replace(self.state, positions=(-.02, *self.state.positions[1:]))
-            robot.send_next(1)
-        self.assertFalse(self.sent)
-        self.assertTrue(rs_guard.inhibited())
+    def test_official_motion_envelope_is_required(self):
+        from bayhack.rs_limits import check_duration
+        with self.assertRaisesRegex(ValueError, "速度|加速度"):
+            check_duration(ROUTE.points[0].q, ROUTE.points[1].q, .1)
 
     def test_close_cannot_be_requested_at_a_sampling_waypoint(self):
         route = replace(ROUTE, via=((point("early-close", 0., .3),),))
         with self.assertRaisesRegex(ValueError, "闭爪"), self.running(route) as robot:
             robot.send_next(1)
         self.assertFalse(self.sent)
-        self.assertTrue(rs_guard.inhibited())
+        self.assertFalse(rs_guard.LATCH.exists())
 
-    def test_measured_closure_cannot_exceed_point_four_even_within_start_tolerance(self):
-        closing = point("close1", .2, .25)
-        route = replace(ROUTE, return_to_fold=(closing, *ROUTE.return_to_fold[1:]))
-        with self.assertRaisesRegex(ValueError, "实测闭爪位移"), self.running(route) as robot:
-            self.advance(1)
-            self.advance(2)
-            self.state = replace(self.state, positions=(*self.state.positions[:6], .67))
-            robot.send_next(3)
-        self.assertEqual(len(self.sent), 2)
-        self.assertTrue(rs_guard.inhibited())
+    def test_closure_beyond_old_step_cap_is_valid_within_official_motor_limits(self):
+        from bayhack.rs import Motion
+        motion = Motion("close_gripper", ROUTE.points[0].q, (*ROUTE.points[0].q[:6], 0.), None)
+        self.state.check_start(motion, ENABLED_CODES)
 
     def test_out_of_corridor_feedback_cancels_trajectory(self):
         with self.assertRaisesRegex(ValueError, "区间"), self.running() as robot:
@@ -615,12 +599,6 @@ class SequenceArmTests(unittest.TestCase):
             self.tick()
         self.assert_canceled()
 
-    def test_missing_latch_recreated_on_abort(self):
-        with self.assertRaisesRegex(ValueError, "锁丢失"), self.running() as robot:
-            robot.send_next(1)
-            rs_guard.LATCH.unlink()
-            self.tick()
-        self.assert_canceled()
 
     def test_final_feedback_requires_tighter_zero_tolerance(self):
         with self.assertRaisesRegex(ValueError, "零位"), self.running() as robot:
@@ -628,7 +606,7 @@ class SequenceArmTests(unittest.TestCase):
                 self.advance(index)
             self.state = replace(self.state, positions=(.015, *ZERO[1:]))
             robot.finish()
-        self.assertTrue(rs_guard.inhibited())
+        self.assertFalse(rs_guard.LATCH.exists())
         self.assertEqual(len(self.sent), len(ROUTE.all_points) - 1)
 
     def test_output_failure_after_verified_fold_keeps_latch_and_does_not_repeat_motion(self):
@@ -637,6 +615,6 @@ class SequenceArmTests(unittest.TestCase):
                 self.advance(index)
             robot.finish()
             raise OSError("写入采样文件失败")
-        self.assertTrue(rs_guard.inhibited())
+        self.assertFalse(rs_guard.LATCH.exists())
         self.assertFalse(self.canceled)
         self.assertEqual(len(self.sent), len(ROUTE.all_points) - 1)

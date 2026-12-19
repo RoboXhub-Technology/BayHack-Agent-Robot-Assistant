@@ -77,7 +77,7 @@ class HealthReportTests(unittest.TestCase):
         page = render_report(self.report)
         for label in ("原始峰速", "滤波后峰速", "编码器峰速", "位置极差", "原始转矩极差", "滤波转矩极差", "判定依据",
                       "微动不代表安全", "位置差和实际采样间隔",
-                      "静止分析不授权运动，也不会解除动作锁"):
+                      "静止分析不发送运动指令"):
             self.assertIn(label, page)
 
     @unittest.skipUnless(shutil.which("node"), "optional Node.js tests")

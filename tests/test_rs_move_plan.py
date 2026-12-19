@@ -70,8 +70,8 @@ class MovePlanTests(unittest.TestCase):
 
     def test_segment_limits_apply_before_geometry(self):
         with patch("bayhack.rs_move_plan.frames") as sampled:
-            for delta, seconds in ((0, 4), (.025, 4), (.301, 5), (.21, 2), (.12, 1),
-                                   (.12, 31), (.12, True), (.12, 3.5), (.12, None)):
+            for delta, seconds in ((0, 4), (.025, 4), (.8, 1), (.3, 1), (.12, 0),
+                                   (.12, -1), (.12, True), (.12, float("nan")), (.12, None)):
                 with self.subTest(delta=delta, seconds=seconds), self.assertRaises(ValueError):
                     plan_move(START, (*WRIST[:5], delta), seconds)
             sampled.assert_not_called()

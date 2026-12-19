@@ -3,7 +3,7 @@ from contextlib import nullcontext
 import re
 
 from .rs import ENABLED_CODES as RUN_CODES
-from .rs import LIMITS, MOTORS, Motion, check_gripper_feedback, confirm, operator_lock, pose, require
+from .rs import LIMITS, MOTORS, Motion, check_gripper_feedback, operator_lock, pose, require
 from .rs_ros import Driver
 
 def plan_demo(name, positions):
@@ -32,9 +32,6 @@ def plan_demo(name, positions):
 def run_demo(name, channel, *, execute=False):
     require(re.fullmatch(r"can[0-9]+", channel), "请用 --channel 指定 SocketCAN 名称")
     with operator_lock() if execute else nullcontext():
-        if execute:
-            from .rs_guard import require_unlocked
-            require_unlocked()
         with Driver() as driver:
             actual_channel = driver.identity()
             require(actual_channel == channel,
@@ -52,8 +49,7 @@ def run_demo(name, channel, *, execute=False):
                     "codes": state.codes, "stationary_now": state.settled(state.positions),
                     "velocities_rad_s": state.velocities, **motion.summary()}
 
-        confirm(motion, channel)
-        # Collect fresh samples after the operator has had time to confirm.
+        # Re-read the current start before dispatching.
         with Driver() as driver:
             result = driver.execute(channel, RUN_CODES, motion, verify_motion=True)
         return {"demo": name, "mode": "executed", "channel": channel, **result}

@@ -112,7 +112,7 @@ def capture_session(path, base_frame, tool_frame, *, ip=None, serial=None, gravi
         if quick:
             print(f"{notice}依次点两个指尖。前 {MIN_FIT} 个姿态拟合，后 {MIN_VALIDATION} 个独立验证。"
                   "请覆盖不同深度、高度和末端朝向。自动分组，T/V 无效，R 重选。"
-                  "采满后自动结束监测并求解。Q 或 Esc 提前中止会保留动作锁。", flush=True)
+                  "采满后自动结束监测并求解。Q 或 Esc 提前中止会保留已采样数据。", flush=True)
         else:
             print(notice + "依次点两个指尖，T 拟合，V 验证，R 重选，Q 退出。", flush=True)
         if monitor:
@@ -188,10 +188,10 @@ def capture_session(path, base_frame, tool_frame, *, ip=None, serial=None, gravi
                 cv2.imshow(WINDOW, view)
             key = cv2.waitKey(1) & 0xFF
             if quick:
-                # Abort inside monitored_capture so its abnormal-exit latch is retained.
+                # Abort before solving; preserve the samples already written.
                 if _quick_abort(key, last_frame_time is not None):
                     raise ValueError(f"快速采样中止，已保存 {len(data['samples'])}/{QUICK_TOTAL}，"
-                                     f"未求解，保留动作锁。样本见 {path}")
+                                     f"未求解。样本见 {path}")
                 if len(data["samples"]) == QUICK_TOTAL:
                     break
             if key in (27, ord("q")):
