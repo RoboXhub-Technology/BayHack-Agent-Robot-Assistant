@@ -1,8 +1,10 @@
 """Passive RS supervision. A trip inhibits BayHack, never commands a motor."""
 from collections import deque
 from datetime import datetime, timezone
+from itertools import islice
 import json
 import math
+import os
 from pathlib import Path
 import sys
 import threading
@@ -27,11 +29,13 @@ EVIDENCE_DIR = Path.home() / ".local/state/bayhack/motor-health"
 class Recorder:
     """One run, one immutable first fault. Only the live reader can gate actions."""
 
-    def __init__(self, channel, start, *, synthetic=False):
+    def __init__(self, channel, start, *, synthetic=False, strict_reversals=False):
         self.channel = channel
         self.start = start
         self.started_utc = datetime.now(timezone.utc).isoformat()
         self.synthetic = synthetic
+        self.strict_reversals = strict_reversals
+        self.reversal_warnings = set()
         self.axes = [MotorStats(name) for name in MOTORS]
         self.first = [None] * 7
         self.fault = None
@@ -88,7 +92,7 @@ class Recorder:
             if sample.at-self.start > STARTUP_S:
                 self.trip(now, f"{name} 首帧超时")
             self.first[i] = sample.at
-        axis.update(sample)
+        closed_suspect = axis.update(sample)
         self.traces[i].append(sample)
         if sample.faults:
             self.trip(now, f"{name} 电机故障位 {', '.join(sample.faults)}，{sample.temperature:.1f} °C")
@@ -98,12 +102,37 @@ class Recorder:
             self.trip(now, f"{name} 温度 {sample.temperature:.1f} °C，请核实室内工位的温度反馈")
         elif sample.temperature >= STOP_C:
             self.trip(now, f"{name} 温度 {sample.temperature:.1f} °C，已达到项目阻断条件（≥ {STOP_C:g} °C）")
-        elif self.fault is None and axis.consecutive_vibration >= MIN_CONSECUTIVE:
-            self._trigger = name, tuple(self.traces[i])
-            w = axis.windows(self.start)[-1]
-            self.trip(now, f"{name} 连续两个低位移窗口速度频繁换向。末窗 {w['samples']} 帧，"
-                      f"超限 {w['fast_fraction']:.1%}，换向 {w['reversals']} 次，"
-                      f"位置极差 {w['span_rad']:.6f} rad。请核查振动和速度反馈")
+        elif self.fault is None and closed_suspect and axis.consecutive_vibration >= MIN_CONSECUTIVE:
+            self._check_reversals(i, now)
+
+    def _check_reversals(self, i, now):
+        # A sign count alone is not a measurement of travel. Check both raw
+        # windows AND their boundary, exactly once per closing CAN frame.
+        axis = self.axes[i]
+        first, last = axis.windows(self.start)[-2:]
+        reason = "已启用原始换向计数单独阻断"
+        if not self.strict_reversals:
+            count = first["samples"] + last["samples"]
+            frames = self.traces[i]
+            reason = "两窗原频记录不完整"
+            if len(frames) >= count:
+                rows = [(f.at, f.position, f.velocity, f.torque)
+                        for f in islice(frames, len(frames)-count, None)]
+                split = first["samples"]
+                for label, chunk in (("前窗", rows[:split]), ("末窗", rows[split:]), ("两窗合并", rows)):
+                    result = analyze_window(chunk, axis.name)
+                    if result["status"] not in ("stable", "micro_motion"):
+                        reason = f"{label}联合检查未通过，{result['reason']}"
+                        break
+                else:
+                    # This only suppresses a counter-only persistent trip.
+                    # A warning NEVER counts as a successful hold check.
+                    self.reversal_warnings.add(axis.name)
+                    return
+        self._trigger = axis.name, tuple(self.traces[i])
+        self.trip(now, f"{axis.name} 连续两个低位移窗口速度频繁换向。末窗 {last['samples']} 帧，"
+                  f"超限 {last['fast_fraction']:.1%}，换向 {last['reversals']} 次，"
+                  f"位置极差 {last['span_rad']:.6f} rad。{reason}")
 
     def tick(self, now):
         now_ns = round(now * _NS)
@@ -154,7 +183,8 @@ class Recorder:
                 "started_utc": self.started_utc, "duration_s": round(now-self.start, 6),
                 "synthetic": self.synthetic, "motion_authorized": False, "stop_c": STOP_C,
                 "fault": self.fault, "motors": [a.summary() for a in self.axes],
-                "window_criteria": window_criteria(),
+                "window_criteria": window_criteria(), "strict_reversals": self.strict_reversals,
+                "reversal_warnings": sorted(self.reversal_warnings),
                 "windows": windows, "motor_traces": traces, "last_hold": self.last_hold,
                 "reversal_trace": self._trace(*self._trigger) if self._trigger else None,
                 "series": list(self.series)}
@@ -190,7 +220,9 @@ class HealthGuard:
         self.recorder = None
 
     def start(self):
-        self.recorder = Recorder(self.channel, time.monotonic())
+        strict = os.getenv("BAYHACK_RS_STRICT_REVERSALS", "0")
+        require(strict in ("0", "1"), "BAYHACK_RS_STRICT_REVERSALS 只接受 0 或 1")
+        self.recorder = Recorder(self.channel, time.monotonic(), strict_reversals=strict == "1")
         self._worker.start()
 
     def _announce(self):
@@ -319,6 +351,10 @@ class HealthGuard:
                     break
                 self._lock.wait(remaining)
             self.check()
+            review_hold = bool(self.recorder.reversal_warnings)
+        if review_hold:
+            # Applies to all senders, including the demo and sequence ports.
+            self.check_hold()
 
     def snapshot(self):
         with self._lock:
@@ -353,7 +389,10 @@ class HealthGuard:
             if not r.fault:
                 raise
             raise ValueError(f"电机监测中止，{r.fault['reason']}。{lock_status}。报告分析失败，{exc}") from exc
-        if r.fault or self._unconfirmed or out is not None:
+        if r.reversal_warnings:
+            print(f"{'、'.join(sorted(r.reversal_warnings))} 原始速度频繁换向，已记录。"
+                  "计数本身不锁定，仍须通过独立静止检查。", file=sys.stderr, flush=True)
+        if r.fault or self._unconfirmed or r.reversal_warnings or out is not None:
             path = out or new_directory()
             try:
                 save_report(report, path)

@@ -2,7 +2,31 @@
 
 体验者在隔离区外朝相机挥手，机械臂用一次腕轴转动回应。操作员在本机终端确认起止角度。图像只决定是否触发这次动作。整个过程无需手眼标定、桌面测量、回零或 24 点轨迹。
 
-## Jetson 上怎么用
+## 先回零再挥手
+
+适用于已检修验收的空载工位。确认独立防坠、急停和人员隔离联锁有效，闭爪区域、整段回位路径和 J6 的扫掠区无人且无障碍。把 Orbbec 对准隔离区外的互动位置。两个终端均在仓库根目录运行，脚本加载 ROS Humble 和 `~/rebotarm_ros2/install`，默认 ROS 域 42、仅本机。终端 B 使用已安装的手部环境。
+
+**终端 A 仅在官方控制器尚未运行且 PCAN 已就绪时启动一次。**
+
+```bash
+bash scripts/rs_start.sh controller
+```
+
+按提示确认 `ENABLE-` 码，等待 `reBotArmController started`。启动只使能并保持当前姿态，保留已有动作锁。**保持 A 运行。** [官方驱动的正常退出](https://github.com/Seeed-Projects/reBotArmController_ROS2/blob/4a2b31b569d7856ea310b90f24f7de82374dbc75/src/rebotarmcontroller/rebotarmcontroller/hardware_manager.py#L207-L224)可能触发闭爪、回零和默认失能。不要用 Ctrl+C 代替回零或急停。
+
+**终端 B 在 Jetson 桌面运行一次。**
+
+```bash
+bash scripts/rs_start.sh interact
+```
+
+1. 只有已有锁时才提示 `CHECK-`。须在排障、检修和复验后由现场人员手输确认，七路健康复检通过才解锁。无需另跑 `unlock`。
+2. 回位预检通过后核对姿态，手输 `HOME-` 码。程序复检后只请求一次官方 `safe_home`。该服务会先闭爪再让六轴回零，退出 B 不能取消已提交的回零。
+3. 看到第 3 步代表控制器已返回新的 IDLE，七路使能、控制循环、六轴零位、夹爪开度和静止均通过复核。程序只在这之后打开相机，重新检查保持状态。核对腕轴动作并手输 `RS-` 码，从左到右挥手一次。操作流程和窗口提示见下文。
+
+每个确认码仅用于本次对应步骤。退出 B 不会给 A 发送退出、失能或再次回零指令。任一步未通过就结束本次流程，按工位流程处理，不能据此推断驱动已停机。软件在各步骤复检使能，不能保证硬件不会失能。
+
+## 直接从当前位置挥手
 
 1. 固定 Femto Mega 或 Gemini 336L，镜头对准机械臂工作区**以外**的互动位置。体验者和操作员都应在扫掠区、夹爪及可能的坠落范围之外。退出占用相机的 `stage` 或采样客户端。不要退出官方控制器来释放相机。
 2. 在 Jetson 桌面终端进入 `~/ws/BayHack-Agent-Robot-Assistant`。首次使用手部环境时按[安装说明](hand-interaction.md#1-jetson-环境)准备。可选运行 `bash scripts/rs_wave.sh` 练习一次手势，窗口标记为 **PREVIEW**，不需要控制器，也不改变动作锁。
@@ -14,7 +38,7 @@
 bash scripts/rs_wave.sh unlock
 ```
 
-复检和腕轴动作前后都要通过七路速度、编码器位置和转矩的[联合判定](rs-motor-health.md#用已有记录复核静止判定)。若出现换向告警，可以在停机时用 `python3 -m bayhack.rs_health review 报告目录/health.json` 查看每个窗口的原始值和滤波结果。单次微动提示会中止本次操作。连续换向保护、故障锁和 ROS 速度检查仍独立生效。
+复检和腕轴动作前后都要通过七路速度、编码器位置和转矩的[联合判定](rs-motor-health.md#用已有记录复核静止判定)。若出现换向告警，可以在停机时用 `python3 -m bayhack.rs_health review 报告目录/health.json` 查看每个窗口的原始值和滤波结果。原始换向计数默认只触发联合检查。静止复核未通过仍会中止本次操作。故障锁和 ROS 速度检查独立生效。
 
 **确认已解锁再单独运行真机入口。**
 

@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Two foreground sessions. Ending the interaction must never stop the driver.
+set -eo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+
+if (( $# > 1 )); then
+    echo "每次只接受 controller 或 interact。" >&2
+    exit 2
+fi
+case "${1:-}" in
+    ""|-h|--help)
+        echo "终端 A  bash scripts/rs_start.sh controller    确认后启动官方 RS 控制器并使能 can2"
+        echo "终端 B  bash scripts/rs_start.sh interact      控制器就绪后复检、确认回零和挥手互动"
+        echo "已有控制器时不要重复启动。退出终端 A 可能触发闭爪、回零及默认失能。"
+        exit 0 ;;
+    controller|interact) ;;
+    *) echo "请用 bash scripts/rs_start.sh --help 查看用法。" >&2; exit 2 ;;
+esac
+readonly rs_start_action=$1
+source /opt/ros/humble/setup.bash
+source "$HOME/rebotarm_ros2/install/setup.bash"
+set -eo pipefail
+export ROS_LOCALHOST_ONLY="${ROS_LOCALHOST_ONLY:-1}" ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-42}"
+echo "can2  ROS_DOMAIN_ID=$ROS_DOMAIN_ID  ROS_LOCALHOST_ONLY=$ROS_LOCALHOST_ONLY"
+
+if [[ $rs_start_action == interact ]]; then
+    python=.runtime/hand-venv/bin/python
+    if [[ ! -x "$python" ]]; then
+        echo "手部环境缺失。请先运行 bash scripts/jetson.sh hand-setup" >&2
+        exit 1
+    fi
+    exec "$python" -m bayhack.rs_start --channel can2
+fi
+
+# Reserve the controller slot across exec without blocking BayHack clients.
+exec 9<scripts/rs_start.sh
+flock -n 9 || { echo "未取得控制器启动锁，请勿重复启动。" >&2; exit 1; }
+/usr/bin/python3 -m bayhack.rs_start --channel can2 --check-controller-start
+echo "保持本终端运行。见到 reBotArmController started 后在终端 B 运行 bash scripts/rs_start.sh interact"
+exec ros2 launch rebotarm_bringup bringup.launch.py model:=rs channel:=can2

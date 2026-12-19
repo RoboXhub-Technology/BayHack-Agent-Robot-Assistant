@@ -200,18 +200,23 @@ def lock_motion():
 
 def unlock_motion(channel):
     with operator_lock():
-        require(inhibited(), "当前没有 BayHack 动作锁")
-        require(sys.stdin.isatty() and sys.stderr.isatty(), "复检需要现场交互终端")
-        token = f"CHECK-{secrets.token_hex(3)}"
-        print(f"仅在检修完成、防坠和人员防护均已验收后解锁 {channel}。"
-              f"解锁本身不发送运动指令。15 秒内手输 {token} 确认。", file=sys.stderr, flush=True)
-        started = time.monotonic()
-        require(input() == token and time.monotonic() - started <= 15, "未确认现场复检")
-        with Driver() as driver:
-            check_channel(driver, channel)
-            driver.start_health(channel)
-            stationary(driver)
-            driver.check_sources()
-            driver.check_hold()
-        LATCH.unlink()
+        return unlock_in_session(channel)
+
+
+def unlock_in_session(channel):
+    """Caller holds operator_lock. A previous fault always needs a separate CHECK."""
+    require(inhibited(), "当前没有 BayHack 动作锁")
+    require(sys.stdin.isatty() and sys.stderr.isatty(), "复检需要现场交互终端")
+    token = f"CHECK-{secrets.token_hex(3)}"
+    print(f"仅在检修完成、防坠和人员防护均已验收后解锁 {channel}。"
+          f"解锁本身不发送运动指令。15 秒内手输 {token} 确认。", file=sys.stderr, flush=True)
+    started = time.monotonic()
+    require(input() == token and time.monotonic() - started <= 15, "未确认现场复检")
+    with Driver() as driver:
+        check_channel(driver, channel)
+        driver.start_health(channel)
+        stationary(driver)
+        driver.check_sources()
+        driver.check_hold()
+    LATCH.unlink()
     return {"inhibited": False, "channel": channel, "movement_requested": False}

@@ -161,14 +161,71 @@ class StillnessTests(unittest.TestCase):
             row = data["windows"][name][1]
             self.assertEqual(row["stillness"]["status"], "oscillation" if name == "joint1" else "stable")
 
-    def test_micro_motion_classification_does_not_clear_raw_reversal_protection(self):
+    def test_raw_sign_count_is_advisory_by_default_and_strict_is_opt_in(self):
         rng = Random(23)
-        r = Recorder("demo", 0., synthetic=True)
-        feed(r, [(i/400, 0., rng.gauss(0., .068), 0.) for i in range(802)])
+        rows = [(i/400, 0., rng.gauss(0., .068), 0.) for i in range(802)]
+        normal = Recorder("demo", 0., synthetic=True)
+        feed(normal, rows)
+        review = normal.report(2.003)
+        self.assertIsNone(review["fault"])
+        self.assertFalse(review["strict_reversals"])
+        self.assertEqual(review["reversal_warnings"], ["joint1"])
+        self.assertIsNone(review["reversal_trace"])
+        self.assertFalse(review["motion_authorized"])
+        r = Recorder("demo", 0., synthetic=True, strict_reversals=True)
+        feed(r, rows)
         report = r.report(2.003)
         self.assertIn("换向", report["fault"]["reason"])
         self.assertEqual([w["stillness"]["status"] for w in report["windows"]["joint1"]],
                          ["micro_motion", "micro_motion"])
+
+    def test_both_windows_and_boundary_are_checked_for_motion_and_load(self):
+        rng = Random(23)
+        samples = [(i/400, 0., rng.gauss(0., .068), 0.) for i in range(802)]
+        for label, fn in [
+                ("前窗", lambda t: float(t == .25)), ("末窗", lambda t: float(t == 1.25)),
+                ("两窗合并", lambda t: float(t > 1.))]:
+            r = Recorder("can2", 0.)
+            feed(r, [(t, q, v, fn(t)) for t, q, v, _ in samples])
+            self.assertIn(label+"联合检查未通过", r.fault["reason"])
+            self.assertIn("转矩", r.fault["reason"])
+        r = Recorder("can2", 0.)
+        feed(r, [(t, .003 if t > 1 else 0., v, tau) for t, q, v, tau in samples])
+        self.assertIn("两窗合并", r.fault["reason"])
+        self.assertIn("位置", r.fault["reason"])
+
+    def test_regular_speed_or_missing_analysis_data_are_never_just_warnings(self):
+        for period in (1, 2, 4):
+            r = Recorder("can2", 0.)
+            feed(r, [(i/400, 0., .08*(-1)**(i//period), 0.) for i in range(802)])
+            self.assertIn("换向", r.fault["reason"])
+            self.assertFalse(r.reversal_warnings)
+        r = Recorder("can2", 0.)
+        feed(r, [(i/20, 0., .08*(-1)**i, 0.) for i in range(42)])
+        self.assertIn("间隔", r.fault["reason"])
+
+    def test_later_fault_still_trips_after_advisory(self):
+        rng = Random(23)
+        r = Recorder("can2", 0.)
+        feed(r, [(i/400, 0., rng.gauss(0., .068), 0.) for i in range(802)])
+        self.assertIsNone(r.fault)
+        r.feed(Feedback(1, 2.005, 0., 0., 0., 60., 2, ()), 2.005)
+        self.assertIn("温度", r.fault["reason"])
+        self.assertIsNone(r.report(2.005)["reversal_trace"])
+
+    def test_live_policy_default_strict_and_invalid_values(self):
+        for value in (None, "0", "1", "maybe"):
+            env = {} if value is None else {"BAYHACK_RS_STRICT_REVERSALS": value}
+            with patch.dict("os.environ", env, clear=True):
+                g = HealthGuard("can2")
+                with patch.object(g._worker, "start") as start:
+                    if value == "maybe":
+                        with self.assertRaisesRegex(ValueError, "STRICT_REVERSALS"):
+                            g.start()
+                        start.assert_not_called()
+                    else:
+                        g.start()
+                        self.assertEqual(g.recorder.strict_reversals, value == "1")
 
 
 class HoldGuardTests(unittest.TestCase):
@@ -189,6 +246,28 @@ class HoldGuardTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "gripper"):
             self.guard.check_hold()
         self.assertFalse(self.recorder.ready())
+
+    def test_reversal_warning_never_substitutes_for_fresh_hold_before_dispatch(self):
+        self.recorder.reversal_warnings.add("joint3")
+        self.guard._through = 2.5
+        self.recorder.traces[2].clear()
+        with self.assertRaisesRegex(ValueError, "joint3"):
+            self.guard.before_send()
+
+    def test_scattered_early_speed_then_real_quiet_window_can_complete_warmup(self):
+        rng = Random(23)
+        recorder = self.guard.recorder = Recorder("can2", 0.)
+        for i in range(1001):
+            now = i/400
+            for axis in range(1, 8):
+                velocity = rng.gauss(0., .068) if axis == 3 and i < 802 else 0.
+                recorder.feed(Feedback(axis, now, 0., velocity, 0., 30., 2, ()), now)
+            recorder.tick(now)
+        self.assertEqual(recorder.reversal_warnings, {"joint3"})
+        self.assertTrue(self.guard.ready())
+        self.guard._through = now
+        self.guard.before_send()
+        self.assertEqual(recorder.last_hold["joint3"]["stillness"]["status"], "stable")
 
     def test_one_axis_torque_impulse_denies_hold_without_rewriting_history(self):
         feed(self.recorder, [(2.501, 0., 0., 1.)], 3)

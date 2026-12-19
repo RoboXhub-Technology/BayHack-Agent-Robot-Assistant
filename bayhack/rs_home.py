@@ -81,6 +81,7 @@ def preflight(driver, channel, *, reference=None, adapter=None):
     after = can_sample(channel)
     check_traffic(before, after)
     check_service(driver)
+    driver.check_hold()
     latest = driver.state()
     check_idle(latest, home=True)
     if not (latest.settled(settled.positions) and (reference is None or latest.settled(reference))):
@@ -114,6 +115,7 @@ def send_once(driver, client, channel, bus):
             last_check = time.monotonic()
 
     # Trigger is not a cancellable Action. A lost reply must never cause a retry.
+    driver.check_hold()
     driver.check_health()
     future = client.call_async(Trigger.Request())
     driver.wait(future.done, 22, "回位请求超时", monitor)
@@ -124,6 +126,7 @@ def send_once(driver, client, channel, bus):
     stationary(driver, home=True, at_zero=True)
     check_traffic(bus, can_sample(channel))
     check_service(driver)
+    driver.check_hold()
     final = driver.state()
     check_idle(final, home=True)
     require(final.settled((0.,) * 7) and all(abs(q) < .01 for q in final.positions[:6]),
@@ -133,24 +136,30 @@ def send_once(driver, client, channel, bus):
 
 def run_home(channel, *, execute=False):
     with operator_lock():
+        return home_in_session(channel, execute=execute)
+
+
+def home_in_session(channel, *, execute):
+    """Caller holds operator_lock across preflight, confirmation and verification."""
+    require_unlocked()
+    with Driver() as driver:
+        start, _, bus = preflight(driver, channel)
+    report = {"channel": channel, "service": HOME, "start_rad": start,
+              "target_rad": (0.,) * 7, "closes_gripper": True}
+    if not execute:
+        return {**report, "mode": "preview", "verified": False}
+    print("健康及回位预检通过。", flush=True)
+    confirm_home(start, channel)
+    require_unlocked()
+    with Driver() as driver:
+        _, client, bus = preflight(driver, channel, reference=start, adapter=bus[0])
         require_unlocked()
-        with Driver() as driver:
-            start, _, bus = preflight(driver, channel)
-        report = {"channel": channel, "service": HOME, "start_rad": start,
-                  "target_rad": (0.,) * 7, "closes_gripper": True}
-        if not execute:
-            return {**report, "mode": "preview", "verified": False}
-        confirm_home(start, channel)
-        require_unlocked()
-        with Driver() as driver:
-            _, client, bus = preflight(driver, channel, reference=start, adapter=bus[0])
-            require_unlocked()
-            latch(f"{channel} 官方回位结果未确认，请现场核查")
-            try:
-                final = send_once(driver, client, channel, bus)
-            except BaseException:
-                print("回位结果未确认，后续 BayHack 动作已锁定。控制器仍可能在运动。"
-                      "请按现场安全流程处理，勿重试。", file=sys.stderr, flush=True)
-                raise
-        LATCH.unlink()
-        return {**report, "mode": "executed", "verified": True, "final_rad": final}
+        require(latch(f"{channel} 官方回位结果未确认，请现场核查"), "已有动作锁")
+        try:
+            final = send_once(driver, client, channel, bus)
+        except BaseException:
+            print("回位结果未确认，后续 BayHack 动作已锁定。控制器仍可能在运动。"
+                  "请按现场安全流程处理，勿重试。", file=sys.stderr, flush=True)
+            raise
+    LATCH.unlink()
+    return {**report, "mode": "executed", "verified": True, "final_rad": final}

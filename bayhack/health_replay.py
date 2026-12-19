@@ -104,8 +104,9 @@ def reversal_window(report):
 
 def describe_trigger(data, window, result):
     name = data["reversal_trace"]["name"]
-    return (f"首次阻断为 {name} 的原始速度换向保护，窗口结束于 {window['end_s']:.6f} 秒。"
-            f"位置差分滤波峰速 {_metric(result['encoder_peak_rad_s'])} rad/s，{result['reason']}。")
+    kind = "原始速度换向保护" if data.get("strict_reversals", True) else "换向联合检查"
+    return (f"首次阻断为 {name} 的{kind}，窗口结束于 {window['end_s']:.6f} 秒。"
+            f"末窗位置差分滤波峰速 {_metric(result['encoder_peak_rad_s'])} rad/s，{result['reason']}。")
 
 
 def review(path: Path):
@@ -132,6 +133,8 @@ def review(path: Path):
     lines = [f"离线复核（{source}）。不授权运动，不改变动作锁。"]
     if data.get("fault") is not None:
         lines.append("原报告有告警。本次复核不能排除故障。")
+        if data.get("strict_reversals") is False and isinstance(data["fault"], dict):
+            lines.append(str(data["fault"].get("reason", "")))
     trigger = reversal_window(data)
     lines.append("超限正/负为原始速度超限的正负帧数。峰速按状态帧原始值/100 ms 均值/位置差分低通值显示。")
     lines.append("电机      时段(s)         帧数  超限正/负  换向  位置极差(rad)  峰速(rad/s)               转矩极差原始/滤后(N·m)  判断")

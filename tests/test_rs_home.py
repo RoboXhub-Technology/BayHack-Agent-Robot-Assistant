@@ -125,6 +125,22 @@ class HomeTests(unittest.TestCase):
         self.latch.assert_called()
         self.marker.unlink.assert_not_called()
 
+    def test_rejects_unconfirmed_can_hold_before_confirmation_and_before_dispatch(self):
+        for index in range(3):
+            with self.subTest(index=index):
+                self.driver.check_hold.side_effect = [None]*index+[ValueError("未确认静止")]
+                self.assert_blocked()
+                self.marker.unlink.assert_not_called()
+
+    def test_latch_race_cannot_send_or_delete_other_marker(self):
+        self.latch.return_value = False
+        self.assert_blocked()
+        self.marker.unlink.assert_not_called()
+
+    def test_post_home_joint_check_cannot_be_overridden_by_successful_service(self):
+        self.driver.check_hold.side_effect = [None, None, None, ValueError("转矩突变")]
+        self.assert_uncertain()
+
     def test_preview_lists_all_excess_speeds_even_with_stable_positions(self):
         self.feedback = replace(self.feedback, velocities=(.05, -.213629, .140387, -.05, 0., 0., -.051))
         with redirect_stderr(StringIO()) as notice:

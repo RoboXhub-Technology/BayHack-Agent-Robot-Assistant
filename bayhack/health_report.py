@@ -84,7 +84,7 @@ footer{margin-top:12px}footer p{margin:6px 0}
 </tr></thead><tbody id="stillWindows"></tbody>
 </table></div>
 <p class="muted">原始峰速取自状态帧。滤波后峰速取该速度的 100 毫秒滑动平均值的绝对峰值。编码器峰速由位置差和实际采样间隔估算，再经低通滤波后取绝对峰值。缺少记录时显示“—”。</p>
-<p class="muted">滤波转矩极差取 100 毫秒滑动平均值的最大值与最小值之差。微动不代表安全。即使综合判定为稳定，原始速度换向仍可触发阻断。</p>
+<p class="muted">滤波转矩极差取 100 毫秒滑动平均值的最大值与最小值之差。微动不代表安全。请区分原始换向统计与本次实际阻断原因。</p>
 </section>
 <div class="row"><h2 id="windowTitle"></h2><small id="windowNote"></small></div>
 <p class="muted" id="criteria"></p>
@@ -113,7 +113,7 @@ _SCRIPT = r"""
 "use strict";
 const $ = id => document.getElementById(id);
 const {motors, series, fault, stop_c, synthetic, channel, started_utc, duration_s,
-       windows, last_hold, reversal_trace, window_criteria:rules} = JSON.parse($("record").textContent);
+       windows, last_hold, reversal_trace, strict_reversals=true, window_criteria:rules} = JSON.parse($("record").textContent);
 const num = (v, digits=1) => Number.isFinite(v) ? v.toFixed(digits) : "—";
 const nameOf = m => m.name === "gripper" ? "夹爪" : m.name.replace("joint","J");
 const byTime = i => series[i].t;
@@ -207,7 +207,8 @@ function showWindows(axis){
         "每个窗口至少 "+rules.min_duration_s+" s。绝对速度 > "+rules.speed_abs_gt_rad_s+" rad/s 的帧计为超限。"+
         "位置极差 ≤ "+rules.span_limit_rad[axis.name]+" rad、超限占比 ≥ "+
         num(100*rules.fast_fraction_min,0)+"% 且超限帧换向 ≥ "+rules.reversals_min+
-        " 次，标为频繁换向。连续 "+rules.consecutive_min+" 个这样的窗口触发项目阻断。" : "";
+        " 次，标为频繁换向。连续 "+rules.consecutive_min+" 个这样的窗口"+
+        (strict_reversals ? "触发原始计数阻断。" : "触发位置、速度和转矩联合检查。") : "";
     for(const w of rows){
         const row=add($("windows"),"tr");
         add(row,"th",(w===trigger ? "首次阻断 " : "")+num(w.start_s,3)+" – "+num(w.end_s,3));

@@ -30,10 +30,10 @@ def _preview(camera):
     return {"mode": "preview", "wave": True, "movement_requested": False}
 
 
-def _reference(driver, channel):
+def _reference(driver, channel, *, from_home=False):
     guard.check_channel(driver, channel)
     driver.check_actions()
-    start = guard.stationary(driver)
+    start = guard.stationary(driver, home=from_home, at_zero=from_home)
     return plan_demo("wrist", start.positions)
 
 
@@ -47,14 +47,14 @@ def _prepare(driver, channel):
     return bus, port
 
 
-def _gesture(driver, channel, motion, camera, view, deadline, bus, port):
+def _gesture(driver, channel, motion, camera, view, deadline, bus, port, *, from_home=False):
     """The gesture controls timing only. The whole target was confirmed in the TTY."""
     # Window creation can stall the ROS thread on a cold desktop. Refresh all
     # seven axes, then recheck the confirmed pose before accepting a gesture.
     before = driver.feedback_stamps()
     driver.wait(lambda: all(b > a for a, b in zip(before, driver.feedback_stamps())),
                 1, "图窗打开后缺少七路新反馈")
-    guard.stationary(driver, reference=motion.start)
+    guard.stationary(driver, reference=motion.start, home=from_home, at_zero=from_home)
     driver.check_hold()
     last = driver.feedback_stamps()
     next_check = 0.
@@ -75,7 +75,9 @@ def _gesture(driver, channel, motion, camera, view, deadline, bus, port):
         state = driver.state()
         state.check(ENABLED_CODES, moving=moving)
         require(state.mode == "mit", "控制模式发生变化")
-        check_gripper_feedback(state.positions[6], (-.5, 5))
+        check_gripper_feedback(state.positions[6], (0, TOLERANCE[6]) if from_home else (-.5, 5))
+        if from_home and not moving:
+            require(all(abs(q) < .01 for q in state.positions[:6]), "等待手势期间已偏离回零位")
         stamps = driver.feedback_stamps()
         require(all(a >= b for a, b in zip(stamps, last)), "电机反馈时间戳倒退")
         last = stamps
@@ -88,7 +90,9 @@ def _gesture(driver, channel, motion, camera, view, deadline, bus, port):
 
     def verify_start():
         state = driver.state()
-        guard.check_idle(state)
+        guard.check_idle(state, home=from_home)
+        if from_home:
+            require(all(abs(q) < .01 for q in state.positions[:6]), "挥手发令前已偏离回零位")
         state.check_start(motion, ENABLED_CODES)
         require(abs(state.positions[5]-motion.end[5]) > TOLERANCE[5], "腕轴已在目标范围内")
 
@@ -145,9 +149,9 @@ def _gesture(driver, channel, motion, camera, view, deadline, bus, port):
         raise
 
 
-def _execute(channel, camera):
+def _execute(channel, camera, *, from_home=False):
     with Driver() as driver:
-        motion = _reference(driver, channel)
+        motion = _reference(driver, channel, from_home=from_home)
     print("仅限已验收、空载、隔离的腕轴路径。确认后，单手依次命中两圈将触发一次动作。"
           "全程保持防坠、隔离联锁和急停可用。", flush=True)
     confirm(motion, channel)
@@ -157,24 +161,35 @@ def _execute(channel, camera):
     with Driver() as driver:
         bus, port = _prepare(driver, channel)
         with WaveView() as view:
-            final = _gesture(driver, channel, motion, camera, view, deadline, bus, port)
+            final = _gesture(driver, channel, motion, camera, view, deadline, bus, port, from_home=from_home)
     # A fault during health teardown must not be hidden by an Action success.
     guard.LATCH.unlink()
     return {"mode": "executed", "channel": channel, "wave": True, "verified": True,
             **motion.summary(), "final_rad": final}
 
 
+def check_terminal(execute):
+    if execute:
+        require(sys.stdin.isatty() and sys.stderr.isatty(), "真机须由操作员在本机终端确认")
+    if sys.platform == "linux":
+        require(os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY"), "请在 Jetson 桌面终端运行")
+
+
+def wave_in_session(channel, *, execute, serial=None, ip=None, from_home=False):
+    """Caller owns the operator lock for hardware sessions."""
+    if execute:
+        guard.require_unlocked()
+    check_terminal(execute)
+    print("真机模式，腕轴动作尚未授权。" if execute else "仅预览手势，不连接机械臂。", flush=True)
+    print("正在打开 Orbbec。单手从左圈到右圈，各停约半秒。Q 或 Esc 退出。", flush=True)
+    with wave_camera(MODEL, serial, ip) as camera:
+        return _execute(channel, camera, from_home=from_home) if execute else _preview(camera)
+
+
 def run(args):
     with operator_lock() if args.execute else nullcontext():
-        if args.execute:
-            guard.require_unlocked()
-            require(sys.stdin.isatty() and sys.stderr.isatty(), "真机须由操作员在本机终端确认")
-        if sys.platform == "linux":
-            require(os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY"), "请在 Jetson 桌面终端运行")
-        print("真机模式，尚未授权。" if args.execute else "仅预览手势，不连接机械臂。", flush=True)
-        print("正在打开 Orbbec。单手从左圈到右圈，各停约半秒。Q 或 Esc 退出。", flush=True)
-        with wave_camera(MODEL, args.orbbec_serial, args.orbbec_ip) as camera:
-            return _execute(args.channel, camera) if args.execute else _preview(camera)
+        return wave_in_session(args.channel, execute=args.execute,
+                               serial=args.orbbec_serial, ip=args.orbbec_ip)
 
 
 def main(argv=None):

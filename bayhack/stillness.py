@@ -1,7 +1,7 @@
 """Distinguish hold, drift, oscillation and load change on one CAN time series.
 
-The classification cannot authorize an action. Raw device faults, speed
-checks and the independent reversal interlock remain in effect.
+The classification cannot authorize an action. Raw device faults and
+the ROS speed checks are independent of this analysis.
 """
 from math import expm1, isfinite
 from statistics import median
@@ -131,7 +131,7 @@ def analyze_window(samples, name):
     wide = steps > 2
     sustained = filtered_peak > SETTLED_SPEED_RAD_S + 1e-12
     encoder_motion = encoder_peak > SETTLED_SPEED_RAD_S
-    regular = reversing and _regular(fast, flips)
+    regular = reversing and _ordered_bins(fast, flips)
     # A stationary encoder close to one bin edge can toggle randomly on
     # half the samples. Count alone says nothing about oscillation. Check
     # the order against the observed occupancy of those two adjacent bins.

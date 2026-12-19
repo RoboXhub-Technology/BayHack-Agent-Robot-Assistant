@@ -83,7 +83,7 @@ class MotorStats:
         torque_abs, speed = abs(torque), abs(v)
         self._peak_nm = max(self._peak_nm, torque_abs)
         self._peak_rad_s = max(self._peak_rad_s, speed)
-        self._update_window(now, q, v, speed, torque_abs, c)
+        return self._update_window(now, q, v, speed, torque_abs, c)
 
     def _update_window(self, now, q, v, speed, torque_abs, c):
         if self._window_ns is None:
@@ -129,6 +129,7 @@ class MotorStats:
             still=still, suspect=suspect, consecutive_vibration=self.consecutive_vibration,
         )))
         self._window_ns = None  # The closing frame belongs only to this window.
+        return suspect
 
     def windows(self, origin_s):
         """Return recent complete windows on the report's relative time axis."""
