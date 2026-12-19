@@ -15,7 +15,6 @@ from uuid import uuid4
 from .rehab_ws import serve
 
 
-TOKEN_ENV = "BAYHACK_ARM_WS_TOKEN"
 IDENTIFIER = re.compile(r"[A-Za-z0-9._:-]{1,128}")
 COMMAND_FIELDS = {
     "game.start": {"type", "request_id"},
@@ -235,14 +234,14 @@ def _worker(argv):
     return play(["--autonomous", "--channel", args.channel], report=report)
 
 
-async def _run_service(args, token):
+async def _run_service(args):
     loop = asyncio.get_running_loop()
     shutdown = asyncio.Event()
     shutdown_signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
     for signum in shutdown_signals:
         loop.add_signal_handler(signum, shutdown.set)
     supervisor = Supervisor(args.channel)
-    link = asyncio.create_task(serve(args.url, device_id=args.device_id, token=token, cafile=args.ca_file,
+    link = asyncio.create_task(serve(args.url, device_id=args.device_id, cafile=args.ca_file,
                                      on_message=supervisor.command, snapshot=supervisor.snapshot,
                                      outbound=supervisor.outbound))
     closing = asyncio.create_task(shutdown.wait())
@@ -271,7 +270,7 @@ def main(argv=None):
     if argv and argv[0] == "--worker":
         return _worker(argv[1:])
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--url", required=True, help="外部服务的 wss:// 地址")
+    parser.add_argument("--url", required=True, help="外部服务的 ws:// 或 wss:// 地址")
     parser.add_argument("--device-id", default="arm-01")
     parser.add_argument("--ca-file", help="验证外部服务证书的内部 CA")
     parser.add_argument("--channel", default="can2", help="官方控制器的 SocketCAN 通道")
@@ -283,11 +282,8 @@ def main(argv=None):
         parser.error("现场允许远程启动后，请加 --allow-remote")
     if not IDENTIFIER.fullmatch(args.device_id) or not re.fullmatch(r"can[0-9]+", args.channel):
         parser.error("设备编号或 CAN 通道格式无效")
-    token = os.environ.pop(TOKEN_ENV, "")
-    if not token:
-        parser.error(f"请通过环境变量 {TOKEN_ENV} 提供服务令牌")
     try:
-        asyncio.run(_run_service(args, token))
+        asyncio.run(_run_service(args))
     except (OSError, RuntimeError, ValueError) as exc:
         parser.exit(1, f"远程训练连接中止：{exc}\n")
     return 0

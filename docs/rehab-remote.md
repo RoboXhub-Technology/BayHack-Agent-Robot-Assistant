@@ -2,24 +2,21 @@
 
 外部 Agent 调用业务服务，由业务服务通过 WebSocket 发起或结束一轮自主康复训练。Jetson 主动连接服务，负责本地训练、检查运动条件和生成六轴目标。游戏退出后，Jetson 的通信进程继续在线，等待下一条命令。
 
-本功能在 `arm-ws-v1` 握手上扩展自主训练消息。对接方需要在自己的 `/ws/arm` 服务上实现下文的扩展消息和鉴权。基础版服务支持握手、心跳和 `state` 实测反馈。旧的 `scripts/rehab.sh --ws-url` 使用登记路线的 v0 协议。 [v0 联调指南](robot-arm-comm.md)
+本功能在 `arm-ws-v1` 握手上扩展自主训练消息。对接方需要在自己的 `/ws/arm` 服务上实现下文的扩展消息。基础版服务支持握手、心跳和 `state` 实测反馈。旧的 `scripts/rehab.sh --ws-url` 使用登记路线的 v0 协议。 [v0 联调指南](robot-arm-comm.md)
 
 ## Jetson 启动
 
 在有桌面会话的 Jetson 上，从仓库根目录运行。需要已配置的 ROS 2、Seeed 工作区和手部环境。第一次安装手部环境用 `bash scripts/jetson.sh hand-setup`，已安装但缺少 WebSocket 依赖时可在该环境补装 `websockets==15.0.1`。真机运行需符合 [自主康复训练的工位和初始姿态要求](rehab.md#自主康复训练)。
 
 ```bash
-read -rsp 'WebSocket token: ' BAYHACK_ARM_WS_TOKEN
-printf '\n'
-export BAYHACK_ARM_WS_TOKEN
-bash scripts/rehab_remote.sh --url wss://PC:8000/ws/arm --device-id arm-01 --allow-remote
+bash scripts/rehab_remote.sh --url ws://172.20.10.5:8000/ws/arm --device-id arm-01 --allow-remote
 ```
 
-把 `PC` 换成服务证书对应的主机名。现场操作员通过 `--allow-remote` 为本次进程允许远程启动。默认 CAN 通道为 `can2`，其他接口用 `--channel` 指定。局域网远端使用证书可验证的 `wss://`。服务证书由内部 CA 签发时加 `--ca-file PATH`。明文 `ws://` 只接受本机回环地址，可配合受信任的本地隧道使用。
+让 Jetson 和服务电脑加入同一热点。热点变化时，把 `172.20.10.5` 换成服务电脑当前的热点 IPv4。现场操作员通过 `--allow-remote` 为本次进程允许远程启动。默认 CAN 通道为 `can2`，其他接口用 `--channel` 指定。已有 TLS 服务也可以使用 `wss://`，服务证书由内部 CA 签发时加 `--ca-file PATH`。
 
 ## 服务端的报文流程
 
-每条消息是一帧 UTF-8 JSON 文本。服务在 HTTP 升级时检查 `Authorization: Bearer <token>`，验证通过后发送 `{"type":"welcome","protocol":"arm-ws-v1"}`。Jetson 发来识别为 B601-RS 的 `hello`，服务用 `{"type":"ack","for":"hello","protocol":"arm-ws-v1"}` 完成握手。每个设备的命令应发送到该设备当前的已鉴权连接。
+每条消息是一帧 UTF-8 JSON 文本。WebSocket 建立后，服务发送 `{"type":"welcome","protocol":"arm-ws-v1"}`。Jetson 发来包含 `device_id` 和 B601-RS 型号的 `hello`，服务用 `{"type":"ack","for":"hello","protocol":"arm-ws-v1"}` 完成握手。服务按 `device_id` 将命令发到该设备当前的连接。
 
 | 方向 | 消息 | 行为 |
 | --- | --- | --- |

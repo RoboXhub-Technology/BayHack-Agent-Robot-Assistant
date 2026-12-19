@@ -1,11 +1,8 @@
-"""Authenticated arm-ws-v1 transport for the Jetson rehab supervisor."""
+"""arm-ws-v1 transport for the Jetson rehab supervisor."""
 
 import asyncio
-import ipaddress
 import json
-import logging
 import math
-import re
 import ssl
 import sys
 import time
@@ -25,7 +22,7 @@ class HandshakeError(ConnectionError):
     """The peer did not complete the expected protocol handshake."""
 
 
-def _connection_options(url, token, cafile):
+def _connection_options(url, cafile):
     try:
         uri = urlsplit(url)
         valid = (uri.scheme in ("ws", "wss") and uri.hostname and uri.port != 0
@@ -34,26 +31,12 @@ def _connection_options(url, token, cafile):
     except (ValueError, TypeError, AttributeError):
         valid = False
     if not valid:
-        raise ValueError("请指定不含用户凭据的 WebSocket 地址")
-    if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", token):
-        raise ValueError("请在 BAYHACK_ARM_WS_TOKEN 中设置有效的 Bearer 令牌")
-    options = {"additional_headers": {"Authorization": f"Bearer {token}"}}
+        raise ValueError("请指定有效的 ws:// 或 wss:// 服务地址")
     if uri.scheme == "wss":
-        options["ssl"] = ssl.create_default_context(cafile=cafile)
-    else:
-        if cafile is not None:
-            raise ValueError("CA 证书仅用于 wss://")
-        if uri.hostname == "localhost":
-            # Keep the actual connection on loopback even if name resolution is changed.
-            options["host"] = "127.0.0.1"
-        else:
-            try:
-                loopback = ipaddress.ip_address(uri.hostname).is_loopback
-            except ValueError:
-                loopback = False
-            if not loopback:
-                raise ValueError("远程康复服务须使用 wss://。ws:// 仅支持本机回环地址")
-    return options
+        return {"ssl": ssl.create_default_context(cafile=cafile)}
+    if cafile is not None:
+        raise ValueError("CA 证书仅用于 wss://")
+    return {}
 
 
 def _finite_number(token):
@@ -165,7 +148,7 @@ async def _session(ws, device_id, on_message, snapshot, outbound):
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
-async def serve(url, *, device_id, token, cafile=None, on_message, snapshot, outbound):
+async def serve(url, *, device_id, cafile=None, on_message, snapshot, outbound):
     """Run the link until cancelled. The supervisor owns commands and state."""
     try:
         from websockets.asyncio.client import connect
@@ -175,17 +158,15 @@ async def serve(url, *, device_id, token, cafile=None, on_message, snapshot, out
 
     class DirectConnect(connect):
         def process_redirect(self, exc):
-            # Keep the Bearer token and command link on the configured endpoint.
+            # Keep the command link on the endpoint selected by the operator.
             return exc
 
-    options = _connection_options(url, token, cafile)
-    # Websockets can log the Authorization header at DEBUG level.
-    logger = logging.Logger(__name__, logging.INFO)
+    options = _connection_options(url, cafile)
     while True:
         try:
             async with DirectConnect(url, proxy=None, compression=None, max_size=8192, max_queue=8,
                                      open_timeout=5, close_timeout=1, ping_interval=_HEARTBEAT_SECONDS,
-                                     ping_timeout=10, logger=logger, **options) as ws:
+                                     ping_timeout=10, **options) as ws:
                 await _session(ws, device_id, on_message, snapshot, outbound)
         except HandshakeError as exc:
             print(f"康复 WebSocket 握手失败，{exc}。2 秒后重连。", file=sys.stderr, flush=True)
