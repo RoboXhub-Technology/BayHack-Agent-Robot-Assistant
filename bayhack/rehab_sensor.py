@@ -81,6 +81,12 @@ class Stream:
         self._person_tracking.set()
         self.error = None
         self.overflow = False
+        self._decoded_frames = 0
+        self._depth_frames = 0
+        self._empty_reads = 0
+        self._detections = 0
+        self._stale_results = 0
+        self._last_detection = None
 
     def person_tracking(self, enabled):
         """Enable pose inference only while the game needs person evidence."""
@@ -99,12 +105,29 @@ class Stream:
 
     def _capture(self, capture):
         frame = capture.read()
-        if frame is None:
-            return None
         # RgbdCamera owns the decoded image. Share it read-only with the GUI.
         with self.lock:
-            self._preview = frame
+            if frame is None:
+                self._empty_reads += 1
+            else:
+                self._decoded_frames += 1
+                self._depth_frames += frame.depth_m is not None
+                self._preview = frame
         return frame
+
+    def diagnostics(self):
+        """Describe capture and inference ages without clearing their state."""
+        with self.lock:
+            now = time.monotonic()
+            capture = (f"已解码 {self._decoded_frames} 帧，其中含对齐深度 {self._depth_frames} 帧，"
+                       f"空取帧 {self._empty_reads} 次")
+            if self._preview is not None:
+                capture += f"，最近图像距今 {now-self._preview.received_at:.2f} 秒"
+            detection = f"已完成识别 {self._detections} 帧，其中过期 {self._stale_results} 帧"
+            if self._last_detection is not None:
+                finished, seconds = self._last_detection
+                detection += f"，最近识别距今 {now-finished:.2f} 秒，耗时 {seconds*1000:.0f} 毫秒"
+            return f"{capture}。{detection}。"
 
     def read(self):
         with self.lock:
@@ -137,14 +160,7 @@ class Stream:
         with ExitStack() as detectors:
             detector = detectors.enter_context(vision.HandLandmarker.create_from_options(options))
             pose_detector = None
-            if pose_model is not None:
-                pose_options = vision.PoseLandmarkerOptions(
-                    base_options=BaseOptions(model_asset_path=str(pose_model), delegate=BaseOptions.Delegate.CPU),
-                    running_mode=vision.RunningMode.VIDEO, num_poses=2,
-                    min_pose_detection_confidence=_PERSON_CONFIDENCE,
-                    min_pose_presence_confidence=_PERSON_CONFIDENCE,
-                    min_tracking_confidence=_PERSON_CONFIDENCE)
-                pose_detector = detectors.enter_context(vision.PoseLandmarker.create_from_options(pose_options))
+            max_width = 640 if pose_model is not None else 800
             last = -1
             while not self.stop.is_set():
                 frame = frames.read()
@@ -154,18 +170,33 @@ class Stream:
                 if stamp <= last:
                     continue
                 last = stamp
+                started = time.monotonic()
                 bgr = frame.bgr
-                if bgr.shape[1] > 800:
-                    bgr = cv2.resize(bgr, (800, round(800*bgr.shape[0]/bgr.shape[1])),
+                if bgr.shape[1] > max_width:
+                    bgr = cv2.resize(bgr, (max_width, round(max_width*bgr.shape[0]/bgr.shape[1])),
                                      interpolation=cv2.INTER_AREA)
                 image = mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
                 hands = detector.detect_for_video(image, stamp).hand_landmarks
                 observation = tracker.observe(camera, frame, hands)
                 person_visible = False
-                if not hands and pose_detector is not None and self._person_tracking.is_set():
-                    poses = pose_detector.detect_for_video(image, stamp).pose_landmarks
-                    person_visible = self._person_tracking.is_set() and _person_visible(poses)
+                if not hands and pose_model is not None and self._person_tracking.is_set():
+                    if pose_detector is None:
+                        pose_options = vision.PoseLandmarkerOptions(
+                            base_options=BaseOptions(model_asset_path=str(pose_model), delegate=BaseOptions.Delegate.CPU),
+                            running_mode=vision.RunningMode.VIDEO, num_poses=2,
+                            min_pose_detection_confidence=_PERSON_CONFIDENCE,
+                            min_pose_presence_confidence=_PERSON_CONFIDENCE,
+                            min_tracking_confidence=_PERSON_CONFIDENCE)
+                        pose_detector = detectors.enter_context(vision.PoseLandmarker.create_from_options(pose_options))
+                    if self._person_tracking.is_set() and frame_fresh(frame, time.monotonic()):
+                        poses = pose_detector.detect_for_video(image, stamp).pose_landmarks
+                        person_visible = self._person_tracking.is_set() and _person_visible(poses)
+                finished = time.monotonic()
+                fresh = frame_fresh(frame, finished)
                 with self.lock:
+                    self._detections += 1
+                    self._stale_results += not fresh
+                    self._last_detection = finished, finished-started
                     self.overflow |= len(self.pending) == self.pending.maxlen
                     self.pending.append(Sample(frame, observation, len(hands), person_visible))
 
@@ -179,14 +210,19 @@ def gemini(model, serial, *, pose_model=None):
     # Keep unmatched color frames for 2-D scoring. Motion checks require
     # Sample.paired in addition to fresh observations and operator clearance.
     with capture_slot(), ExitStack() as camera_resources:
+        options = {}
         if pose_model is not None:
             camera_resources.callback(cv2.setNumThreads, cv2.getNumThreads())
             cv2.setNumThreads(1)
-        capture = camera_resources.enter_context(RgbdCamera(serial=serial, preview=True))
+            options["low_latency"] = True
+        capture = camera_resources.enter_context(RgbdCamera(serial=serial, preview=True, **options))
         actual = capture.profile["serial"]
         check_device(capture.device_name, actual, serial)
         print(f"腕部相机 {capture.device_name}，序列号 {actual}", flush=True)
         stream = Stream()
+        if pose_model is not None:
+            stream.person_tracking(False)
+            print(f"取流模式，彩色 {capture.profile['color']}，深度 {capture.profile['depth']}", flush=True)
         worker = Thread(target=stream.collect, args=(capture, model, pose_model), name="rehab-camera")
         worker.start()
         try:

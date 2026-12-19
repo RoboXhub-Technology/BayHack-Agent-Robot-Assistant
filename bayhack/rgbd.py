@@ -132,15 +132,16 @@ class LatestRgbdFrames:
 
 class RgbdCamera:
     """Require aligned depth by default. Only stage preview may use color alone."""
-    def __init__(self, *, ip=None, serial=None, preview=False, color_only=False):
-        if type(preview) is not bool or type(color_only) is not bool:
-            raise ValueError("preview 和 color_only 需为布尔值")
+    def __init__(self, *, ip=None, serial=None, preview=False, color_only=False, low_latency=False):
+        if any(type(option) is not bool for option in (preview, color_only, low_latency)):
+            raise ValueError("preview、color_only 和 low_latency 需为布尔值")
         if color_only and not preview:
             raise ValueError("仅预览模式可以单独开启彩色流")
         self.ip = ip
         self.serial = serial
         self.preview = preview
         self.color_only = color_only
+        self.low_latency = low_latency
         self.streaming = False
 
     def __enter__(self):
@@ -150,7 +151,7 @@ class RgbdCamera:
             if self.color_only:
                 color, depth = color_profiles(sdk, self.pipeline, info)[0], None
             else:
-                color, depth = rgbd_profiles(sdk, self.pipeline, info)
+                color, depth = rgbd_profiles(sdk, self.pipeline, info, low_latency=self.low_latency)
             self.camera = Camera.from_profile(color)
             self.device_name = info.get_name()
             self.profile = {"serial": info.get_serial_number(), "firmware": info.get_firmware_version(),
@@ -272,12 +273,36 @@ class RgbdCamera:
         return Frame(image, meters, stamp, received_at, host_epoch)
 
 
-def rgbd_profiles(sdk, pipeline, info):
+def _low_latency_pair(colors, depths):
+    """Prefer compact, matched native streams for the live rehab reader."""
+    def rank(pair):
+        color, depth = pair
+        cw, ch, fps, fmt = stream_info(color)
+        dw, dh, _, _ = stream_info(depth)
+        return (not (480 <= cw <= 848 and 270 <= ch <= 480),
+                fmt in VIDEO_CODECS,
+                fps > 30,
+                abs(fps - 30),
+                abs(cw - 640) + min(abs(ch - 400), abs(ch - 480)),
+                fmt != "MJPG",
+                dw > 848 or dh > 576,
+                abs(dw - 640) + min(abs(dh - 400), abs(dh - 480)))
+
+    matched = ((color, depth) for color in colors for depth in depths
+               if color.get_fps() >= 15 and color.get_fps() == depth.get_fps())
+    return min(matched, key=rank, default=None)
+
+
+def rgbd_profiles(sdk, pipeline, info, *, low_latency=False):
     colors = color_profiles(sdk, pipeline, info)
     depth_list = pipeline.get_stream_profile_list(sdk.OBSensorType.DEPTH_SENSOR)
     depths = list(video_profiles(depth_list, DEPTH_FORMATS))
     if not depths:
         raise ValueError("相机没有可用的 Y16 或 Z16 深度流")
+    if low_latency:
+        pair = _low_latency_pair(colors, depths)
+        if pair is not None:
+            return pair
     preferred_depth = stream_info(depths[0])
     for color in colors:
         if color.get_fps() < min(15, colors[0].get_fps()):

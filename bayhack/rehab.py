@@ -24,6 +24,7 @@ MODEL = Path(__file__).resolve().parents[1] / ".runtime/hand-models/hand_landmar
 CLEAR_S, GAP_S = .60, .18
 GAME_GAP_S = .30
 DISPLAY_GRACE_S = .45
+AUTONOMOUS_VISION_RECOVERY_S = 12.
 
 
 class Game:
@@ -36,6 +37,7 @@ class Game:
         self.plan = plan
         self.autonomous_channel = autonomous_channel
         self.awaiting_send = False
+        self.vision_waiting = False
         if autonomous_channel is not None:
             self.stream.person_tracking(False)
         self.name = (initial or plan.start) if plan else ""
@@ -140,6 +142,9 @@ class Game:
         if (self.last_received is not None and frame.received_at-self.last_received > GAP_S
                 and not self._keep_progress(frame.received_at)):
             self._invalid()
+        if self.vision_waiting:
+            self.vision_waiting = False
+            print("腕部视觉已恢复，从新帧重新确认训练条件。", flush=True)
         self.last_received, self.last_us = frame.received_at, frame.device_us
         self.sample = sample
         if self.live and sample.paired:
@@ -253,6 +258,30 @@ class Game:
         print(f"目标半径为画面短边的 {self.scoring.radius_percent:g}%，单手掌心{rule}。"
               "对准时可按 1 即时、2 轻松、3 标准。", flush=True)
 
+    def _check_vision_timeout(self, now):
+        if self.sample is None:
+            if now < self.opened + 20:
+                return
+            message = "等待 Gemini 336L 手部检测超时"
+        else:
+            silence = now - self.last_received
+            if silence < 2.:
+                return
+            message = "腕部相机连续两秒无新鲜检测结果"
+            if self.autonomous_channel is not None and self.phase != "moving":
+                # Waiting at the current pose is safe. Every stale frame has
+                # already reset the clearance, so recovery needs a new one.
+                if not self.vision_waiting:
+                    self.vision_waiting = True
+                    print(f"腕部视觉短时中断，保持当前位置等待新帧。{self.stream.diagnostics()}", flush=True)
+                if silence < AUTONOMOUS_VISION_RECOVERY_S:
+                    return
+                message = f"腕部相机连续 {AUTONOMOUS_VISION_RECOVERY_S:g} 秒无新鲜检测结果"
+        if self.autonomous_channel is not None:
+            message += f"。{self.stream.diagnostics()}"
+        # A raw preview never refreshes the live arm's inference watchdog.
+        require(not self.live and isinstance(self.stream.preview(), Frame), message)
+
     def poll(self):
         """Called during ROS waits as well as when holding. Never dispatch here."""
         self._commands()
@@ -264,13 +293,7 @@ class Game:
             self._observe(sample, now)
         if self.sample is not None and not self.sample.fresh(now) and not self._keep_progress(now):
             self._invalid()
-        # A raw preview never refreshes the live arm's inference watchdog.
-        timeout = self.opened + 20 if self.sample is None else self.last_received + 2.
-        if now >= timeout:
-            preview = None if self.live else self.stream.preview()
-            require(isinstance(preview, Frame),
-                    "等待 Gemini 336L 手部检测超时" if self.sample is None
-                    else "腕部相机连续两秒无新鲜检测结果")
+        self._check_vision_timeout(now)
         if self._paint(now) or now >= self.next_events:
             self.next_events = now+.012
             self._event(self.view.poll())
