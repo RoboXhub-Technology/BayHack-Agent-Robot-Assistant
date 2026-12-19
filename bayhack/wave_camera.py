@@ -129,7 +129,7 @@ class Camera:
             if time.monotonic() >= self.deadline or not self.cue.matched(now):
                 raise ValueError("手势已失效或确认超时，未发令")
 
-    def display(self, view, *, live, moving_until=None):
+    def display(self, view, *, live, moving_until=None, wrist_deg=None):
         with self.lock:
             now = _ms()
             self._check(now)
@@ -146,6 +146,8 @@ class Camera:
             data = dict(live=live, phase=cue.phase if waiting else "moving",
                         palm=cue.palm if fresh else None, progress=cue.progress if fresh else 0.,
                         remaining=max(0., (self.deadline if waiting else moving_until)-time.monotonic()))
+            if live and not waiting:
+                data["wrist_deg"] = wrist_deg
         view.show(frame, **data)
         return matched
 

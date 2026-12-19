@@ -198,6 +198,20 @@ class CameraTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "相机画面"):
             self.camera.display(self.view, live=True, moving_until=3.05)
 
+    def test_wrist_display_uses_only_current_live_motion_feedback_and_does_not_trigger(self):
+        self.start()
+        for live, until, angles, expected in (
+                (False, 3., (1., 6.88), None),
+                (True, None, (1., 6.88), None),
+                (True, 3., (1., 6.88), (1., 6.88)),
+                (True, 3., (3.22, 6.88), (3.22, 6.88)),
+                (True, 3., None, None)):
+            self.now += 40
+            with self.subTest(live=live, until=until, angles=angles):
+                matched = self.camera.display(self.view, live=live, moving_until=until, wrist_deg=angles)
+                self.assertFalse(matched)
+                self.assertEqual(self.view.show.call_args.kwargs.get("wrist_deg"), expected)
+
     def test_new_start_clears_previous_match_and_abort_propagates_outside_lock(self):
         self.start()
         self.now = 1050

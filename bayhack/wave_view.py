@@ -1,6 +1,8 @@
 """Mirrored two-target palm display. Rendering and window events only."""
 from __future__ import annotations
 
+import math
+
 import cv2
 
 
@@ -25,8 +27,9 @@ def _pill(view, left, right, y, radius, color):
         cv2.circle(view, (x, y), radius, color, -1, _AA)
 
 
-def draw(frame, *, live: bool, phase: str, palm: tuple | None, progress: float, remaining: float):
-    """Return a new BGR image. Palm coordinates are already in display space."""
+def draw(frame, *, live: bool, phase: str, palm: tuple | None, progress: float, remaining: float,
+         wrist_deg: tuple[float, float] | None = None):
+    """Render a mirrored frame. Wrist deltas are measured and target degrees from the start."""
     view = cv2.flip(frame, 1)
     h, w = view.shape[:2]
     scale = min(w / 640, h / 360)
@@ -74,16 +77,32 @@ def draw(frame, *, live: bool, phase: str, palm: tuple | None, progress: float, 
             cv2.circle(view, cursor, px(r), color, -1, _AA)
 
     # Labels sit inside opaque bands so the mode cannot disappear over a hand.
-    top, bottom = px(31), h - px(31)
-    for y in (top, bottom):
-        _pill(view, px(12), w - px(12), y, px(21), _INK)
+    executing = live and phase == "moving"
+    bottom_radius = px(30 if executing else 21)
+    top, bottom = px(31), h - px(10) - bottom_radius
+    _pill(view, px(12), w - px(12), top, px(21), _INK)
+    _pill(view, px(12), w - px(12), bottom, bottom_radius, _INK)
     _pill(view, px(18), px(126), top, px(15), _RED if live else _MINT)
     label("LIVE J6" if live else "PREVIEW", px(72), top, .55, _INK, True)
-    label("PALM WAVE", w // 2, top, .62, _WHITE, True)
+    label("KEEP CLEAR" if executing else "PALM WAVE", w // 2, top, .62,
+          _GOLD if executing else _WHITE, True)
     label(f"{max(0., remaining):.1f} s", w - px(75), top, .61, _WHITE, True)
+    label(f"{min(stage + 1, 2)} / 2", px(64), bottom, .57, _GOLD if stage < 2 else _MINT, True)
+    label("Q / Esc  Exit", w - px(85), bottom, .45, _MUTED)
+
+    if executing:
+        # A submitted goal and its countdown do not establish displacement.
+        if wrist_deg is not None and all(math.isfinite(v) for v in wrist_deg):
+            measured, target = wrist_deg
+            label("MEASURED / TARGET", w // 2, bottom - px(13), .45, _MUTED)
+            label(f"J6 {measured:+.2f} / {target:+.2f} deg", w // 2, bottom + px(9),
+                  .73, _MINT, True)
+        else:
+            label("Waiting for J6 feedback", w // 2, bottom, .61, _WHITE, True)
+        return view
 
     if phase == "moving":
-        hint = "J6 moving - keep clear" if live else "Simulating wave"
+        hint = "Simulating wave"
     elif phase == "done":
         hint = "Wave complete" if live else "Preview complete"
     elif palm is None:
@@ -92,9 +111,7 @@ def draw(frame, *, live: bool, phase: str, palm: tuple | None, progress: float, 
         hint = "Hold still"
     else:
         hint = f"Move palm to {stage + 1}"
-    label(f"{min(stage + 1, 2)} / 2", px(64), bottom, .57, _GOLD if stage < 2 else _MINT, True)
     label(hint, w // 2, bottom, .61, _WHITE, True)
-    label("Q / Esc  Exit", w - px(85), bottom, .45, _MUTED)
     return view
 
 

@@ -363,6 +363,77 @@ class HomeTests(unittest.TestCase):
         self.client.call_async.side_effect = lambda _: self.reply(new_status=False)
         self.assert_uncertain()
 
+    def test_republished_pre_home_status_cannot_confirm_return(self):
+        stamp = NS(sec=0, nanosec=1)
+        self.driver.status.header = NS(stamp=stamp)
+        def replay(_):
+            reply = self.reply()
+            self.driver.status.header = NS(stamp=stamp)
+            return reply
+        self.client.call_async.side_effect = replay
+        self.assert_uncertain()
+
+    def test_idle_ahead_of_motor_topics_needs_seven_post_idle_updates_then_full_hold(self):
+        def delayed(_):
+            reply = self.reply()
+            idle = self.stamp + 100_000_000
+            sec, nanosec = divmod(idle, 1_000_000_000)
+            self.driver.status.header = NS(stamp=NS(sec=sec, nanosec=nanosec))
+            self.j4_update = idle + 100_000_000
+            # A queued J4 sample is newer than its cached predecessor but was
+            # published before IDLE. It must not be used to judge final position.
+            def stamps():
+                t = self.stamp
+                j4 = t-1 if t == idle else t
+                return (t, t, t, j4, t, t, t)
+            self.driver.feedback_stamps.side_effect = stamps
+            self.driver.state.side_effect = lambda: (
+                replace(self.feedback, positions=(0., 0., 0., -.03, 0., 0., 0.))
+                if self.stamp < self.j4_update else self.feedback)
+            return reply
+
+        self.client.call_async.side_effect = delayed
+        self.assertTrue(rs_home.run_home("can2", execute=True)["verified"])
+        self.assertGreaterEqual(self.stamp - self.j4_update, 350_000_000)
+        self.client.call_async.assert_called_once()
+
+    def test_new_off_target_joint_cannot_be_waited_out_while_gripper_lags(self):
+        def off_target(_):
+            at = self.stamp
+            self.driver.feedback_stamps.side_effect = lambda: (self.stamp,) * 6 + (
+                at if self.stamp <= at + 100_000_000 else self.stamp,)
+            self.driver.state.side_effect = lambda: (
+                replace(self.feedback, positions=(0., 0., 0., -.03, 0., 0., 0.))
+                if self.stamp == at + 100_000_000 else self.feedback)
+            return self.reply()
+
+        self.client.call_async.side_effect = off_target
+        self.assert_uncertain()
+
+    def test_bad_post_idle_sample_already_received_when_service_replies(self):
+        def late_reply(_):
+            reply = self.reply()
+            at = self.stamp
+            sec, nanosec = divmod(at - 1, 1_000_000_000)
+            self.driver.status.header = NS(stamp=NS(sec=sec, nanosec=nanosec))
+            self.driver.state.side_effect = lambda: (
+                replace(self.feedback, positions=START) if self.stamp == at else self.feedback)
+            return reply
+
+        self.client.call_async.side_effect = late_reply
+        self.assert_uncertain()
+
+    def test_controller_cannot_reenter_homing_while_waiting_for_new_feedback(self):
+        def reenter(_):
+            at = self.stamp
+            self.driver.state.side_effect = lambda: (
+                replace(self.feedback, state="SAFE_HOMING")
+                if self.stamp == at + 100_000_000 else self.feedback)
+            return self.reply()
+
+        self.client.call_async.side_effect = reenter
+        self.assert_uncertain()
+
     def test_gripper_feedback_must_advance_after_service_reply(self):
         def stuck(_):
             last = self.stamp

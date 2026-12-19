@@ -53,9 +53,32 @@ class RenderingTests(unittest.TestCase):
                     self.assertNotIn("PREVIEW" if live else "LIVE J6", labels)
                     self.assertIn("12.3 s", labels)
                     if phase == "moving":
-                        self.assertIn("J6 moving - keep clear" if live else "Simulating wave", labels)
+                        self.assertIn("Waiting for J6 feedback" if live else "Simulating wave", labels)
                     if phase == "done":
                         self.assertIn("Wave complete" if live else "Preview complete", labels)
+
+    def test_only_live_execution_displays_signed_measured_and_target_delta(self):
+        frame = np.zeros((360, 640, 3), np.uint8)
+        for live, phase, angles, expected in (
+                (True, "moving", (3.219, 6.8755), "J6 +3.22 / +6.88 deg"),
+                (True, "moving", (-1.6, -6.8755), "J6 -1.60 / -6.88 deg"),
+                (True, "moving", (0., -6.8755), "J6 +0.00 / -6.88 deg"),
+                (True, "moving", None, None),
+                (True, "moving", (float("nan"), 6.88), None),
+                (True, "moving", (1.2, float("inf")), None),
+                (True, "right", (1.2, 6.88), None),
+                (False, "moving", (1.2, 6.88), None)):
+            with self.subTest(live=live, phase=phase, angles=angles), patch.object(
+                    cv2, "putText", wraps=cv2.putText) as put:
+                wave.draw(frame, live=live, phase=phase, palm=None, progress=1.,
+                          remaining=0., wrist_deg=angles)
+                labels = [call.args[1] for call in put.call_args_list]
+                self.assertEqual("KEEP CLEAR" in labels, live and phase == "moving")
+                self.assertEqual("MEASURED / TARGET" in labels, expected is not None)
+                self.assertEqual([s for s in labels if s.endswith(" deg")], [expected] if expected else [])
+                if live and phase == "moving" and expected is None:
+                    self.assertIn("Waiting for J6 feedback", labels)
+                    self.assertFalse(any("moving" in s or "complete" in s for s in labels))
 
 
 class WaveViewTests(unittest.TestCase):

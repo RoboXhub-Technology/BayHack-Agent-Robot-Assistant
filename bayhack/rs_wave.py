@@ -2,6 +2,7 @@
 import argparse
 from contextlib import nullcontext
 import json
+from math import degrees
 import os
 from pathlib import Path
 import sys
@@ -89,7 +90,11 @@ def _gesture(driver, channel, motion, camera, view, deadline, bus, port, *, from
             if not moving:
                 b = a
             require(min(a, b)-tol <= actual <= max(a, b)+tol, f"{name} 偏离本次确认范围")
-        return camera.display(view, live=True, moving_until=moving_until)
+        wrist = None
+        if moving and len(j6) > 1 and max(stamps)-stamps[5] <= 100_000_000:
+            origin = j6[0][1]
+            wrist = (degrees(j6[-1][1]-origin), degrees(motion.end[5]-origin))
+        return camera.display(view, live=True, moving_until=moving_until, wrist_deg=wrist)
 
     def verify_start():
         state = driver.state()
@@ -135,8 +140,9 @@ def _gesture(driver, channel, motion, camera, view, deadline, bus, port, *, from
         port.send(motion, before_send=commit)
         print("已提交一次 J6 动作，请保持隔离。", flush=True)
         driver.wait(port.succeeded, motion.seconds+2, "腕轴动作结果超时", supervise)
-        driver.fresh_settled(ENABLED_CODES, motion.end, 2, supervise)
-        require(driver.status is not status_before, "未收到本次动作后的新 IDLE 状态")
+        # Seeed publishes IDLE independently of the Action result. Only count
+        # fresh settled sets after both have arrived, within the original timeout.
+        driver.fresh_settled(ENABLED_CODES, motion.end, 2, supervise, after_status=status_before)
         final = guard.stationary(driver, reference=motion.end, monitor=supervise)
         require(final.settled(motion.end), "腕轴静止复核结束时速度或位置异常")
         driver.check_hold()

@@ -31,6 +31,13 @@ def has_unique_controller(nodes):
     return count == 1
 
 
+def status_stamp_ns(status):
+    header = getattr(status, "header", None)
+    if header is None:
+        return None
+    return header.stamp.sec * 1_000_000_000 + header.stamp.nanosec
+
+
 def snapshot(status, motors, now):
     # ArmStatus is transient-local and event-driven in the pinned driver.
     # Require recent sensor samples independently, including the gripper.
@@ -227,14 +234,18 @@ class Driver:
             report["actions"] = self.check_actions()
         return {**report, **asdict(self.state())}
 
-    def fresh_settled(self, codes, target, timeout, monitor=None, *, expected_state="IDLE"):
+    def fresh_settled(self, codes, target, timeout, monitor=None, *, expected_state="IDLE",
+                      after_status=None):
         consecutive = 0
         peaks = [0.] * len(MOTORS)
         last = self.feedback_stamps()
         previous = last
+        observed_status = after_status
+        initial_stamp = status_stamp_ns(after_status)
+        waiting_for_status = after_status is not None
 
         def ready():
-            nonlocal consecutive, last, previous
+            nonlocal consecutive, last, previous, observed_status, waiting_for_status
             # Inspect every callback, including updates from just one motor.
             if monitor is not None:
                 monitor()
@@ -243,6 +254,19 @@ class Driver:
             current = self.feedback_stamps()
             require(all(a >= b for a, b in zip(current, previous)), "反馈时间戳倒退")
             previous = current
+            if after_status is not None:
+                # The event and the seven motor messages use different DDS
+                # topics. Never count an older, cached set as arrival.
+                event_ns = status_stamp_ns(self.status)
+                waiting_for_status = (self.status is after_status or state.state != expected_state
+                                      or (initial_stamp is not None and
+                                          (event_ns is None or event_ns <= initial_stamp)))
+                if (self.status is not observed_status or waiting_for_status
+                        or (event_ns is not None and min(current) <= event_ns)):
+                    observed_status = self.status
+                    consecutive = 0
+                    last = current
+                    return False
             if state.state != expected_state or not state.settled(target):
                 for i, velocity in enumerate(state.velocities):
                     peaks[i] = max(peaks[i], abs(velocity))
@@ -259,6 +283,8 @@ class Driver:
         try:
             self.wait(ready, timeout, message)
         except ValueError as exc:
+            if str(exc) == message and waiting_for_status:
+                raise ValueError(f"未收到本次动作后的新 {expected_state} 状态") from exc
             high = [f"{name} {v:.6f}" for name, v in zip(MOTORS, peaks) if v > SETTLED_SPEED_RAD_S]
             if str(exc) != message or not high:
                 raise

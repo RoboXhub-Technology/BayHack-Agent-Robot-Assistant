@@ -9,7 +9,7 @@ from .can_diag import adapters, healthy_link, read_link, usb_devices
 from .rs import (ENABLED_CODES, MOTORS, SETTLED_SPEED_RAD_S, TOLERANCE,
                  check_gripper_feedback, operator_lock, require)
 from .rs_guard import LATCH, check_channel, check_idle, latch, position_errors, require_unlocked, stationary
-from .rs_ros import CONTROLLER_MISSING, DRIVER, PREFIX, Driver, has_unique_controller
+from .rs_ros import CONTROLLER_MISSING, DRIVER, PREFIX, Driver, has_unique_controller, status_stamp_ns
 
 HOME = PREFIX + "safe_home"
 
@@ -121,6 +121,7 @@ def send_once(driver, client, channel, bus):
             check_traffic(bus, current_bus)
             bus = current_bus
             last_check = time.monotonic()
+        return state
 
     # Trigger is not a cancellable Action. A lost reply must never cause a retry.
     driver.check_hold()
@@ -131,6 +132,27 @@ def send_once(driver, client, channel, bus):
     require(reply is not None and reply.success, f"官方回位失败，{getattr(reply, 'message', '无响应')}")
     driver.wait(lambda: driver.status is not previous and driver.status.state_machine == "IDLE",
                 2, "回位后未收到新的 IDLE 状态", monitor)
+    # Seeed publishes the reliable IDLE event separately from seven best-effort
+    # motor topics. A cached motor position can still belong to the approach.
+    boundary = max(driver.feedback_stamps())
+    idle_stamp = status_stamp_ns(driver.status)
+    prior_stamp = status_stamp_ns(previous)
+    if prior_stamp is not None:
+        require(idle_stamp is not None and idle_stamp > prior_stamp, "回位后 IDLE 时间戳未更新")
+    if idle_stamp is None:
+        idle_stamp = boundary
+    boundary = max(boundary, idle_stamp)
+
+    def fresh_home_feedback():
+        state = monitor()
+        require(state.state == "IDLE", "回位后控制器已离开 IDLE")
+        # Inspect each new joint immediately, even while the others are pending.
+        for q, stamp in zip(state.positions[:6], stamps):
+            if stamp > idle_stamp:
+                require(abs(q) < .01, "六轴尚未实际回到零位")
+        return all(stamp > boundary for stamp in stamps)
+
+    driver.wait(fresh_home_feedback, 1, "回位后未收到七路新的电机反馈")
     stationary(driver, home=True, at_zero=True)
     check_traffic(bus, can_sample(channel))
     check_service(driver)

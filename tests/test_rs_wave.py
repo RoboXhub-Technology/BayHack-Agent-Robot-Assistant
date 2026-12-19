@@ -3,6 +3,7 @@ from concurrent.futures import Future
 from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from io import StringIO
+from math import degrees
 import os
 from pathlib import Path
 import sys
@@ -289,6 +290,51 @@ class WaveTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "IDLE"):
             self.run_wave()
         self.assertTrue(rs_guard.inhibited())
+
+    def test_idle_may_arrive_after_goal_result_and_three_sets_of_motor_positions(self):
+        self.stale_status = True
+        def delayed_status():
+            if self.sent and self.ms-self.sent == 4350:
+                # The last in-flight motor messages predate the final event.
+                sec, ns = divmod((self.ms+150)*1_000_000, 1_000_000_000)
+                self.driver.status = NS(header=NS(stamp=NS(sec=sec, nanosec=ns)))
+        self.after_spin = delayed_status
+        report = self.run_wave()
+        self.assertTrue(report["verified"])
+        self.assertGreaterEqual(report["j6_trace"][-1][0], 4500 + 150 + 350)
+        self.assertFalse(rs_guard.inhibited())
+
+    def test_repeated_idle_timestamp_is_not_a_new_event(self):
+        def status():
+            return NS(header=NS(stamp=NS(sec=9, nanosec=0)))
+        self.driver.status = status()
+        def stale():
+            if self.sent and self.ms-self.sent == 4000:
+                self.driver.status = status()
+        self.after_spin = stale
+        with self.assertRaisesRegex(ValueError, "IDLE"):
+            self.run_wave()
+        self.assertTrue(rs_guard.inhibited())
+
+    def test_late_idle_never_hides_an_intervening_motor_fault(self):
+        self.stale_status = True
+        def delayed_status():
+            if self.sent and self.ms-self.sent == 4250:
+                self.state = replace(self.state, errors=("fault",))
+        self.after_spin = delayed_status
+        with self.assertRaisesRegex(ValueError, "故障"):
+            self.run_wave()
+        self.assertTrue(rs_guard.inhibited())
+
+    def test_wave_display_reports_feedback_not_interpolated_goal(self):
+        def lag():
+            if self.sent and self.ms-self.sent == 2000:
+                self.state = replace(self.state, positions=(*Q[:5], Q[5]+.049, Q[6]))
+        self.after_spin = lag
+        self.run_wave()
+        samples = [call.kwargs.get("wrist_deg") for call in self.view.show.call_args_list]
+        self.assertTrue(any(pair and abs(pair[0]-degrees(.049)) < 1e-8
+                            and abs(pair[1]-degrees(.12)) < 1e-8 for pair in samples))
 
     def test_non_success_result_keeps_lock(self):
         self.fail_action = True
