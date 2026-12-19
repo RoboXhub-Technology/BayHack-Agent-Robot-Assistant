@@ -10,13 +10,13 @@ B601-RS 保持夹爪开度，六轴换姿并停稳。体验者在机械臂工作
 
 ## 自主康复训练
 
-已有手部环境的 Jetson 先执行 `bash scripts/jetson.sh hand-setup --pose-only`，为现有环境补装人体模型。首次安装运行 `bash scripts/jetson.sh hand-setup`。从空载闭爪、接近折叠位（六轴各 ±8° 内）的姿态启动，体验者留在物理隔离区外。
+首次安装手部环境时运行 `bash scripts/jetson.sh hand-setup`。从空载闭爪、接近折叠位（六轴各 ±8° 内）的姿态启动，体验者留在物理隔离区外。
 
 打开 BayHack Arm，选择 **自主康复训练**，点击 **开始任务**。程序连接或启动控制器，然后打开现有掌心对准小游戏。也可以在控制器已经启动后，从仓库运行 `bash scripts/rehab.sh --autonomous --channel can2`。
 
 1. 程序确认当前反馈及新鲜、同步的无手彩深帧，将六轴移动到 Seeed `home` 的 `[0, 0, 0, 0, 0, 0]`，核验实际到位。夹爪启动前应已闭合，训练期间保持原开度。 [Seeed RS SRDF](https://github.com/Seeed-Projects/reBotArmController_ROS2/blob/4a2b31b569d7856ea310b90f24f7de82374dbc75/src/rebotarm_moveit_config/config/rebotarm_rs.srdf)
 2. 取得当前视角的新一组无手帧后，生成第一个六轴随机目标。采样范围取官方限位与紧凑训练角度的交集，依次为 J1 ±25°、J2 12–32°、J3 18–45°、J4 ±25°、J5 ±20°、J6 ±35°。程序检查官方速度、加速度和整段轨迹约每 0.01 rad 样点的刚体变换与连杆、末端原点高度，在发令前使用最新实测起点复核。到位后由 MIT 控制器保持。
-3. 每次新得一分，收起双手并留在相机画面中。连续至少 0.6 秒、至少四帧检测到一人、无手且彩深同步后，程序才换到下一个目标。新姿态经反馈核验到位后，游戏才开始计下一分。
+3. 每次新得一分，将双手撤出相机画面。连续 3 秒的新鲜同步彩深画面均未检测到手后，程序才生成并校验下一个目标，然后发令。任一只手再次入镜、画面断帧或彩深失去同步都会重置这 3 秒。新姿态经实测反馈核验到位后，游戏才开始计下一分。
 
 自主模式跳过额外的停稳等待。发令依据控制器的 MIT / `IDLE` 状态、新鲜反馈和通过检查的轨迹。动作结束后用本次新的 `IDLE` 事件和连续三组七路实际位置确认到位。J2、J3 在 `(-0.01, 0)` rad 的近零反馈按 Seeed 回零判据处理，轨迹命令的下限仍是 0 rad。 [Seeed RS 回零实现](https://github.com/Seeed-Projects/reBotArm_control_py/blob/8e185f1225c3e7f2f95a74673aec2a4875088ad0/reBotArm_control_py/controllers/rebotarm_endpose_controller.py#L235-L285)
 

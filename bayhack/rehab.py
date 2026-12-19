@@ -11,7 +11,7 @@ import time
 from .rehab_arm import RehabArm, SceneNotReady
 from .rehab_level import LevelSession
 from .rehab_plan import load_plan
-from .rehab_sensor import AUTONOMOUS_RESULT_AGE_S, POSE_MODEL, Sample, gemini
+from .rehab_sensor import AUTONOMOUS_RESULT_AGE_S, Sample, gemini
 from .rehab_stop import StopRequested, listen
 from .rehab_view import GameView
 from .rehab_vision import Observation, PRESETS, Scoring
@@ -22,6 +22,7 @@ from .rs_ros import Driver
 
 MODEL = Path(__file__).resolve().parents[1] / ".runtime/hand-models/hand_landmarker.task"
 CLEAR_S, GAP_S = .60, .18
+AUTONOMOUS_WITHDRAWAL_S = 3.
 GAME_GAP_S = .30
 DISPLAY_GRACE_S = .45
 AUTONOMOUS_VISION_RECOVERY_S = 12.
@@ -42,8 +43,7 @@ class Game:
         self.awaiting_send = False
         self.hand_during_verification = False
         self.vision_waiting = False
-        if autonomous_channel is not None:
-            self.stream.person_tracking(False)
+        self.withdraw_after = None
         self.name = (initial or plan.start) if plan else ""
         self.level = LevelSession(link, plan.start if plan else None) if link else None
         self.rng = random.SystemRandom()
@@ -77,11 +77,11 @@ class Game:
         if self.phase in ("ready", "auto_ready"):
             self.phase = "clear"
 
-    def _clearance(self, stamp):
+    def _clearance(self, stamp, *, seconds=CLEAR_S):
         if self.since is None:
             self.since = stamp
         self.count += 1
-        self.progress = min(1., (stamp-self.since)/CLEAR_S, self.count/4)
+        self.progress = min(1., (stamp-self.since)/seconds, self.count/4)
         return self.progress >= 1.
 
     def _keep_progress(self, stamp):
@@ -187,7 +187,7 @@ class Game:
             self.last_pair = sample
         if self.awaiting_send:
             if not self._autonomous_clear_sample(sample, now):
-                raise SceneNotReady("发令前手部、人体或同步彩深条件发生变化")
+                raise SceneNotReady("发令前手部或同步彩深条件发生变化")
             return
         if self.phase in MOTION_PHASES or before_arrival:
             # A frame acquired in transit may finish inference after the Action.
@@ -207,7 +207,12 @@ class Game:
                     self.score += 1
                     self.phase = "clear"
                     self._reset()
-                print(f"命中 {self.score} 次，距画面中心 {obs.distance_px:.1f} 像素。请将手撤出画面和运动区。", flush=True)
+                if self.autonomous_channel is not None:
+                    self._start_withdrawal()
+                    prompt = f"请收起双手。连续 {AUTONOMOUS_WITHDRAWAL_S:g} 秒未检测到手后自动换姿。"
+                else:
+                    prompt = "请将手撤出画面和运动区。"
+                print(f"命中 {self.score} 次，距画面中心 {obs.distance_px:.1f} 像素。{prompt}", flush=True)
         elif self.phase == "rearm":
             if sample.hands == 0 and sample.paired:
                 self._clearance(frame.received_at)
@@ -215,13 +220,16 @@ class Game:
                 self._reset()
         elif self.phase in ("clear", "ready", "auto_ready"):
             # RGB alone can earn a point, but cannot establish a clear work area.
+            seconds = CLEAR_S
             if self.autonomous_channel is not None:
                 clear = self._autonomous_clear_sample(sample, now)
+                if self.score:
+                    seconds = AUTONOMOUS_WITHDRAWAL_S
             else:
                 clear = sample.hands == 0 and (not self.live or sample.paired)
             if not clear:
                 self._reset()
-            elif self._clearance(frame.received_at):
+            elif self._clearance(frame.received_at, seconds=seconds):
                 if self.autonomous_channel is not None:
                     self.phase = "auto_ready"
                 elif not self.live:
@@ -231,10 +239,19 @@ class Game:
                     self.phase = "ready"
                     print("现场确认手已撤离、整段路径净空后，点击 NEXT 执行这一段。", flush=True)
 
+    def _start_withdrawal(self):
+        self.withdraw_after = time.monotonic(), time.time()
+
     def _autonomous_clear_sample(self, sample, now):
-        return (sample is not None and sample.observation.valid and self._fresh(sample, now)
-                and sample.hands == 0 and sample.paired
-                and (self.score == 0 or sample.person_visible is True))
+        if (sample is None or not sample.observation.valid or not self._fresh(sample, now)
+                or sample.hands != 0 or not sample.paired):
+            return False
+        if self.withdraw_after is None:
+            return True
+        monotonic, epoch = self.withdraw_after
+        frame = sample.frame
+        return (frame.received_at > monotonic
+                and (frame.host_epoch_s is None or frame.host_epoch_s > epoch))
 
     def check_motion_scene(self):
         """Recheck the newest observation after planning, immediately before sending."""
@@ -243,11 +260,10 @@ class Game:
         self.poll()
         if (not self._autonomous_clear_sample(self.sample, time.monotonic())
                 or not isinstance(self.stream.preview(), Frame)):
-            raise SceneNotReady("发令前需要新鲜同步彩深、无手部；得分后用户须留在镜头内")
+            raise SceneNotReady("发令前需要新鲜同步彩深，且画面中未检测到手部")
         self.awaiting_send = False
         self.hand_during_verification = False
         self.phase = "moving"
-        self.stream.person_tracking(False)
 
     def _action_finished(self):
         self.phase = "verifying"
@@ -278,7 +294,7 @@ class Game:
             if not self.last_pair or now-self.last_pair.frame.received_at >= DISPLAY_GRACE_S:
                 phase = "depth"
         elif self.autonomous_channel is not None and phase == "clear":
-            phase = "auto_person" if self.score and not self.sample.person_visible else "auto_clear"
+            phase = "auto_withdrawal" if self.score else "auto_clear"
         changed = not self.shown or self.shown[1] != phase or self.shown[-1] != self.scoring
         if not changed and now < self.next_paint:
             return False
@@ -405,11 +421,12 @@ class Game:
             time.sleep(.002)
 
     def _auto_move(self, arm, target, move):
-        self.stream.person_tracking(self.score > 0)
         self.target = target
         while True:
             self.phase = "clear"
             self._reset()
+            if self.score:
+                self._start_withdrawal()
             while True:
                 arm.hold()
                 if self.phase == "auto_ready":
@@ -519,7 +536,7 @@ def run(args):
         serial = args.orbbec_serial
         if autonomous:
             stack.enter_context(operator_lock())
-            print("真机自主康复。保持人员在机械臂运动区外，首次换姿前请收手，随后每次得分并撤手后换姿。",
+            print(f"真机自主康复。请保持在机械臂运动区外。得分后收起双手，连续 {AUTONOMOUS_WITHDRAWAL_S:g} 秒无手后换姿。",
                   flush=True)
             driver = stack.enter_context(Driver())
         elif args.execute:
@@ -539,7 +556,7 @@ def run(args):
             require(args.plan is None and args.resume_at is None, "仅真机 --execute 接受 --plan 和 --resume-at")
             print("只用真实腕部相机计分，不连接机械臂。", flush=True)
         signal = stack.enter_context(listen(own_ros=driver is None))
-        sensor_options = {"pose_model": POSE_MODEL} if autonomous else {}
+        sensor_options = {"low_latency": True} if autonomous else {}
         stream = stack.enter_context(gemini(args.model, serial, **sensor_options))
         signal.check()
         view = stack.enter_context(GameView(live=autonomous or bool(plan)))

@@ -75,7 +75,8 @@ def _person_visible(poses):
 
 class Stream:
     """Keep only the latest preview, but queue observations and report overruns."""
-    def __init__(self):
+    def __init__(self, *, low_latency=False):
+        self.low_latency = low_latency
         self.lock = Lock()
         self._preview = None
         self.pending = deque(maxlen=5)
@@ -163,8 +164,9 @@ class Stream:
         with ExitStack() as detectors:
             detector = detectors.enter_context(vision.HandLandmarker.create_from_options(options))
             pose_detector = None
-            result_age = AUTONOMOUS_RESULT_AGE_S if pose_model is not None else MAX_FRAME_AGE_S
-            max_width = 480 if pose_model is not None else 800
+            compact_input = self.low_latency or pose_model is not None
+            result_age = AUTONOMOUS_RESULT_AGE_S if compact_input else MAX_FRAME_AGE_S
+            max_width = 480 if compact_input else 800
             last = -1
             while not self.stop.is_set():
                 frame = frames.read()
@@ -206,16 +208,17 @@ class Stream:
 
 
 @contextmanager
-def gemini(model, serial, *, pose_model=None):
+def gemini(model, serial, *, pose_model=None, low_latency=False):
     require(model.is_file(), f"缺少手部模型 {model}，请先运行 bash scripts/jetson.sh hand-setup")
     if pose_model is not None:
         pose_model = Path(pose_model)
         require(pose_model.is_file(), f"缺少人体姿态模型 {pose_model}，请运行 bash scripts/jetson.sh hand-setup --pose-only")
     # Keep unmatched color frames for 2-D scoring. Motion checks require
     # Sample.paired in addition to fresh observations and operator clearance.
+    low_latency = low_latency or pose_model is not None
     with capture_slot(), ExitStack() as camera_resources:
         options = {}
-        if pose_model is not None:
+        if low_latency:
             camera_resources.callback(cv2.setNumThreads, cv2.getNumThreads())
             cv2.setNumThreads(1)
             options["low_latency"] = True
@@ -223,9 +226,10 @@ def gemini(model, serial, *, pose_model=None):
         actual = capture.profile["serial"]
         check_device(capture.device_name, actual, serial)
         print(f"腕部相机 {capture.device_name}，序列号 {actual}", flush=True)
-        stream = Stream()
+        stream = Stream(low_latency=low_latency)
         if pose_model is not None:
             stream.person_tracking(False)
+        if low_latency:
             print(f"取流模式，彩色 {capture.profile['color']}，深度 {capture.profile['depth']}", flush=True)
         worker = Thread(target=stream.collect, args=(capture, model, pose_model), name="rehab-camera")
         worker.start()

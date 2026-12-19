@@ -46,37 +46,44 @@ class AutonomousGameTests(unittest.TestCase):
         self.stream.read.return_value = ([self.sample(**kw)], False)
         self.game.poll()
 
-    def test_scored_transition_requires_fresh_paired_withdrawal_with_person_present(self):
+    def test_scored_transition_requires_three_fresh_hand_free_seconds(self):
         self.game.phase = "align"
         self.frame(hands=1)
         self.assertEqual(self.game.score, 1)
-        for invalid in ({"hands": 1}, {"person": False}, {"paired": False}, {"age": 1.}):
-            for _ in range(7):
-                self.frame(**invalid)
+        for invalid in ({"hands": 1}, {"hands": 2}, {"paired": False}, {"age": 1.}):
+            for _ in range(11):
+                self.frame(person=False)
+            self.frame(**invalid)
             self.assertEqual(self.game.phase, "clear", invalid)
             self.assertEqual(self.game.score, 1)
-        for _ in range(5):
-            self.frame()
-            self.assertEqual(self.game.phase, "clear")
-        self.frame()
-        self.assertEqual(self.game.phase, "auto_ready")
+            self.assertIsNone(self.game.since)
         self.frame(person=False)
+        self.stream.read.return_value = ([], False)
+        self.advance(rehab.AUTONOMOUS_RESULT_AGE_S + .01)
+        self.game.poll()
+        self.assertIsNone(self.game.since)
+        for _ in range(24):
+            self.frame(person=False)
+            self.assertEqual(self.game.phase, "clear")
+        self.frame(person=False)
+        self.assertEqual(self.game.phase, "auto_ready")
+        self.frame(hands=1)
         self.assertEqual(self.game.phase, "clear")
 
-    def test_any_person_loss_at_send_revokes_dispatch_even_if_the_latest_frame_is_clear(self):
+    def test_hand_return_at_send_revokes_dispatch_even_if_the_latest_frame_is_clear(self):
         self.game.phase = "preparing"
         self.game.score = 1
         self.game.awaiting_send = True
-        self.stream.read.return_value = ([self.sample(person=False), self.sample()], False)
+        self.stream.read.return_value = ([self.sample(hands=1), self.sample(person=False)], False)
         with self.assertRaisesRegex(ValueError, "发令前"):
             self.game.check_motion_scene()
         self.assertTrue(self.game.awaiting_send)
 
-    def test_body_can_leave_the_camera_view_in_transit_but_hands_abort(self):
+    def test_single_hand_in_transit_aborts_but_old_frames_cannot_score(self):
         self.game.phase = "preparing"
         self.game.score = 1
         self.game.awaiting_send = True
-        self.stream.read.return_value = ([self.sample()], False)
+        self.stream.read.return_value = ([self.sample(person=False)], False)
         self.game.check_motion_scene()
         self.assertFalse(self.game.awaiting_send)
         self.frame(person=False)
@@ -104,17 +111,18 @@ class AutonomousGameTests(unittest.TestCase):
             if self.game.phase in ("clear", "auto_ready"):
                 if self.game.phase == "clear":
                     candidate_clear_frames.append(self.now)
-                return [self.sample(person=self.game.score > 0)], False
+                return [self.sample(person=False)], False
             if self.game.phase == "rearm":
                 sample = self.sample()
                 rearm_frames.append(sample.frame.received_at)
                 return [sample], False
-            return [self.sample(person=self.game.score > 0)], False
+            return [self.sample(person=False)], False
 
         def move(kind):
             nonlocal fold_attempts
             self.assertGreaterEqual(len(candidate_clear_frames), 4)
-            self.assertGreaterEqual(candidate_clear_frames[-1]-candidate_clear_frames[0], rehab.CLEAR_S)
+            seconds = rehab.AUTONOMOUS_WITHDRAWAL_S if self.game.score else rehab.CLEAR_S
+            self.assertGreaterEqual(candidate_clear_frames[-1]-candidate_clear_frames[0], seconds)
             candidate_clear_frames.clear()
             if kind == "fold":
                 fold_attempts += 1

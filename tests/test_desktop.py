@@ -61,7 +61,7 @@ class DesktopServiceTests(unittest.TestCase):
             return manager
 
         with patch.object(desktop.sys, "platform", "linux"), patch.object(desktop.os, "access", return_value=True), \
-             patch.object(Path, "is_file", return_value=True), \
+             patch.object(Path, "is_file", autospec=True, side_effect=lambda path: path.name == "hand_landmarker.task"), \
              patch.object(desktop, "start_controller", return_value="controller connected") as connect, \
              patch.object(desktop.subprocess, "Popen", side_effect=launch) as popen:
             with self.assertRaises(desktop.MotionStopped):
@@ -82,11 +82,6 @@ class DesktopServiceTests(unittest.TestCase):
                 desktop.start_rehab("can2", stop=threading.Event(), update=Mock(), log=Mock())
             access.return_value = True
             with self.assertRaisesRegex(ValueError, "缺少手部模型"):
-                desktop.start_rehab("can2", stop=threading.Event(), update=Mock(), log=Mock())
-            models = Path(folder)/".runtime/hand-models"
-            models.mkdir(parents=True)
-            (models/"hand_landmarker.task").touch()
-            with self.assertRaisesRegex(ValueError, "--pose-only"):
                 desktop.start_rehab("can2", stop=threading.Event(), update=Mock(), log=Mock())
         connect.assert_not_called()
         launch.assert_not_called()

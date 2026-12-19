@@ -65,8 +65,6 @@ def start_rehab(channel, *, stop, update, log):
     models = ROOT/".runtime/hand-models"
     require((models/"hand_landmarker.task").is_file(),
             "缺少手部模型。请先运行 bash scripts/jetson.sh hand-setup")
-    require((models/"pose_landmarker_lite.task").is_file(),
-            "缺少人体姿态模型。请先运行 bash scripts/jetson.sh hand-setup --pose-only")
     check_stop(stop)
     log(start_controller(channel, update=update, log=log))
     check_stop(stop)
@@ -203,7 +201,7 @@ class Desktop:
         self.copy_button.grid(row=2, column=0, sticky="w", pady=(4, 0))
         self.feedback_label = ttk.Label(self.form, textvariable=self.feedback, wraplength=600)
         self.feedback_label.grid(row=3, column=0, sticky="ew", pady=(5, 0))
-        self.rehab_hint = ttk.Label(self.form, text="打开康复小游戏。折叠归零后随机换姿，得分并撤手后继续。",
+        self.rehab_hint = ttk.Label(self.form, text="打开康复小游戏。得分后将双手撤出画面满 3 秒，机械臂再换姿。",
                                     wraplength=600)
         self.rehab_hint.grid(row=4, column=0, sticky="ew", pady=(5, 0))
         logs = ttk.LabelFrame(panes, text="运行日志", padding=4)
