@@ -404,7 +404,6 @@ class Game:
 
     def play_autonomous(self, arm):
         self._auto_move(arm, "Fold", arm.fold)
-        print("已核验到达 Seeed 折叠零位，准备第一个训练姿态。", flush=True)
         self._auto_move(arm, "Pose 1", arm.move_random)
         while True:
             self.phase = "align"

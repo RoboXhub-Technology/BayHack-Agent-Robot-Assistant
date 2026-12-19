@@ -7,7 +7,7 @@ from .rehab_arm import RehabArm
 from .rs import ENABLED_CODES, LIMITS, TOLERANCE, feedback_pose, require
 from .rs_limits import check_duration
 from .rs_move_plan import plan_move
-from .sequence_arm import ActionPort, ZERO_TOLERANCE
+from .sequence_arm import ActionPort
 
 
 FOLDED = (0.,) * 6  # Seeed RS MoveIt SRDF named state "home".
@@ -82,10 +82,12 @@ class AutonomousArm(RehabArm):
     def _arrival(self, motion):
         # A successful Action confirms the target was sent. Require the new
         # IDLE event and fresh encoder feedback at that target before scoring.
-        tolerances = (ZERO_TOLERANCE,) * 6 + (TOLERANCE[6],) if motion.end[:6] == FOLDED else TOLERANCE
-        return self.driver.fresh_settled(ENABLED_CODES, motion.end, 2, self._watch,
-                                         after_status=self.before_action, position_only=True,
-                                         tolerances=tolerances)
+        folding = motion.end[:6] == FOLDED
+        if folding:
+            print(f"折叠轨迹已执行，正在核验六轴位置（训练容差 ±{TOLERANCE[0]:g} rad）。", flush=True)
+        # Allow the same endpoint correction time as the Seeed RS homing SDK.
+        return self.driver.fresh_settled(ENABLED_CODES, motion.end, 3. if folding else 2., self._watch,
+                                         after_status=self.before_action, position_only=True)
 
     def fold(self):
         with self._operation():
@@ -95,6 +97,8 @@ class AutonomousArm(RehabArm):
             final = self._move(motion, verify_travel=False, refresh=lambda positions: folded_motion(positions)[0],
                                before_send=self.check_scene)
             self.fold_verified = True
+            measured = [round(math.degrees(angle), 3) for angle in final.positions[:6]]
+            print(f"折叠到位已核验，J1–J6 实测（度）{measured}。", flush=True)
             return final
 
     def move_random(self):

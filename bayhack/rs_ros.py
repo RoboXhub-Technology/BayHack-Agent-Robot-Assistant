@@ -373,18 +373,24 @@ class Driver:
         peaks = [0.] * len(MOTORS)
         last = self.feedback_stamps()
         previous = last
+        last_complete = last
+        complete_groups = best_run = 0
+        latest_positions = None
         observed_status = after_status
         initial_stamp = status_stamp_ns(after_status)
         waiting_for_status = after_status is not None
 
         def ready():
             nonlocal consecutive, last, previous, observed_status, waiting_for_status
+            nonlocal last_complete, complete_groups, best_run, latest_positions
             # Inspect every callback, including updates from just one motor.
             if monitor is not None:
                 monitor()
             state = self.state()
             state.check(codes, moving=monitor is not None, expected_state=expected_state)
             current = self.feedback_stamps()
+            if position_only:
+                latest_positions = state.positions
             require(all(a >= b for a, b in zip(current, previous)), "反馈时间戳倒退")
             previous = current
             if after_status is not None:
@@ -399,7 +405,11 @@ class Driver:
                     observed_status = self.status
                     consecutive = 0
                     last = current
+                    last_complete = current
                     return False
+            if position_only and state.state == expected_state and all(a > b for a, b in zip(current, last_complete)):
+                last_complete = current
+                complete_groups += 1
             arrived = state.at_target(target, tolerances=tolerances) if position_only else state.settled(target)
             if state.state != expected_state or not arrived:
                 for i, velocity in enumerate(state.velocities):
@@ -411,6 +421,8 @@ class Driver:
                 return False
             last = current
             consecutive += 1
+            if position_only:
+                best_run = max(best_run, consecutive)
             return consecutive >= 3
 
         message = "未收到连续三组到位反馈" if position_only else "未收到连续三组静止且到位的反馈"
@@ -419,6 +431,12 @@ class Driver:
         except ValueError as exc:
             if str(exc) == message and waiting_for_status:
                 raise ValueError(f"未收到本次动作后的新 {expected_state} 状态") from exc
+            if str(exc) == message and position_only and latest_positions is not None:
+                positions = "；".join(
+                    f"{name} 实测 {q:+.4f}，目标 {goal:+.4f}，偏差 {q-goal:+.4f}，容差 ±{margin:g}"
+                    for name, q, goal, margin in zip(MOTORS, latest_positions, target, tolerances))
+                raise ValueError(f"{message}。本次 {expected_state} 后收到 {complete_groups} 组七路新反馈，"
+                                 f"最长连续到位 {best_run}/3。末次位置（rad）：{positions}") from exc
             high = [f"{name} {v:.6f}" for name, v in zip(MOTORS, peaks) if v > SETTLED_SPEED_RAD_S]
             if str(exc) != message or not high or position_only:
                 raise
