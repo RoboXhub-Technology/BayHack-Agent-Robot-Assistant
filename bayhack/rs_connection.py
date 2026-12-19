@@ -10,9 +10,12 @@ import time
 from . import can_diag
 from .rs import require
 from .rs_ros import DRIVER, Driver
-from .rs_launch import STATE_HZ, check_transport, write_profile
+from .rs_launch import CONTROL_HZ, STATE_HZ, check_transport, write_profile
 
 ENVIRONMENT_KEYS = ("ROS_DOMAIN_ID", "ROS_LOCALHOST_ONLY", "RMW_IMPLEMENTATION")
+LOCK_BUSY_EXIT = 75
+DISCOVERY_SECONDS = 12
+START_MARKER = "=== BayHack RS 启动："
 
 
 def process_environments():
@@ -55,20 +58,23 @@ def align_controller_environment(*, log=lambda message: None):
     return changed
 
 
-def log_tail(path=None):
+def log_tail(path=None, *, after=0):
     path = Path(path) if path is not None else Path.home()/".local/state/bayhack/controller.log"
     try:
         with path.open("rb") as file:
             file.seek(0, 2)
             size = file.tell()
-            file.seek(max(0, size-32768))
-            return file.read().decode("utf-8", errors="replace")
+            file.seek(max(after, size-32768))
+            return file.read(32768).decode("utf-8", errors="replace")
     except OSError:
         return ""
 
 
 def failure_hint(path=None):
-    text = log_tail(path).rsplit("=== BayHack RS 启动：", 1)[-1]
+    return _failure_hint(log_tail(path).rsplit(START_MARKER, 1)[-1])
+
+
+def _failure_hint(text):
     if "No buffer space available" in text or "os error 105" in text:
         return ("控制器日志发现 SocketCAN ENOBUFS（发送队列已满），官方保护的失能请求也可能发送失败。"
                 "请先按工位急停与防坠流程处理，再检查 CAN 负载、发送队列及控制器日志；不要重复启动或回零。")
@@ -104,10 +110,30 @@ def read_controller(channel):
 
 def connect_existing(channel, *, log=lambda message: None):
     require(re.fullmatch(r"can[0-9]+", channel), "CAN 通道格式应为 can2 等")
-    align_controller_environment(log=log)
-    require(controller_present(), f"当前 ROS_DOMAIN_ID={os.getenv('ROS_DOMAIN_ID', '42')} "
-            "中没有可连接的官方控制器；请核对启动终端和桌面的 ROS 域")
-    return read_controller(channel)
+    return _wait_existing(channel, "未发现可连接的官方控制器", log=log)
+
+
+def _wait_existing(channel, reason, *, log):
+    deadline = time.monotonic() + DISCOVERY_SECONDS
+    while True:
+        align_controller_environment(log=log)
+        if controller_present():
+            return read_controller(channel)
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(.15)
+    domain = os.getenv('ROS_DOMAIN_ID', '42')
+    localhost = os.getenv('ROS_LOCALHOST_ONLY', '0')
+    hint = failure_hint() or ('可用 sudo fuser -v "$HOME/.config/bayhack/controller.lock" 查看占用进程，'
+                              '并核对 ~/.local/state/bayhack/controller.log。')
+    raise ValueError(f"{reason}。当前 ROS_DOMAIN_ID={domain} 不可见（ROS_LOCALHOST_ONLY={localhost}）。{hint}")
+
+
+def _startup_error(logfile, offset, message):
+    current = log_tail(logfile, after=offset)
+    lines = [line.strip() for line in current.splitlines() if line.strip()]
+    detail = _failure_hint(current) or "\n".join(lines[-5:])[-1200:] or "本次启动未写入进程日志。"
+    return ValueError(f"{message}。{detail}\n日志：{logfile}")
 
 
 def connect_or_start(channel, *, log=lambda message: None):
@@ -117,11 +143,14 @@ def connect_or_start(channel, *, log=lambda message: None):
     if controller_present():
         return {"started": False, "status": read_controller(channel)}
     processes = list(can_diag.controller_processes())
-    require(not processes,
-            f"已有控制器进程（PID {', '.join(processes)}），但当前 ROS_DOMAIN_ID="
-            f"{os.getenv('ROS_DOMAIN_ID', '42')} 不可见。{failure_hint() or '请核对 ROS 域、环境及启动日志。'}")
-    from .rs_start import check_controller_start
-    check_controller_start(channel)
+    if processes:
+        reason = f"已有控制器进程（PID {', '.join(processes)}）"
+        return {"started": False, "status": _wait_existing(channel, reason, log=log)}
+    from .rs_start import ControllerAlreadyRunning, check_controller_start
+    try:
+        check_controller_start(channel)
+    except ControllerAlreadyRunning as exc:
+        return {"started": False, "status": _wait_existing(channel, str(exc), log=log)}
     check_transport(channel)
     profile = write_profile()
     folder = Path.home()/".local/state/bayhack"
@@ -129,22 +158,34 @@ def connect_or_start(channel, *, log=lambda message: None):
     logfile = folder/"controller.log"
     slot = Path.home()/".config/bayhack/controller.lock"
     slot.parent.mkdir(parents=True, exist_ok=True)
+    banner = f"\n{START_MARKER}控制 {CONTROL_HZ} Hz，状态 {STATE_HZ} Hz，{channel} ==="
     with logfile.open("a", encoding="utf-8") as output:
-        output.write(f"\n=== BayHack RS 启动：控制 100 Hz，状态 {STATE_HZ} Hz，{channel} ===\n")
-        output.flush()
+        output.seek(0, 2)
+        offset = output.tell()
+        # This command runs only after flock acquires the shared slot, so a
+        # losing client cannot overwrite the log boundary of the active launch.
         process = subprocess.Popen(
-            ["flock", "--nonblock", str(slot), "ros2", "launch", "rebotarm_bringup", "bringup.launch.py",
+            ["flock", "--nonblock", "--conflict-exit-code", str(LOCK_BUSY_EXIT), str(slot),
+             "sh", "-c", 'printf "%s\\n" "$1"\nshift\nexec "$@"', "bayhack-rs", banner,
+             "ros2", "launch", "rebotarm_bringup", "bringup.launch.py",
              "model:=rs", f"channel:={channel}", f"hardware_config:={profile}", f"joint_state_rate:={STATE_HZ}.0"],
             stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
     # Readiness is proved by the ROS graph and fresh feedback, not a 0.5 s sleep.
-    deadline = time.monotonic()+12
+    deadline = time.monotonic() + DISCOVERY_SECONDS
     while time.monotonic() < deadline:
+        align_controller_environment(log=log)
         if controller_present():
             return {"started": process.poll() is None, "pid": process.pid,
                     "logfile": str(logfile), "status": read_controller(channel)}
-        require(process.poll() is None, f"控制器启动失败，{failure_hint()} 请查看 {logfile}")
+        code = process.poll()
+        if code == LOCK_BUSY_EXIT:
+            reason = "控制器启动锁已占用"
+            log(f"{reason}，正在连接已有实例。")
+            return {"started": False, "status": _wait_existing(channel, reason, log=log)}
+        if code is not None:
+            raise _startup_error(logfile, offset, f"控制器启动器已退出（退出码 {code}）")
         time.sleep(.1)
-    raise ValueError(f"控制器尚未就绪，{failure_hint()} 请查看 {logfile}。已启动的进程保持运行。")
+    raise _startup_error(logfile, offset, "等待控制器就绪超时，已启动的进程保持运行")
 
 
 def main(argv=None):

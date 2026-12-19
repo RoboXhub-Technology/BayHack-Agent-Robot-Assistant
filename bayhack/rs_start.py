@@ -7,11 +7,16 @@ from . import can_diag, rs_home
 from .rs import operator_lock, require
 
 
+class ControllerAlreadyRunning(ValueError):
+    """The controller appeared during the start preflight."""
+
+
 def _no_controller():
-    require(not list(can_diag.controller_processes()), "已有 Seeed 控制器进程，请勿重复启动")
+    if list(can_diag.controller_processes()):
+        raise ControllerAlreadyRunning("已有 Seeed 控制器进程，请勿重复启动")
     nodes = can_diag.command("ros2", "node", "list", "--no-daemon", "--spin-time", "2", timeout=6)
-    require(not any(n.strip().endswith("/reBotArmController") for n in nodes.splitlines()),
-            "ROS 已发现 Seeed 控制器，请勿重复启动")
+    if any(n.strip().endswith("/reBotArmController") for n in nodes.splitlines()):
+        raise ControllerAlreadyRunning("ROS 已发现 Seeed 控制器，请勿重复启动")
 
 
 def check_controller_start(channel):
