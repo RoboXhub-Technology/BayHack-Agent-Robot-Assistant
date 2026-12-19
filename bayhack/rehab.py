@@ -36,6 +36,8 @@ class Game:
         self.plan = plan
         self.autonomous_channel = autonomous_channel
         self.awaiting_send = False
+        if autonomous_channel is not None:
+            self.stream.person_tracking(False)
         self.name = (initial or plan.start) if plan else ""
         self.level = LevelSession(link, plan.start if plan else None) if link else None
         self.rng = random.SystemRandom()
@@ -193,6 +195,7 @@ class Game:
         require(self._autonomous_clear_sample(self.sample, time.monotonic()),
                 "发令前需要新鲜同步彩深、无手部；得分后用户须留在镜头内")
         self.awaiting_send = False
+        self.stream.person_tracking(False)
 
     def _color_frame(self):
         # During model startup or inference stalls, raw preview is display only.
@@ -323,6 +326,7 @@ class Game:
             time.sleep(.002)
 
     def _auto_move(self, arm, target, move):
+        self.stream.person_tracking(self.score > 0)
         self.target = target
         self.phase = "clear"
         self._reset()
@@ -359,14 +363,14 @@ class Game:
     def run(self, driver):
         self._announce_scoring()
         print("Q 或 Esc 退出。", flush=True)
+        if self.live:
+            driver.batch_feedback = True
         while not self.live or (not self.level and self.sample is None):
             self.poll()
             time.sleep(.004)
         # Camera/model startup can outlast the ROS feedback freshness window.
         # Refresh every motor before taking any snapshot for motion preflight.
-        baseline = driver.feedback_stamps()
-        driver.wait(lambda: all(stamp > old for stamp, old in zip(driver.feedback_stamps(), baseline)),
-                    2., "相机准备后未收到七路新的电机反馈", monitor=self.poll)
+        driver.await_fresh_feedback(after=driver.feedback_stamps(), monitor=self.poll)
         if self.autonomous_channel is not None:
             from .rehab_autonomous import AutonomousArm
             with AutonomousArm(driver, self.autonomous_channel, self.poll, self.check_motion_scene) as arm:

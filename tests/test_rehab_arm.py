@@ -62,6 +62,8 @@ class ArmTests(unittest.TestCase):
             Link(True, True, "ERROR-ACTIVE", 1_000_000, self.ms, self.ms, 0, 0, 0, 0))))
         self.d = d = rs_ros.Driver.__new__(rs_ros.Driver)
         d.node = Mock()
+        d.node.get_clock.return_value.now.side_effect = lambda: NS(nanoseconds=self.ms * 1_000_000)
+        d.motors = {name: NS(joint_name=name, header=NS(stamp=NS(sec=0, nanosec=0))) for name in rs.MOTORS}
         self.cancel = d.node.create_client.return_value.call_async
         self.cancel.side_effect = self.cancel_request
         self.health = use(patch("bayhack.motor_health.HealthGuard")).return_value
@@ -104,6 +106,9 @@ class ArmTests(unittest.TestCase):
 
     def advance(self, node, *, timeout_sec):
         self.ms += 20
+        stamp = NS(sec=self.ms // 1000, nanosec=self.ms % 1000 * 1_000_000)
+        for sample in self.d.motors.values():
+            sample.header.stamp = stamp
         if self.sent and not self.result.done():
             t = min(1., (self.ms-self.t0)/2000)
             positions = tuple(a + (b-a)*t for a, b in zip(self.q0, self.q1))

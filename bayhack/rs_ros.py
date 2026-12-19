@@ -24,6 +24,7 @@ ACTION_TYPES = {
     GRIPPER_ACTION: "control_msgs/action/GripperCommand",
 }
 MAX_AGE = 0.30
+FUTURE_MARGIN = 0.02
 
 
 def has_unique_controller(nodes):
@@ -39,15 +40,23 @@ def status_stamp_ns(status):
     return header.stamp.sec * 1_000_000_000 + header.stamp.nanosec
 
 
+def _feedback_age(name, msg, now):
+    require(msg.joint_name == name, f"{name} 反馈关节名不符，收到 {msg.joint_name!r}")
+    stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+    age = now - stamp
+    require(age >= -FUTURE_MARGIN,
+            f"{name} 反馈时间戳比客户端 ROS 时钟超前 {-age*1000:.1f} ms（允许 {FUTURE_MARGIN*1000:g} ms）")
+    return age
+
+
 def snapshot(status, motors, now):
     # ArmStatus is transient-local and event-driven in the pinned driver.
     # Require recent sensor samples independently, including the gripper.
     require(tuple(status.joint_names) == JOINTS, "ArmStatus 关节顺序不符")
     samples = [motors[name] for name in MOTORS]
     for name, msg in zip(MOTORS, samples):
-        stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
-        require(msg.joint_name == name and -0.02 <= now - stamp <= MAX_AGE,
-                f"{name} 反馈过期、时钟异常或关节名不符")
+        age = _feedback_age(name, msg, now)
+        require(age <= MAX_AGE, f"{name} 反馈过期，源消息已 {age*1000:.1f} ms（上限 {MAX_AGE*1000:g} ms）")
         require(math.isfinite(msg.position) and math.isfinite(msg.velocity), "电机反馈不是有限数值")
     return State(tuple(m.position for m in samples), tuple(m.velocity for m in samples),
                  tuple(m.status_code for m in samples), status.enabled, status.control_loop_active,
@@ -99,6 +108,8 @@ def verify_result(motion, reply):
 
 
 class Driver:
+    batch_feedback = False
+
     def __init__(self, *, wait_for_feedback=True, raw_health=False):
         from .rs_connection import align_controller_environment
         align_controller_environment()
@@ -216,16 +227,31 @@ class Driver:
     def _status(self, msg):
         self.status = msg
 
+    def poll_feedback(self, timeout=0.):
+        self.ros.spin_once(self.node, timeout_sec=timeout)
+        if self.batch_feedback:
+            # There are seven independent motor subscriptions. Give each ready
+            # callback a turn before repainting or checking the whole snapshot.
+            cutoff = time.monotonic() + .008
+            for _ in range(15):
+                self.ros.spin_once(self.node, timeout_sec=0.)
+                if time.monotonic() >= cutoff:
+                    break
+
     def wait(self, ready, seconds, failure, monitor=None):
         deadline = time.monotonic() + seconds
+        if self.batch_feedback:
+            self.poll_feedback()
         while not ready():
             require(time.monotonic() < deadline, failure)
-            self.ros.spin_once(self.node, timeout_sec=0.025)
+            self.poll_feedback(.025)
             # Long service/Action waits must still honor a rehabilitation
             # session's stop request. Cancellation unhooks this callback.
             on_spin = getattr(self, "on_spin", None)
             if on_spin is not None:
                 on_spin()
+                if self.batch_feedback:
+                    self.poll_feedback()
             if monitor is not None:
                 monitor()
 
@@ -244,6 +270,27 @@ class Driver:
     def feedback_stamps(self):
         stamps = (self.motors[name].header.stamp for name in MOTORS)
         return tuple(stamp.sec * 1_000_000_000 + stamp.nanosec for stamp in stamps)
+
+    def await_fresh_feedback(self, *, after, monitor=None):
+        """Wait at idle for seven new samples that are fresh by source time."""
+        failure = "运动预检未收到七路更新且新鲜的电机反馈"
+        ages = {}
+
+        def ready():
+            if self.status is None or any(name not in self.motors for name in MOTORS):
+                return False
+            now = self.node.get_clock().now().nanoseconds / 1e9
+            ages.update((name, _feedback_age(name, self.motors[name], now)) for name in MOTORS)
+            return (max(ages.values()) <= MAX_AGE
+                    and all(stamp > old for stamp, old in zip(self.feedback_stamps(), after)))
+
+        try:
+            self.wait(ready, 2., failure, monitor=monitor)
+        except ValueError as exc:
+            if str(exc) != failure or not ages:
+                raise
+            details = "，".join(f"{name} {age*1000:.1f} ms" for name, age in ages.items())
+            raise ValueError(f"{failure}（上限 {MAX_AGE*1000:g} ms，源消息年龄：{details}）") from exc
 
     def await_feedback(self):
         try:

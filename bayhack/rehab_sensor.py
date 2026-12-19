@@ -77,8 +77,17 @@ class Stream:
         self._preview = None
         self.pending = deque(maxlen=5)
         self.stop = Event()
+        self._person_tracking = Event()
+        self._person_tracking.set()
         self.error = None
         self.overflow = False
+
+    def person_tracking(self, enabled):
+        """Enable pose inference only while the game needs person evidence."""
+        if enabled:
+            self._person_tracking.set()
+        else:
+            self._person_tracking.clear()
 
     def preview(self) -> Frame | None:
         """Peek at the latest unannotated color frame without consuming a sample."""
@@ -153,9 +162,9 @@ class Stream:
                 hands = detector.detect_for_video(image, stamp).hand_landmarks
                 observation = tracker.observe(camera, frame, hands)
                 person_visible = False
-                if not hands and pose_detector is not None:
+                if not hands and pose_detector is not None and self._person_tracking.is_set():
                     poses = pose_detector.detect_for_video(image, stamp).pose_landmarks
-                    person_visible = _person_visible(poses)
+                    person_visible = self._person_tracking.is_set() and _person_visible(poses)
                 with self.lock:
                     self.overflow |= len(self.pending) == self.pending.maxlen
                     self.pending.append(Sample(frame, observation, len(hands), person_visible))
@@ -169,7 +178,11 @@ def gemini(model, serial, *, pose_model=None):
         require(pose_model.is_file(), f"缺少人体姿态模型 {pose_model}，请运行 bash scripts/jetson.sh hand-setup --pose-only")
     # Keep unmatched color frames for 2-D scoring. Motion checks require
     # Sample.paired in addition to fresh observations and operator clearance.
-    with capture_slot(), RgbdCamera(serial=serial, preview=True) as capture:
+    with capture_slot(), ExitStack() as camera_resources:
+        if pose_model is not None:
+            camera_resources.callback(cv2.setNumThreads, cv2.getNumThreads())
+            cv2.setNumThreads(1)
+        capture = camera_resources.enter_context(RgbdCamera(serial=serial, preview=True))
         actual = capture.profile["serial"]
         check_device(capture.device_name, actual, serial)
         print(f"腕部相机 {capture.device_name}，序列号 {actual}", flush=True)

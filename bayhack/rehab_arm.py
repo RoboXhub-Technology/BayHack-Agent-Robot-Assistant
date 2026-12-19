@@ -48,6 +48,7 @@ class RehabArm:
             self.port = self._open_port()
             initial_bus = self.bus = can_sample(self.channel, timeout=.1)
             self.next_check = time.monotonic() + .5
+            self._refresh_after_io()
             self.last = d.feedback_stamps()
             self.reference = d.state().positions
             self.opening = self.reference[6]
@@ -57,6 +58,7 @@ class RehabArm:
             self.reference = start.positions
             self._traffic(initial_bus)
             self.poll()
+            self._refresh_after_io()
             self._watch()
             return self
         except BaseException:
@@ -69,6 +71,10 @@ class RehabArm:
         check_traffic(previous, current)
         self.bus = current
         self.next_check = time.monotonic() + .5
+
+    def _refresh_after_io(self):
+        if self.driver.batch_feedback:
+            self.driver.poll_feedback()
 
     def _watch(self):
         if time.monotonic() >= self.next_check:
@@ -99,6 +105,7 @@ class RehabArm:
         self.busy = True
         try:
             self.poll()
+            self._refresh_after_io()
             yield
         except BaseException:
             # A caller catching the stop inside the with block cannot keep driving.
@@ -110,13 +117,17 @@ class RehabArm:
     def hold(self):
         """Drain a bounded batch without waiting for messages or starting a target."""
         with self._operation():
-            end = time.monotonic() + .004
-            for _ in range(24):
-                self.driver.ros.spin_once(self.driver.node, timeout_sec=0.)
-                self.poll()
+            if self.driver.batch_feedback:
+                # _operation has drained a whole ready batch after UI polling.
                 state = self._watch()
-                if time.monotonic() >= end:
-                    break
+            else:
+                end = time.monotonic() + .004
+                for _ in range(24):
+                    self.driver.ros.spin_once(self.driver.node, timeout_sec=0.)
+                    self.poll()
+                    state = self._watch()
+                    if time.monotonic() >= end:
+                        break
             if time.monotonic() >= self.next_hold:
                 self.driver.check_hold()
                 self.next_hold = time.monotonic() + .35
@@ -184,6 +195,7 @@ class RehabArm:
         d.check_hold()
         self._traffic(bus_before)
         self.poll()
+        self._refresh_after_io()
         self._watch()
         self.reference = final.positions
         self.motion = None
