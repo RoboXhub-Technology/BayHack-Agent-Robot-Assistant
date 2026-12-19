@@ -119,6 +119,10 @@ _PROMPTS = {
               "现场确认所有人已撤离后，点击 NEXT 换姿。", "Click NEXT only when everyone is outside the work area."),
     "moving": ("机械臂正在换姿，请勿靠近", "Arm moving. Keep clear",
                "紧急情况请使用实体急停按钮。", "Use the physical E-stop to stop the arm."),
+    "verifying": ("轨迹已结束，正在核验到位", "Trajectory finished. Checking position",
+                  "请继续收手，看到白圈后再开始。", "Keep your hands out of view until the white circle appears."),
+    "rearm": ("机械臂已到位，请先收手", "Arm in position. Retract your hands",
+              "保持双手退出画面，白圈出现后再伸手。", "Move your hands out of view and wait for the white circle."),
 }
 
 
@@ -166,7 +170,8 @@ def _draw(sample, live, phase, score, progress, target, scoring=Scoring()):
         _alignment_panel(canvas, scoring)
         return canvas
     title, title_en, detail, detail_en = _PROMPTS[phase]
-    caution = phase in ("moving", "check", "clear", "auto_clear", "auto_person", "auto_ready", "depth", "waiting")
+    caution = phase in ("moving", "verifying", "rearm", "check", "clear",
+                        "auto_clear", "auto_person", "auto_ready", "depth", "waiting")
     available = 750 if phase == "ready" else 980
     caption(canvas, title, title_en, 20, 485, 28, _GOLD if caution else _WHITE, _BG, available)
     caption(canvas, detail, detail_en, 20, 524, 20, _MUTED, _BG, available)
@@ -174,7 +179,7 @@ def _draw(sample, live, phase, score, progress, target, scoring=Scoring()):
         _block(canvas, _NEXT, _MINT, 12)
         _label(canvas, "NEXT", 847, 532, .85, _BG, 2)
         cv2.arrowedLine(canvas, (936, 522), (962, 522), _BG, 3, _AA, tipLength=.35)
-    if phase in ("clear", "auto_clear"):
+    if phase in ("clear", "auto_clear", "rearm"):
         cv2.line(canvas, (22, 561), (1002, 561), _LINE, 6, _AA)
         fill = round(980 * min(1., max(0., progress)))
         if fill:

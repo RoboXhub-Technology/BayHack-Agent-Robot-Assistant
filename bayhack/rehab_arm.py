@@ -163,7 +163,36 @@ class RehabArm:
         require(final.settled(motion.end), "互动动作末次反馈尚未停稳或到位")
         return final
 
-    def _move(self, motion, *, verify_travel=True, refresh=None, before_send=None):
+    def _wait_action(self, motion, after_action):
+        d = self.driver
+        succeeded = False
+
+        def ready():
+            nonlocal succeeded
+            if not succeeded and self.port.succeeded():
+                succeeded = True
+                if after_action is not None:
+                    after_action()
+            return succeeded
+
+        def poll_action():
+            # ROS may deliver the final result during spin_once, before the
+            # camera poll. Consume it before treating a frame as in-flight.
+            if after_action is not None:
+                ready()
+            self.poll()
+
+        previous_poll = d.on_spin
+        if after_action is not None:
+            d.on_spin = poll_action
+        try:
+            poll_action()
+            self._watch()
+            d.wait(ready, motion.seconds+2, "互动动作结果超时", self._watch)
+        finally:
+            d.on_spin = previous_poll
+
+    def _move(self, motion, *, verify_travel=True, refresh=None, before_send=None, after_action=None):
         d = self.driver
         self._confirm_pose(motion.start)
         self._prepare_start(motion)
@@ -199,9 +228,7 @@ class RehabArm:
             self.motion = motion
 
         self.port.send(motion, before_send=commit)
-        self.poll()
-        self._watch()
-        d.wait(self.port.succeeded, motion.seconds+2, "互动动作结果超时", self._watch)
+        self._wait_action(motion, after_action)
         self.poll()
         self._watch()
         final = self._arrival(motion)

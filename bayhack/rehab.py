@@ -27,6 +27,7 @@ DISPLAY_GRACE_S = .45
 AUTONOMOUS_VISION_RECOVERY_S = 12.
 AUTONOMOUS_RESULT_GAP_S = .30
 AUTONOMOUS_MOVING_AGE_S = .45
+MOTION_PHASES = ("moving", "verifying")
 
 
 class Game:
@@ -39,6 +40,7 @@ class Game:
         self.plan = plan
         self.autonomous_channel = autonomous_channel
         self.awaiting_send = False
+        self.hand_during_verification = False
         self.vision_waiting = False
         if autonomous_channel is not None:
             self.stream.person_tracking(False)
@@ -54,6 +56,7 @@ class Game:
         self.last_us = -1
         self.last_received = None
         self.arrived = None
+        self.arrived_epoch = None
         self.next_paint = self.next_events = 0.
         self.paint_period = 1. / display_fps
         self.opened = time.monotonic()
@@ -120,7 +123,7 @@ class Game:
     def _invalid(self):
         if self.awaiting_send:
             raise SceneNotReady("发令前视觉帧中断，需重新确认撤手")
-        require(self.phase != "moving", "换姿时相机反馈超时或中断")
+        require(self.phase not in MOTION_PHASES, "换姿时相机反馈超时或中断")
         self._reset()
 
     def _fresh(self, sample, now, *, in_transit=False):
@@ -143,13 +146,29 @@ class Game:
         if self.level and self.level.poll(self.name, moving=self.phase == "moving"):
             self._level_changed()
 
+    def _watch_motion_hands(self, hands):
+        if hands == 0:
+            return
+        require(self.phase == "verifying", "换姿期间画面出现手部")
+        if not self.hand_during_verification:
+            print("到位核验期间识别到手部，请继续收手，等白圈出现后再开始。", flush=True)
+        self.hand_during_verification = True
+
+    def _before_arrival(self, frame):
+        return (self.arrived is not None and frame.received_at <= self.arrived
+                or self.arrived_epoch is not None and frame.host_epoch_s is not None
+                and frame.host_epoch_s <= self.arrived_epoch)
+
     def _observe(self, sample, now):
         frame, obs = sample.frame, sample.observation
+        before_arrival = self._before_arrival(frame)
+        if self.autonomous_channel is not None and before_arrival:
+            return  # Old inference cannot affect scoring, clearance or a later goal.
         fresh = self._fresh(sample, now)
-        if self.autonomous_channel is not None and self.phase == "moving" and not fresh:
+        if self.autonomous_channel is not None and self.phase in MOTION_PHASES and not fresh:
             # A late result cannot renew visual authorization. An observed
-            # hand still aborts, and the last accepted pair remains on deadline.
-            require(sample.hands == 0, "换姿期间画面出现手部")
+            # hand is still handled, and the last accepted pair stays on deadline.
+            self._watch_motion_hands(sample.hands)
             return
         if (not obs.valid or frame.device_us <= self.last_us or not fresh
                 or (self.last_received is not None and frame.received_at <= self.last_received)):
@@ -170,9 +189,9 @@ class Game:
             if not self._autonomous_clear_sample(sample, now):
                 raise SceneNotReady("发令前手部、人体或同步彩深条件发生变化")
             return
-        if self.phase == "moving" or (self.arrived is not None and frame.received_at <= self.arrived):
+        if self.phase in MOTION_PHASES or before_arrival:
             # A frame acquired in transit may finish inference after the Action.
-            require(sample.hands == 0, "换姿期间画面出现手部")
+            self._watch_motion_hands(sample.hands)
             require(self.last_pair is not None and self._fresh(self.last_pair, now, in_transit=True),
                     "换姿期间同步深度中断")
             return
@@ -189,6 +208,11 @@ class Game:
                     self.phase = "clear"
                     self._reset()
                 print(f"命中 {self.score} 次，距画面中心 {obs.distance_px:.1f} 像素。请将手撤出画面和运动区。", flush=True)
+        elif self.phase == "rearm":
+            if sample.hands == 0 and sample.paired:
+                self._clearance(frame.received_at)
+            else:
+                self._reset()
         elif self.phase in ("clear", "ready", "auto_ready"):
             # RGB alone can earn a point, but cannot establish a clear work area.
             if self.autonomous_channel is not None:
@@ -221,8 +245,13 @@ class Game:
                 or not isinstance(self.stream.preview(), Frame)):
             raise SceneNotReady("发令前需要新鲜同步彩深、无手部；得分后用户须留在镜头内")
         self.awaiting_send = False
+        self.hand_during_verification = False
         self.phase = "moving"
         self.stream.person_tracking(False)
+
+    def _action_finished(self):
+        self.phase = "verifying"
+        print("控制器已返回轨迹执行成功，正在核验实测位置。", flush=True)
 
     def _color_frame(self):
         # During model startup or inference stalls, raw preview is display only.
@@ -238,6 +267,8 @@ class Game:
         phase = "auto_ready" if self.phase == "preparing" else self.phase
         # The display grace period never extends a sample's validity.
         if not self.sample or now-self.last_received >= DISPLAY_GRACE_S:
+            phase = "waiting"
+        elif self.autonomous_channel is not None and phase == "align" and self._before_arrival(self.sample.frame):
             phase = "waiting"
         elif self.presented and self.last_us < self.presented.frame.device_us:
             # A delayed detection can finish behind the displayed startup
@@ -290,7 +321,7 @@ class Game:
             if silence < 2.:
                 return
             message = "腕部相机连续两秒无新鲜检测结果"
-            if self.autonomous_channel is not None and self.phase != "moving":
+            if self.autonomous_channel is not None and self.phase not in MOTION_PHASES:
                 # Waiting at the current pose is safe. Every stale frame has
                 # already reset the clearance, so recovery needs a new one.
                 if not self.vision_waiting:
@@ -313,7 +344,7 @@ class Game:
         now = time.monotonic()
         for sample in samples:
             self._observe(sample, now)
-        if (self.sample is not None and not self._fresh(self.sample, now, in_transit=self.phase == "moving")
+        if (self.sample is not None and not self._fresh(self.sample, now, in_transit=self.phase in MOTION_PHASES)
                 and not self._keep_progress(now)):
             self._invalid()
         self._check_vision_timeout(now)
@@ -321,7 +352,7 @@ class Game:
             self.next_events = now+.012
             self._event(self.view.poll())
         self._commands()
-        if self.phase == "moving":
+        if self.phase in MOTION_PHASES:
             if self.autonomous_channel is not None:
                 require(isinstance(self.stream.preview(), Frame), "换姿时相机取流中断")
             require(self.last_pair is not None and self._fresh(self.last_pair, time.monotonic(), in_transit=True),
@@ -400,12 +431,21 @@ class Game:
             finally:
                 self.awaiting_send = False
             self.arrived = time.monotonic()
+            self.arrived_epoch = time.time()
+            if target != "Fold":
+                print(f"训练姿态 {target} 已核验到位。", flush=True)
             return
 
     def play_autonomous(self, arm):
         self._auto_move(arm, "Fold", arm.fold)
         self._auto_move(arm, "Pose 1", arm.move_random)
         while True:
+            if self.hand_during_verification:
+                self.phase = "rearm"
+                self._reset()
+                while self.progress < 1.:
+                    arm.hold()
+                    time.sleep(.002)
             self.phase = "align"
             self._reset()
             scored = self.score
@@ -427,7 +467,8 @@ class Game:
         driver.await_fresh_feedback(after=driver.feedback_stamps(), monitor=self.poll)
         if self.autonomous_channel is not None:
             from .rehab_autonomous import AutonomousArm
-            with AutonomousArm(driver, self.autonomous_channel, self.poll, self.check_motion_scene) as arm:
+            with AutonomousArm(driver, self.autonomous_channel, self.poll, self.check_motion_scene,
+                               action_finished=self._action_finished) as arm:
                 self.play_autonomous(arm)
             return
         with RehabArm(driver, self.plan.channel, self.poll,

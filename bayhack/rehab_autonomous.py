@@ -49,9 +49,10 @@ class AutonomousArm(RehabArm):
 
     hold_tolerance = TOLERANCE
 
-    def __init__(self, driver, channel, poll, check_scene):
+    def __init__(self, driver, channel, poll, check_scene, *, action_finished=None):
         super().__init__(driver, channel, poll)
         self.check_scene = check_scene
+        self.action_finished = action_finished
         self.rng = random.SystemRandom()
         self.fold_verified = False
 
@@ -95,7 +96,7 @@ class AutonomousArm(RehabArm):
             motion, _ = folded_motion(self._watch().positions)
             print("已规划 Seeed 折叠零位，六轴目标 rad [0, 0, 0, 0, 0, 0]。", flush=True)
             final = self._move(motion, verify_travel=False, refresh=lambda positions: folded_motion(positions)[0],
-                               before_send=self.check_scene)
+                               before_send=self.check_scene, after_action=self.action_finished)
             self.fold_verified = True
             measured = [round(math.degrees(angle), 3) for angle in final.positions[:6]]
             print(f"折叠到位已核验，J1–J6 实测（度）{measured}。", flush=True)
@@ -113,4 +114,5 @@ class AutonomousArm(RehabArm):
                       f"最低连杆原点 {geometry['min_height_mm']:.1f} mm。", flush=True)
                 return checked
 
-            return self._move(motion, refresh=refresh, before_send=self.check_scene)
+            return self._move(motion, refresh=refresh, before_send=self.check_scene,
+                              after_action=self.action_finished)

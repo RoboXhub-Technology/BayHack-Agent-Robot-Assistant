@@ -20,7 +20,7 @@ class AutonomousGameTests(unittest.TestCase):
         self.addCleanup(stack.close)
         stack.enter_context(redirect_stdout(StringIO()))
         self.now = 1.
-        clock = SimpleNamespace(monotonic=lambda: self.now, sleep=self.advance)
+        clock = SimpleNamespace(monotonic=lambda: self.now, time=lambda: self.now, sleep=self.advance)
         stack.enter_context(patch.object(rehab, "time", clock))
         self.image = np.zeros((48, 64, 3), np.uint8)
         self.depth = np.full((48, 64), .42, np.float32)
@@ -82,10 +82,15 @@ class AutonomousGameTests(unittest.TestCase):
         self.frame(person=False)
         with self.assertRaisesRegex(ValueError, "出现手部"):
             self.frame(hands=1)
+        self.game.arrived = self.now
+        self.game.phase = "align"
+        self.frame(hands=1, age=.16)
+        self.assertEqual(self.game.score, 0)  # Captured before verified arrival.
 
     def test_fold_and_initial_target_precede_scoring_then_each_point_authorizes_one_move(self):
         sent = []
         candidate_clear_frames = []
+        rearm_frames = []
         score_frames = 0
         fold_attempts = 0
 
@@ -100,6 +105,10 @@ class AutonomousGameTests(unittest.TestCase):
                 if self.game.phase == "clear":
                     candidate_clear_frames.append(self.now)
                 return [self.sample(person=self.game.score > 0)], False
+            if self.game.phase == "rearm":
+                sample = self.sample()
+                rearm_frames.append(sample.frame.received_at)
+                return [sample], False
             return [self.sample(person=self.game.score > 0)], False
 
         def move(kind):
@@ -118,6 +127,10 @@ class AutonomousGameTests(unittest.TestCase):
             # Drain a transit observation after the wrist view changes.
             self.stream.read.side_effect = None
             self.frame(person=False)
+            self.game._action_finished()
+            if kind == "random" and self.game.score == 0:
+                self.frame(hands=1)
+                self.assertEqual(self.game.score, 0)
             self.stream.read.side_effect = sense
 
         self.stream.read.side_effect = sense
@@ -127,6 +140,7 @@ class AutonomousGameTests(unittest.TestCase):
         self.assertEqual(sent, [("fold", 0), ("random", 0), ("random", 1)])
         self.assertEqual(fold_attempts, 2)
         self.assertEqual(score_frames, 1)
+        self.assertGreaterEqual(rearm_frames[-1]-rearm_frames[0], rehab.CLEAR_S)
 
     def test_autonomous_cli_stays_distinct_from_existing_modes(self):
         with patch.object(rehab, "run") as run, redirect_stderr(StringIO()):
