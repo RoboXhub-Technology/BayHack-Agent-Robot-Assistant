@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# The official controller and operator protection are managed at the station.
+set -eo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+
+live=0
+for arg in "$@"; do
+    case "$arg" in
+        -h|--help)
+            echo "bash scripts/rehab.sh [--orbbec-serial SERIAL]  仅用 Gemini 336L 和语音计分"
+            echo "bash scripts/rehab.sh --execute --plan FILE     真机每段须操作员点击 NEXT"
+            echo "均订阅 /bayhack/voice_text，收到 停止 退出。默认 ROS 域 42、仅本机。"
+            echo "首次安装手部环境用 bash scripts/jetson.sh hand-setup"
+            exit 0 ;;
+        --execute) live=1 ;;
+    esac
+done
+python=.runtime/hand-venv/bin/python
+if [[ ! -x "$python" ]]; then
+    echo "缺少手部环境。请先运行 bash scripts/jetson.sh hand-setup" >&2
+    exit 1
+fi
+source /opt/ros/humble/setup.bash
+if (( live )); then
+    source "$HOME/rebotarm_ros2/install/setup.bash"
+fi
+export ROS_LOCALHOST_ONLY="${ROS_LOCALHOST_ONLY:-1}" ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-42}"
+exec "$python" -m bayhack.rehab "$@"

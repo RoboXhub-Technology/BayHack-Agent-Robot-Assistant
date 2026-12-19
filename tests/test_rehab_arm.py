@@ -1,0 +1,309 @@
+"""Use the real ROS wait and ActionPort logic on a synthetic, isolated bus."""
+from concurrent.futures import Future
+from contextlib import ExitStack, redirect_stdout
+from dataclasses import replace
+from io import StringIO
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace as NS
+import unittest
+from unittest.mock import Mock, patch
+
+from bayhack import rehab, rehab_arm, rs, rs_guard, rs_ros, sequence_arm
+from bayhack.can_diag import Adapter, Link
+from bayhack.rehab_plan import Edge, Plan
+from bayhack.rehab_sensor import Sample
+from bayhack.rehab_stop import StopInput, StopRequested
+from bayhack.rehab_vision import Observation
+
+
+START = (0., .1, .2, 0., 0., 0., -.001)
+END = (*START[:5], .12, START[6])
+MOVE = rs.Motion("rehab", START, END, 2)
+HELD = rs.State(START, (0.,)*7, rs.ENABLED_CODES, True, True, "mit", "IDLE", ())
+
+
+def done(value):
+    f = Future()
+    f.set_result(value)
+    return f
+
+
+class Stop(KeyboardInterrupt):
+    pass
+
+
+class ArmTests(unittest.TestCase):
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        use = stack.enter_context
+        root = Path(use(TemporaryDirectory()))
+        use(patch.object(rs_guard, "LATCH", root/"test.inhibit"))
+        self.ms = 0
+        self.clock = NS(monotonic=lambda: self.ms / 1000)
+        for module in (rehab_arm, rs_ros, sequence_arm):
+            use(patch.object(module, "time", self.clock))
+        use(patch.dict(sys.modules, {
+            "action_msgs.srv": NS(CancelGoal=NS(Request=lambda: NS(goal_info=NS()))),
+            "control_msgs.action": NS(
+                FollowJointTrajectory=NS(Goal=lambda: NS(trajectory=NS())), GripperCommand=NS()),
+            "rclpy.action": NS(ActionClient=self.action_client),
+            "trajectory_msgs.msg": NS(JointTrajectoryPoint=lambda: NS(time_from_start=NS())),
+            "unique_identifier_msgs.msg": NS(UUID=NS),
+        }))
+        self.bus = use(patch.object(rehab_arm, "can_sample", side_effect=lambda *a, **k: (
+            Adapter("can2", "1-2.1", "8", 11),
+            Link(True, True, "ERROR-ACTIVE", 1_000_000, self.ms, self.ms, 0, 0, 0, 0))))
+        self.d = d = rs_ros.Driver.__new__(rs_ros.Driver)
+        d.node = Mock()
+        self.cancel = d.node.create_client.return_value.call_async
+        self.cancel.side_effect = self.cancel_request
+        self.health = use(patch("bayhack.motor_health.HealthGuard")).return_value
+        self.health.ready.return_value = True
+        d.ros = NS(spin_once=Mock(side_effect=self.advance))
+        d.status = object()
+        d.identity = Mock(return_value="can2")
+        d.check_actions = Mock()
+        d.single_source = Mock()
+        d.check_sources = Mock()
+        d.feedback_stamps = lambda: (self.ms * 1_000_000,) * 7
+        d.health = None
+        self.state = HELD
+        d.state = lambda: self.state
+        self.sent = []
+        self.lost_ack = self.stale_status = False
+        self.poll = Mock()
+        self.arm = rehab_arm.RehabArm(d, "can2", self.poll)
+
+    def action_client(self, node, kind, endpoint):
+        def send(goal, *, goal_uuid):
+            self.assertTrue(rs_guard.inhibited())
+            self.assertEqual(endpoint, rs_ros.TRAJECTORY_ACTION)
+            self.assertTrue(self.d.health.before_send.called)
+            self.assertTrue(self.d.health.check_hold.called)
+            self.t0 = self.ms
+            self.q0 = self.state.positions
+            point, = goal.trajectory.points
+            self.q1 = (*point.positions, self.q0[-1])
+            self.sent.append(goal_uuid)
+            self.result = Future()
+            return Future() if self.lost_ack else done(NS(accepted=True, get_result_async=lambda: self.result))
+        return NS(server_is_ready=lambda: True, send_goal_async=send)
+
+    def cancel_request(self, request):
+        self.assertIsNone(self.d.on_spin)
+        self.assertIs(request.goal_info.goal_id, self.sent[-1])
+        return done(NS(return_code=0))
+
+    def advance(self, node, *, timeout_sec):
+        self.ms += 20
+        if self.sent and not self.result.done():
+            t = min(1., (self.ms-self.t0)/2000)
+            positions = tuple(a + (b-a)*t for a, b in zip(self.q0, self.q1))
+            self.state = replace(HELD, positions=positions, state="TRAJ_RUNNING" if t < 1 else "IDLE")
+            if t == 1:
+                if not self.stale_status:
+                    self.d.status = object()
+                self.result.set_result(NS(status=4, result=NS(error_code=0, error_string="")))
+
+    def test_roundtrip_requires_fresh_hold_between_unique_targets(self):
+        with self.arm as arm:
+            self.assertEqual(arm.hold(), HELD)
+            self.d.ros.spin_once.assert_called_with(self.d.node, timeout_sec=0.)
+            self.assertEqual(arm.move(MOVE).positions, END)
+            self.assertGreaterEqual(self.ms-self.t0, 2350)
+            self.assertTrue(rs_guard.inhibited())
+            self.assertEqual(arm.hold().positions, END)
+            self.assertEqual(arm.move(rs.Motion("rehab", END, START, 2)), HELD)
+        self.assertEqual(len(self.sent), 2)
+        self.assertNotEqual(*self.sent)
+        self.assertGreaterEqual(self.poll.call_count, self.d.ros.spin_once.call_count)
+        self.health.close.assert_called_once()
+        self.cancel.assert_not_called()
+        self.assertFalse(rs_guard.inhibited())
+
+    def game_session(self, *, interrupt=False):
+        plan = Plan("can2", "fixture", True, "A", {"A": START, "B": END},
+                    (Edge("A", "B", 2), Edge("B", "A", 2)))
+        stream, view, signal = Mock(), Mock(), StopInput()
+        self.clock.sleep = lambda seconds: setattr(self, "ms", self.ms + round(seconds*1000))
+        with patch.object(rehab, "time", self.clock), redirect_stdout(StringIO()):
+            game = rehab.Game(stream, view, signal, plan)
+            self.clicks = []
+            def read():
+                self.assertLess(self.ms, 16000, "game stalled")
+                if self.ms <= game.last_us/1000:
+                    return [], False
+                if interrupt and self.state.state == "TRAJ_RUNNING":
+                    signal.receive(NS(data="停止"))
+                hit = game.phase == "align"
+                frame = NS(device_us=self.ms*1000, received_at=self.ms/1000, host_epoch_s=None)
+                observation = Observation(tip=(50, 50) if stream.select.called else None,
+                                          hit=hit, distance_mm=5. if hit else None, circle=() if hit else None)
+                return [Sample(frame, observation, int(hit))], False
+
+            def ui():
+                if game.phase == "select":
+                    return ("select", (50, 50))
+                if game.score == 2:
+                    signal.receive(NS(data="停止"))
+                if game.phase == "ready" and not game.confirmed:
+                    self.assertEqual(len(self.sent), game.score)
+                    self.clicks.append(game.target)
+                    return ("next", None)
+                return None
+
+            stream.read.side_effect = read
+            view.poll.side_effect = ui
+            with self.assertRaises(StopRequested):
+                game.run(self.d)
+            stream.select.assert_called_once()
+            return game
+
+    def test_two_full_rounds_one_click_per_move_with_real_action_adapter(self):
+        game = self.game_session()
+        self.assertEqual(game.score, 2)
+        self.assertEqual(self.clicks, ["B", "A"])
+        self.assertEqual(len(self.sent), 2)
+        self.cancel.assert_not_called()
+        self.assertFalse(rs_guard.inhibited())
+
+    def test_voice_during_running_action_cancels_own_uuid_and_inhibits(self):
+        game = self.game_session(interrupt=True)
+        self.assertEqual(game.score, 0)
+        self.assertEqual(self.clicks, ["B"])
+        self.assertEqual(len(self.sent), 1)
+        self.cancel.assert_called_once()
+        self.assertTrue(rs_guard.inhibited())
+
+    def test_registered_origin_is_checked_again_at_dispatch(self):
+        plan = Plan("can2", "fixture", True, "A", {"A": START}, ())
+        self.arm.check_origin = lambda q: plan.check_pose("A", q)
+        measured = (.024, *START[1:])
+        self.state = replace(HELD, positions=measured)
+        def drift():
+            self.state = replace(HELD, positions=(.027, *START[1:]))
+        self.health.before_send.side_effect = drift
+        with self.assertRaisesRegex(ValueError, "joint1"), self.arm as arm:
+            arm.move(replace(MOVE, start=measured))
+        self.assertFalse(self.sent)
+
+    def test_hold_drift_latches_without_sending(self):
+        with self.assertRaisesRegex(ValueError, "joint4"), self.arm as arm:
+            self.state = replace(HELD, positions=(*START[:3], .02, *START[4:]))
+            arm.hold()
+        self.assertTrue(rs_guard.inhibited())
+        self.assertFalse(self.sent)
+
+    def test_existing_latch_never_touched(self):
+        rs_guard.latch("prior")
+        with self.assertRaisesRegex(ValueError, "已锁定"), self.arm:
+            self.fail("unexpected startup")
+        self.assertIn("prior", rs_guard.LATCH.read_text(encoding="utf-8"))
+        self.d.identity.assert_not_called()
+        self.health.start.assert_not_called()
+
+    def test_stop_during_startup_does_not_arm_or_latch(self):
+        self.health.ready.return_value = False
+        self.poll.side_effect = [None, Stop()]
+        with self.assertRaises(Stop), self.arm:
+            self.fail("unexpected startup")
+        self.assertIsNone(self.d.on_spin)
+        self.assertFalse(rs_guard.inhibited())
+        self.assertFalse(self.sent)
+
+    def test_stop_and_simultaneous_driver_failure_cannot_clear_marker(self):
+        with self.assertRaisesRegex(ValueError, "驱动未就绪"), self.arm as arm:
+            arm.move(MOVE)
+            self.state = replace(self.state, enabled=False)
+            self.poll.side_effect = Stop
+            arm.hold()
+        self.assertTrue(rs_guard.inhibited())
+        self.cancel.assert_not_called()
+
+    def test_stop_after_latch_and_can_drain_before_send_does_not_dispatch(self):
+        def stop():
+            if self.health.before_send.called:
+                self.assertTrue(rs_guard.inhibited())
+                raise Stop
+        self.poll.side_effect = stop
+        with self.assertRaises(Stop), self.arm as arm:
+            arm.move(MOVE)
+        self.assertFalse(self.sent)
+        self.cancel.assert_not_called()
+        self.assertFalse(rs_guard.inhibited())
+
+    def test_stop_after_verified_goal_preserves_clean_exit(self):
+        with self.assertRaises(Stop), self.arm as arm:
+            arm.move(MOVE)
+            self.poll.side_effect = Stop
+            arm.hold()
+        self.cancel.assert_not_called()
+        self.assertFalse(rs_guard.inhibited())
+
+    def test_stop_while_running_cancels_once_even_if_caught_inside_session(self):
+        def stop():
+            if self.state.state == "TRAJ_RUNNING":
+                raise Stop
+        self.poll.side_effect = stop
+        with self.arm as arm:
+            with self.assertRaises(Stop):
+                arm.move(MOVE)
+            with self.assertRaises(ValueError):
+                arm.move(MOVE)
+        self.assertEqual(len(self.sent), 1)
+        self.cancel.assert_called_once()
+        self.assertTrue(rs_guard.inhibited())
+
+    def test_lost_ack_cancels_only_own_goal(self):
+        self.lost_ack = True
+        with self.assertRaisesRegex(ValueError, "接收目标超时"), self.arm as arm:
+            arm.move(MOVE)
+        self.cancel.assert_called_once()
+        self.assertTrue(rs_guard.inhibited())
+
+    def test_missing_idle_after_success_stays_locked(self):
+        self.stale_status = True
+        with self.assertRaisesRegex(ValueError, "IDLE"), self.arm as arm:
+            arm.move(MOVE)
+        self.cancel.assert_not_called()
+        self.assertTrue(rs_guard.inhibited())
+
+    def test_interlock_failure_during_motion_cancels_and_latches(self):
+        def drop_interlock():
+            if self.sent:
+                raise RuntimeError("interlock")
+        self.poll.side_effect = drop_interlock
+        with self.assertRaisesRegex(RuntimeError, "interlock"), self.arm as arm:
+            arm.move(MOVE)
+        self.cancel.assert_called_once()
+        self.assertTrue(rs_guard.inhibited())
+
+    def test_no_unlock_after_late_health_failure(self):
+        self.health.close.side_effect = ValueError("late fault")
+        with self.assertRaisesRegex(ValueError, "late fault"), self.arm as arm:
+            arm.move(MOVE)
+        self.assertTrue(rs_guard.inhibited())
+
+    def test_correct_goal_does_not_override_post_result_fault(self):
+        def lose_hold():
+            if self.sent and self.result.done():
+                self.d.health.check_hold.side_effect = ValueError("hold failed")
+        self.poll.side_effect = lose_hold
+        with self.assertRaisesRegex(ValueError, "hold failed"), self.arm as arm:
+            arm.move(MOVE)
+        self.assertEqual(len(self.sent), 1)
+        self.cancel.assert_not_called()
+        self.assertTrue(rs_guard.inhibited())
+
+    def test_disallowed_motion_cannot_reach_the_action_client(self):
+        for change in (dict(name="wrist_demo"), dict(seconds=None), dict(seconds=True),
+                       dict(seconds=1), dict(seconds=31),
+                       dict(end=(*END[:6], .01)), dict(end=(*END[:5], .21, END[6])),
+                       dict(end=(*END[:5], .31, END[6]), seconds=4), dict(end=START),
+                       dict(end=(float("nan"), *END[1:]))):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                rehab_arm._checked_motion(replace(MOVE, **change))
+        self.assertFalse(self.sent)

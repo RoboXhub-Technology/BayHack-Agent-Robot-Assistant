@@ -157,6 +157,11 @@ class Driver:
         while not ready():
             require(time.monotonic() < deadline, failure)
             self.ros.spin_once(self.node, timeout_sec=0.025)
+            # Long service/Action waits must still honor a rehabilitation
+            # session's stop request. Cancellation unhooks this callback.
+            on_spin = getattr(self, "on_spin", None)
+            if on_spin is not None:
+                on_spin()
             if monitor is not None:
                 monitor()
 
