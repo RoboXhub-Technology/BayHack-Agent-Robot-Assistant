@@ -20,20 +20,25 @@ ZERO_TOLERANCE = .01
 class ActionPort:
     """One outstanding UUID. Keep it even if the acknowledgement is lost."""
 
-    def __init__(self, driver):
+    def __init__(self, driver, *, trajectory_only=False):
         from action_msgs.srv import CancelGoal
-        from control_msgs.action import FollowJointTrajectory, GripperCommand
+        from control_msgs.action import FollowJointTrajectory
         from rclpy.action import ActionClient
 
+        require(type(trajectory_only) is bool, "trajectory_only 需为布尔值")
         self.driver = driver
+        self.trajectory_only = trajectory_only
         self.clients = {}
         self.current = None
-        for gripper, kind, endpoint in ((False, FollowJointTrajectory, TRAJECTORY_ACTION),
-                                        (True, GripperCommand, GRIPPER_ACTION)):
+        actions = [(False, FollowJointTrajectory, TRAJECTORY_ACTION)]
+        if not trajectory_only:
+            from control_msgs.action import GripperCommand
+            actions.append((True, GripperCommand, GRIPPER_ACTION))
+        for gripper, kind, endpoint in actions:
             client = ActionClient(driver.node, kind, endpoint)
             cancel = driver.node.create_client(CancelGoal, endpoint + "/_action/cancel_goal")
             self.clients[gripper] = client, cancel
-        driver.wait(self.available, 3, "轨迹、夹爪或取消接口未就绪")
+        driver.wait(self.available, 3, "六轴轨迹或取消接口未就绪" if trajectory_only else "轨迹、夹爪或取消接口未就绪")
 
     def available(self):
         return all(client.server_is_ready() and cancel.service_is_ready()
@@ -42,6 +47,9 @@ class ActionPort:
     def send(self, motion, *, before_send=None):
         from unique_identifier_msgs.msg import UUID
 
+        if self.trajectory_only:
+            require(not motion.gripper and len(motion.start) == len(motion.end) == 7
+                    and motion.start[6] == motion.end[6], "六轴轨迹端口禁止夹爪动作")
         require(self.current is None and self.available(), "已有在途动作或接口离线")
         _, endpoint, goal = build_goal(motion)
         self.driver.single_source(endpoint + "/_action/status")

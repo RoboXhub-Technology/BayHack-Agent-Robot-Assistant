@@ -36,6 +36,10 @@ class RehabArm:
         self.port = self.marker = self.motion = None
         self.closed = self.busy = False
 
+    def _open_port(self):
+        self.driver.check_actions()
+        return ActionPort(self.driver)
+
     def __enter__(self):
         require(not self.closed and self.port is None, "互动会话已开始或结束")
         guard.require_unlocked()
@@ -45,8 +49,7 @@ class RehabArm:
             self.poll()
             guard.check_channel(d, self.channel)
             d.start_health(self.channel)
-            d.check_actions()
-            self.port = ActionPort(d)
+            self.port = self._open_port()
             initial_bus = self.bus = can_sample(self.channel, timeout=.1)
             self.next_check = time.monotonic() + .5
             self.last = d.feedback_stamps()
@@ -131,13 +134,26 @@ class RehabArm:
         with self._operation():
             return self._move(_checked_motion(motion))
 
+    def _prepare_start(self, motion):
+        self.driver.fresh_settled(ENABLED_CODES, motion.start, 1, self._watch)
+
+    def _check_start(self, state, motion):
+        state.check_start(motion, ENABLED_CODES)
+
+    def _arrival(self, motion):
+        d = self.driver
+        d.fresh_settled(ENABLED_CODES, motion.end, 2, self._watch, after_status=self.before_action)
+        final = guard.stationary(d, reference=motion.end, monitor=self._watch)
+        require(final.settled(motion.end), "互动动作末次反馈尚未停稳或到位")
+        return final
+
     def _move(self, motion):
         d = self.driver
         guard.stationary(d, reference=motion.start, monitor=self._watch)
-        d.fresh_settled(ENABLED_CODES, motion.start, 1, self._watch)
+        self._prepare_start(motion)
         d.check_sources()
         d.check_hold()
-        self._watch().check_start(motion, ENABLED_CODES)
+        self._check_start(self._watch(), motion)
         self.poll()
         if self.marker is None:
             require(guard.latch(f"{self.channel} 互动动作未确认，请核查工位"), "已有动作锁")
@@ -149,13 +165,13 @@ class RehabArm:
             d.check_hold()
             self.poll()
             state = self._watch()
-            state.check_start(motion, ENABLED_CODES)
+            self._check_start(state, motion)
             require(any(abs(q-b) > tol for q, b, tol in zip(state.positions[:6], motion.end, TOLERANCE)),
                     "目标与实测起点过近，无法验证运动")
             self.before_action = d.status
             self.poll()
             d.check_health()
-            self._watch().check_start(motion, ENABLED_CODES)
+            self._check_start(self._watch(), motion)
             self.poll()  # A stop may arrive during the bounded CAN drain.
             self.motion = motion
 
@@ -165,9 +181,7 @@ class RehabArm:
         d.wait(self.port.succeeded, motion.seconds+2, "互动动作结果超时", self._watch)
         self.poll()
         self._watch()
-        d.fresh_settled(ENABLED_CODES, motion.end, 2, self._watch, after_status=self.before_action)
-        final = guard.stationary(d, reference=motion.end, monitor=self._watch)
-        require(final.settled(motion.end), "互动动作末次反馈尚未停稳或到位")
+        final = self._arrival(motion)
         d.check_hold()
         self._traffic(bus_before)
         self.poll()

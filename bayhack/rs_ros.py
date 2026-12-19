@@ -54,14 +54,15 @@ def snapshot(status, motors, now):
 
 
 def build_goal(motion):
-    from control_msgs.action import FollowJointTrajectory, GripperCommand
-    from trajectory_msgs.msg import JointTrajectoryPoint
     if motion.gripper:
+        from control_msgs.action import GripperCommand
         goal = GripperCommand.Goal()
         goal.command.position = motion.end[6]
         # Upstream uses max_effort only for reporting stalls, not torque limiting.
         goal.command.max_effort = 1.0
         return GripperCommand, GRIPPER_ACTION, goal
+    from control_msgs.action import FollowJointTrajectory
+    from trajectory_msgs.msg import JointTrajectoryPoint
     goal = FollowJointTrajectory.Goal()
     goal.trajectory.joint_names = list(JOINTS)
     point = JointTrajectoryPoint()
@@ -220,17 +221,21 @@ class Driver:
         require(len(sources) == 1 and sources[0].node_name == DRIVER and sources[0].node_namespace == "/",
                 f"反馈或 Action 来源不唯一或非官方节点 {topic}")
 
-    def check_actions(self):
+    def check_actions(self, *, trajectory_only=False):
         from rclpy.action.graph import get_action_server_names_and_types_by_node
+
+        require(type(trajectory_only) is bool, "trajectory_only 需为布尔值")
+        actions = {TRAJECTORY_ACTION: ACTION_TYPES[TRAJECTORY_ACTION]} if trajectory_only else ACTION_TYPES.copy()
 
         def advertised():
             action_types = dict(get_action_server_names_and_types_by_node(self.node, DRIVER, "/"))
-            return all(action_types.get(name) == [kind] for name, kind in ACTION_TYPES.items())
+            return all(action_types.get(name) == [kind] for name, kind in actions.items())
 
-        self.wait(advertised, 3, "官方 RS 节点没有公布六轴或夹爪 Action，请核对驱动版本及 ROS 域")
-        for endpoint in ACTION_TYPES:
+        expected = "六轴" if trajectory_only else "六轴或夹爪"
+        self.wait(advertised, 3, f"官方 RS 节点没有公布{expected} Action，请核对驱动版本及 ROS 域")
+        for endpoint in actions:
             self.single_source(endpoint + "/_action/status")
-        return ACTION_TYPES.copy()
+        return actions
 
     def describe(self, *, check_actions=False):
         report = {"model": "rs", "channel": self.identity(), "motor_order": MOTORS,

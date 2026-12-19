@@ -1,6 +1,6 @@
 """Use the real ROS wait and ActionPort logic on a synthetic, isolated bus."""
 from concurrent.futures import Future
-from contextlib import ExitStack, redirect_stdout
+from contextlib import ExitStack, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from io import StringIO
 from pathlib import Path
@@ -13,7 +13,7 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
-from bayhack import rehab, rehab_arm, rs, rs_guard, rs_ros, sequence_arm
+from bayhack import rehab, rehab_arm, rs, rs_guard, rs_move, rs_ros, sequence_arm
 from bayhack.can_diag import Adapter, Link
 from bayhack.rehab_plan import Edge, Plan
 from bayhack.rehab_sensor import Sample
@@ -47,7 +47,7 @@ class ArmTests(unittest.TestCase):
         use(patch.object(rs_guard, "LATCH", root/"test.inhibit"))
         self.ms = 0
         self.clock = NS(monotonic=lambda: self.ms / 1000)
-        for module in (rehab_arm, rs_ros, sequence_arm):
+        for module in (rehab_arm, rs_move, rs_ros, sequence_arm):
             use(patch.object(module, "time", self.clock))
         use(patch.dict(sys.modules, {
             "action_msgs.srv": NS(CancelGoal=NS(Request=lambda: NS(goal_info=NS()))),
@@ -127,6 +127,152 @@ class ArmTests(unittest.TestCase):
         self.health.close.assert_called_once()
         self.cancel.assert_not_called()
         self.assertFalse(rs_guard.inhibited())
+
+    def single(self, *, adapter=None, deadline=15.):
+        return rs_move._SingleMoveArm(self.d, "can2", MOVE, adapter or self.bus()[0], deadline)
+
+    def test_single_interactive_preview_to_one_verified_goal(self):
+        terminal = StringIO()
+        terminal.isatty = lambda: True
+        answers = iter(("= = = = = 6", "RS-123abc"))
+
+        def answer(*_):
+            self.assertFalse(self.sent)
+            self.assertFalse(self.health.start.called)
+            value = next(answers)
+            if value.startswith("RS-"):
+                self.assertIn("gripper_end", terminal.getvalue())
+                self.assertIn("J6 +6.000°", terminal.getvalue())
+                self.assertIn(value, terminal.getvalue())
+            return value
+
+        with patch.object(rs_move, "Driver", side_effect=lambda: nullcontext(self.d)) as driver, \
+                patch.object(rs_move, "operator_lock", nullcontext), patch.object(rs_move, "can_sample", self.bus), \
+                patch.object(sys.stdin, "isatty", return_value=True), patch("builtins.input", side_effect=answer), \
+                patch("bayhack.rs.secrets.token_hex", return_value="123abc"), \
+                redirect_stdout(terminal), redirect_stderr(terminal):
+            result = rs_move.main(["--execute", "--seconds", "2"])
+        self.assertEqual(result, 0, terminal.getvalue())
+        self.assertEqual(driver.call_count, 2)
+        self.assertEqual(self.q1[:5], START[:5])
+        self.assertAlmostEqual(self.q1[5], np.deg2rad(6))
+        self.assertEqual(self.q1[6], START[6])
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("已核验到位并返回 IDLE", terminal.getvalue())
+        self.assertFalse(rs_guard.inhibited())
+
+    def test_single_move_uses_full_can_and_position_windows_with_noisy_ros_speed(self):
+        # A noisy ROS estimate alone is not a hold verdict. The independent
+        # raw CAN monitor still has to report a stable, healthy window.
+        def noisy(node, *, timeout_sec):
+            self.advance(node, timeout_sec=timeout_sec)
+            self.state = replace(self.state, velocities=((-.12 if self.ms % 40 else .12),)*7)
+
+        self.d.ros.spin_once.side_effect = noisy
+        with patch.object(rs_move, "plan_move", wraps=rs_move.plan_move) as fk, self.single() as arm:
+            self.assertEqual(set(arm.port.clients), {False})
+            final = arm.move(MOVE)
+            self.assertEqual(final.positions, END)
+            self.assertFalse(final.settled(END))  # Old single-frame speed gate.
+            self.assertGreaterEqual(self.ms-self.t0, 2350)
+            self.assertEqual(arm.departure, START)
+            fk.assert_called_once_with(START, END[:6], 2)
+        self.d.check_actions.assert_called_once_with(trajectory_only=True)
+        self.assertEqual(len(self.sent), 1)
+        self.assertGreaterEqual(self.health.check_hold.call_count, 3)
+        self.health.close.assert_called_once()
+        self.cancel.assert_not_called()
+        self.assertFalse(rs_guard.inhibited())
+
+    def test_single_requires_same_adapter_and_valid_consent(self):
+        with self.assertRaisesRegex(ValueError, "PCAN-USB"), self.single(adapter=object()) as arm:
+            arm.move(MOVE)
+        self.assertFalse(self.sent)
+
+    def test_single_expired_consent_never_dispatches(self):
+        with self.assertRaisesRegex(ValueError, "过期"), self.single(deadline=.1) as arm:
+            arm.move(MOVE)
+        self.assertFalse(self.sent)
+
+    def test_single_rejects_replaced_target(self):
+        with self.assertRaisesRegex(ValueError, "本次确认"), self.single() as arm:
+            arm.move(replace(MOVE, end=(*END[:5], -.12, END[6])))
+        self.assertFalse(self.sent)
+
+    def test_single_rejects_drift_during_confirmation(self):
+        self.state = replace(HELD, positions=(.012, *START[1:]))
+        with self.assertRaisesRegex(ValueError, "joint1"), self.single() as arm:
+            arm.move(MOVE)
+        self.assertFalse(self.sent)
+
+    def test_single_refuses_final_fk_failure(self):
+        with patch.object(rs_move, "plan_move", side_effect=ValueError("FK failed")), \
+                self.assertRaisesRegex(ValueError, "FK failed"), self.single() as arm:
+            arm.move(MOVE)
+        self.assertFalse(self.sent)
+
+    def test_single_drift_after_final_fk_cannot_change_planned_start(self):
+        def drift():
+            self.state = replace(HELD, positions=(.002, *START[1:]))
+        self.health.before_send.side_effect = drift
+        with self.assertRaisesRegex(ValueError, "起点或目标"), self.single() as arm:
+            arm.move(MOVE)
+        self.assertFalse(self.sent)
+
+    def test_single_hold_rejection_prevents_dispatch(self):
+        self.health.check_hold.side_effect = ValueError("CAN hold rejected")
+        with self.assertRaisesRegex(ValueError, "CAN hold rejected"), self.single() as arm:
+            arm.move(MOVE)
+        self.assertFalse(self.sent)
+        self.assertTrue(rs_guard.inhibited())
+
+    def test_single_mode_change_while_moving_cancels_only_its_goal(self):
+        def change(node, *, timeout_sec):
+            self.advance(node, timeout_sec=timeout_sec)
+            if self.sent:
+                self.state = replace(self.state, mode="other")
+        self.d.ros.spin_once.side_effect = change
+        with self.assertRaisesRegex(ValueError, "控制模式"), self.single() as arm:
+            arm.move(MOVE)
+        self.assertEqual(len(self.sent), 1)
+        self.cancel.assert_called_once()
+        self.assertTrue(rs_guard.inhibited())
+
+    def test_single_success_without_new_idle_keeps_lock(self):
+        self.stale_status = True
+        with self.assertRaisesRegex(ValueError, "IDLE"), self.single() as arm:
+            arm.move(MOVE)
+        self.assertTrue(rs_guard.inhibited())
+        self.assertEqual(len(self.sent), 1)
+
+    def test_single_repeated_idle_timestamp_invalid_even_with_new_message(self):
+        self.d.status = NS(header=NS(stamp=NS(sec=0, nanosec=1)))
+        def repeated(node, *, timeout_sec):
+            self.advance(node, timeout_sec=timeout_sec)
+            if self.sent and self.result.done():
+                self.d.status = NS(header=NS(stamp=NS(sec=0, nanosec=1)))
+        self.d.ros.spin_once.side_effect = repeated
+        with self.assertRaisesRegex(ValueError, "IDLE"), self.single() as arm:
+            arm.move(MOVE)
+        self.assertTrue(rs_guard.inhibited())
+
+    def test_single_requires_every_motor_after_idle(self):
+        def stale_motor(node, *, timeout_sec):
+            self.advance(node, timeout_sec=timeout_sec)
+            if self.sent and self.result.done():
+                self.d.status = NS(header=NS(stamp=NS(sec=3, nanosec=0)))
+                self.d.feedback_stamps = lambda: (self.ms * 1_000_000,)*6 + (3_000_000_000,)
+        self.d.ros.spin_once.side_effect = stale_motor
+        with self.assertRaisesRegex(ValueError, "IDLE"), self.single() as arm:
+            arm.move(MOVE)
+        self.assertTrue(rs_guard.inhibited())
+
+    def test_single_late_health_failure_does_not_clear_lock(self):
+        self.health.close.side_effect = ValueError("late fault")
+        with self.assertRaisesRegex(ValueError, "late fault"), self.single() as arm:
+            arm.move(MOVE)
+        self.assertEqual(len(self.sent), 1)
+        self.assertTrue(rs_guard.inhibited())
 
     def game_session(self, *, interrupt=False, link=None, plan=None, near=False, scoring=PRESETS["easy"]):
         if plan is None:

@@ -11,6 +11,7 @@ case "${1:-}" in
     ""|-h|--help)
         echo "终端 A  bash scripts/rs_start.sh controller    确认后启动官方 RS 控制器并使能 can2"
         echo "终端 B  bash scripts/rs_start.sh interact      控制器就绪后复检、确认回零和挥手互动"
+        echo "终端 B  也可单独运行 bash scripts/rs_move.sh --execute，输入六轴角度并确认单段运动"
         echo "已有控制器时不要重复启动。退出终端 A 可能触发闭爪、回零及默认失能。"
         exit 0 ;;
     controller|interact) ;;
@@ -37,4 +38,5 @@ exec 9<scripts/rs_start.sh
 flock -n 9 || { echo "未取得控制器启动锁，请勿重复启动。" >&2; exit 1; }
 /usr/bin/python3 -m bayhack.rs_start --channel can2 --check-controller-start
 echo "保持本终端运行。见到 reBotArmController started 后在终端 B 运行 bash scripts/rs_start.sh interact"
+echo "若只调试一段六轴动作，终端 B 单独运行 bash scripts/rs_move.sh --execute，勿同时运行两个客户端。"
 exec ros2 launch rebotarm_bringup bringup.launch.py model:=rs channel:=can2
