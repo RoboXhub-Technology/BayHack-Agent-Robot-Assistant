@@ -9,7 +9,7 @@ from threading import Event
 import time
 from types import SimpleNamespace as NS
 import unittest
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 import numpy as np
 
@@ -348,11 +348,13 @@ class SensorTests(unittest.TestCase):
             stream.stop.wait(.005)
         return False
 
-    def test_unconfirmed_worker_shutdown_cannot_report_success(self):
+    def test_slow_worker_uses_sdk_stop_and_preserves_the_original_failure(self):
+        self.capture.stop = Mock(side_effect=lambda: self.order.append("stop pipeline"))
         with patch.object(sensor, "Thread") as thread:
             thread.return_value.is_alive.return_value = True
-            with self.assertRaisesRegex(ValueError, "未确认相机线程退出"), sensor.gemini(MODEL, SERIAL) as stream:
-                pass
-            thread.return_value.join.assert_called_once_with(timeout=4)
+            thread.return_value.join.side_effect = lambda **kwargs: self.order.append("join worker")
+            with self.assertRaisesRegex(ValueError, "original failure"), sensor.gemini(MODEL, SERIAL) as stream:
+                raise ValueError("original failure")
+            self.assertEqual(thread.return_value.join.call_args_list, [call(timeout=1), call()])
         self.assertTrue(stream.stop.is_set())
-        self.assertEqual(self.order[-2:], ["close camera", "close slot"])
+        self.assertEqual(self.order[-5:], ["join worker", "stop pipeline", "join worker", "close camera", "close slot"])

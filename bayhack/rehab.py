@@ -362,6 +362,11 @@ class Game:
         while not self.live or (not self.level and self.sample is None):
             self.poll()
             time.sleep(.004)
+        # Camera/model startup can outlast the ROS feedback freshness window.
+        # Refresh every motor before taking any snapshot for motion preflight.
+        baseline = driver.feedback_stamps()
+        driver.wait(lambda: all(stamp > old for stamp, old in zip(driver.feedback_stamps(), baseline)),
+                    2., "相机准备后未收到七路新的电机反馈", monitor=self.poll)
         if self.autonomous_channel is not None:
             from .rehab_autonomous import AutonomousArm
             with AutonomousArm(driver, self.autonomous_channel, self.poll, self.check_motion_scene) as arm:

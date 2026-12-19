@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
 import re
+import sys
 from threading import Event, Lock, Thread
 import time
 
@@ -108,7 +109,7 @@ class Stream:
     def collect(self, capture, model, pose_model=None):
         try:
             # Drain the SDK even during MediaPipe import and model initialization.
-            with LatestRgbdFrames(lambda: self._capture(capture)) as frames:
+            with LatestRgbdFrames(lambda: self._capture(capture), stop=self.stop) as frames:
                 self._infer(capture.camera, frames, model, pose_model)
         except Exception as exc:
             with self.lock:
@@ -173,11 +174,23 @@ def gemini(model, serial, *, pose_model=None):
         check_device(capture.device_name, actual, serial)
         print(f"腕部相机 {capture.device_name}，序列号 {actual}", flush=True)
         stream = Stream()
-        worker = Thread(target=stream.collect, args=(capture, model, pose_model), name="rehab-camera", daemon=True)
+        worker = Thread(target=stream.collect, args=(capture, model, pose_model), name="rehab-camera")
         worker.start()
         try:
             yield stream
+        except BaseException as exc:
+            # Keep the initiating error visible even if native cleanup stalls.
+            print(f"训练退出原因：{str(exc) or type(exc).__name__}", file=sys.stderr, flush=True)
+            raise
         finally:
             stream.stop.set()
-            worker.join(timeout=4)
-            require(not worker.is_alive(), "未确认相机线程退出，请核对相机占用")
+            worker.join(timeout=1)
+            if worker.is_alive():
+                print("相机线程尚未退出，正在停止取流。", file=sys.stderr, flush=True)
+                try:
+                    capture.stop()
+                except Exception as exc:
+                    print(f"停止 Orbbec 取流时出错：{exc}", file=sys.stderr, flush=True)
+                # The worker joins its RGB-D reader before returning. Do not
+                # release the pipeline or the camera slot while either is in use.
+                worker.join()

@@ -83,10 +83,10 @@ class Frame:
 
 class LatestRgbdFrames:
     """Drain the SDK on one thread while the caller waits on robot services."""
-    def __init__(self, source):
+    def __init__(self, source, *, stop=None):
         self.source = source
         self.ready = Condition()
-        self.stop = Event()
+        self.stop = stop if stop is not None else Event()
         self.latest = None
         self.failure = None
         self.accept_after = 0.0
@@ -141,6 +141,7 @@ class RgbdCamera:
         self.serial = serial
         self.preview = preview
         self.color_only = color_only
+        self.streaming = False
 
     def __enter__(self):
         with ExitStack() as stack:
@@ -169,7 +170,8 @@ class RgbdCamera:
                 self.aligner = sdk.AlignFilter(sdk.OBStreamType.COLOR_STREAM)
                 self.aligner.set_match_target_resolution(True)
             self.pipeline.start(config)
-            stack.callback(self.pipeline.stop)
+            self.streaming = True
+            stack.callback(self.stop)
             if not self.color_only:
                 self.pipeline.enable_frame_sync()
             self.last_input_us = self.last_output_us = -1
@@ -179,7 +181,14 @@ class RgbdCamera:
         return self
 
     def __exit__(self, *exc):
+        self.pending.clear()
         return self.resources.__exit__(*exc)
+
+    def stop(self):
+        """Stop the Orbbec pipeline, including an outstanding frame wait."""
+        if self.streaming:
+            self.pipeline.stop()
+            self.streaming = False
 
     def read(self):
         pair = self.pipeline.wait_for_frames(200)
