@@ -65,7 +65,7 @@ hand_setup() {
             fail "创建虚拟环境失败。若缺少 ensurepip，请安装 python3-venv 后重试。"
     fi
     "$python" -m pip install "numpy==1.26.4" "opencv-python==4.11.0.86" "pyorbbecsdk2==2.1.3" \
-        "absl-py~=2.3" certifi "flatbuffers~=25.9" "sounddevice~=0.5" matplotlib
+        "absl-py~=2.3" certifi "flatbuffers~=25.9" "sounddevice~=0.5" matplotlib "websockets==15.0.1"
     # pyorbbecsdk2 needs opencv-python. Keep one provider of the cv2 module.
     "$python" -m pip install --only-binary=:all: --no-deps "mediapipe==1.4.0"
     "$python" -c 'import cv2, pyorbbecsdk; from mediapipe.tasks.python import vision; print("OpenCV", cv2.__version__, "and MediaPipe ready")'

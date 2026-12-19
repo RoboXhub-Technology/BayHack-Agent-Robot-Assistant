@@ -173,6 +173,40 @@ class RehabPlanTests(unittest.TestCase):
         rng.choice.return_value = plan.edges[2]
         with self.assertRaisesRegex(ValueError, "跨越"):
             plan.choose("left", plan.poses["left"], rng)
+        name, motion = plan.towards_start("left", plan.poses["left"])
+        self.assertEqual((name, motion.seconds), ("right", 3))
+
+    def test_return_takes_one_registered_leg_of_fastest_path_and_keeps_actual_gripper(self):
+        edges = self.data["edges"]
+        edges[1]["seconds"] = 8
+        edges.append({"from": "left", "to": "right", "seconds": 3})
+        plan = self.load()
+        observed = (.13, *plan.poses["left"][1:6], -.003)
+        name, first = plan.towards_start("left", observed)
+        self.assertEqual((name, first.seconds, first.start), ("right", 3, observed))
+        self.assertEqual(first.end, (*plan.poses["right"][:6], -.003))
+        with self.assertRaisesRegex(ValueError, "偏离登记值"):
+            plan.towards_start("right", observed)
+        name, last = plan.towards_start("right", first.end)
+        self.assertEqual((name, last.seconds), ("center", 4))
+        self.assertIsNone(plan.towards_start(name, last.end))
+        edges[1]["seconds"] = 6
+        plan = self.load()
+        name, direct = plan.towards_start("left", observed)
+        self.assertEqual((name, direct.seconds), ("center", 6))
+
+    def test_return_validates_even_at_start_and_rejects_unverified_or_over_limit_moves(self):
+        draft = load_plan(EXAMPLE, require_commissioned=False)
+        for name in ("left", draft.start):
+            with self.assertRaisesRegex(ValueError, "未验收"):
+                draft.towards_start(name, draft.poses[name])
+        self.data["poses"]["left"][0] = .20
+        self.data["edges"][1]["seconds"] = 2
+        plan = self.load()
+        with self.assertRaisesRegex(ValueError, "偏离登记值"):
+            plan.towards_start("center", plan.poses["left"])
+        with self.assertRaisesRegex(ValueError, "平均速度"):
+            plan.towards_start("left", [.21, *plan.poses["left"][1:]])
 
     def test_graph_must_be_connected_in_both_directions(self):
         edges = self.data["edges"]

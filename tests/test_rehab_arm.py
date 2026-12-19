@@ -6,6 +6,7 @@ from io import StringIO
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
+import time
 from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import Mock, patch
@@ -124,13 +125,14 @@ class ArmTests(unittest.TestCase):
         self.cancel.assert_not_called()
         self.assertFalse(rs_guard.inhibited())
 
-    def game_session(self, *, interrupt=False):
-        plan = Plan("can2", "fixture", True, "A", {"A": START, "B": END},
-                    (Edge("A", "B", 2), Edge("B", "A", 2)))
+    def game_session(self, *, interrupt=False, link=None, plan=None):
+        if plan is None:
+            plan = Plan("can2", "fixture", True, "A", {"A": START, "B": END},
+                        (Edge("A", "B", 2), Edge("B", "A", 2)))
         stream, view, signal = Mock(), Mock(), StopInput()
         self.clock.sleep = lambda seconds: setattr(self, "ms", self.ms + round(seconds*1000))
         with patch.object(rehab, "time", self.clock), redirect_stdout(StringIO()):
-            game = rehab.Game(stream, view, signal, plan)
+            game = rehab.Game(stream, view, signal, plan, link=link)
             self.clicks = []
             def read():
                 self.assertLess(self.ms, 16000, "game stalled")
@@ -141,16 +143,19 @@ class ArmTests(unittest.TestCase):
                 hit = game.phase == "align"
                 frame = NS(device_us=self.ms*1000, received_at=self.ms/1000, host_epoch_s=None)
                 observation = Observation(tip=(50, 50) if stream.select.called else None,
+                                          palm_depth_mm=425. if hit else None,
                                           hit=hit, distance_mm=5. if hit else None, circle=() if hit else None)
                 return [Sample(frame, observation, int(hit))], False
 
             def ui():
                 if game.phase == "select":
                     return ("select", (50, 50))
-                if game.score == 2:
+                if game.score == 2 or (link and link.touch.called and game.phase == "level"):
                     signal.receive(NS(data="停止"))
                 if game.phase == "ready" and not game.confirmed:
-                    self.assertEqual(len(self.sent), game.score)
+                    self.assertEqual(len(self.sent), len(self.clicks))
+                    if not link:
+                        self.assertEqual(len(self.sent), game.score)
                     self.clicks.append(game.target)
                     return ("next", None)
                 return None
@@ -161,6 +166,73 @@ class ArmTests(unittest.TestCase):
                 game.run(self.d)
             stream.select.assert_called_once()
             return game
+
+    def level_session(self, interruption=None):
+        # A -> B is the game point. Only B -> C -> A is commissioned for return.
+        via = (.12, *END[1:])
+        plan = Plan("can2", "fixture", True, "A", {"A": START, "B": END, "C": via},
+                    (Edge("A", "B", 2), Edge("B", "C", 2), Edge("C", "A", 2)))
+        link = Mock()
+        link.touch.return_value = link.reply.return_value = True
+        def packet(action, **fields):
+            return 7, [dict(type="arm.command", action=action, seq=link.reply.call_count+1,
+                            ts=time.time_ns()//1_000_000, **fields)]
+
+        def drain():
+            if not link.reply.called:
+                return packet("start_level", level_id=3, total_points=1)
+            if link.reply.call_count == 1 and self.ms >= 1200:
+                self.assertFalse(self.sent)
+                self.assertFalse(self.clicks)
+                return packet("next_point", point_id=1)
+            if interruption and self.state.state == "TRAJ_RUNNING":
+                return (None, []) if interruption == "disconnect" else packet("stop_level")
+            if link.touch.called and link.reply.call_count == 2:
+                self.assertEqual(self.state.positions, END)
+                self.assertEqual(self.state.state, "IDLE")
+                self.assertGreaterEqual(self.ms-self.t0, 2700)  # 2s travel + settle + alignment
+                return packet("stop_level")
+            return 7, []
+
+        link.drain.side_effect = drain
+        game = self.game_session(link=link, plan=plan)
+        return game, link
+
+    def test_level_command_chain_uses_measured_feedback_and_confirmed_return_legs(self):
+        game, link = self.level_session()
+        self.assertEqual([(c.args[1]["action"], c.args[2], c.kwargs["status"])
+                          for c in link.reply.call_args_list],
+                         [("start_level", True, "accepted"), ("next_point", True, "operator_pending"),
+                          ("stop_level", True, "return_pending")])
+        link.touch.assert_called_once_with(7, 1, .425)
+        self.assertEqual(self.clicks, ["B", "C", "A"])
+        self.assertEqual(len(self.sent), 3)
+        self.assertEqual(game.name, "A")
+        self.assertEqual(self.state.positions, START)
+        feedback = [c.args for c in link.state.call_args_list]
+        self.assertIn((END, False), feedback)
+        self.assertIn((START, False), feedback)
+        self.assertTrue(any(moving and 0 < q[5] < END[5] for q, moving in feedback))
+        self.cancel.assert_not_called()
+        self.assertFalse(rs_guard.inhibited())
+
+    def test_level_stop_during_motion_cancels_without_return(self):
+        _, link = self.level_session("stop_level")
+        self.assertEqual(link.reply.call_args.kwargs["status"], "cancel_requested")
+        self.assertEqual(self.clicks, ["B"])
+        self.assertEqual(len(self.sent), 1)
+        link.touch.assert_not_called()
+        self.cancel.assert_called_once()
+        self.assertTrue(rs_guard.inhibited())
+
+    def test_link_loss_during_motion_cancels_without_return(self):
+        _, link = self.level_session("disconnect")
+        self.assertEqual(link.reply.call_count, 2)
+        self.assertEqual(self.clicks, ["B"])
+        self.assertEqual(len(self.sent), 1)
+        link.touch.assert_not_called()
+        self.cancel.assert_called_once()
+        self.assertTrue(rs_guard.inhibited())
 
     def test_two_full_rounds_one_click_per_move_with_real_action_adapter(self):
         game = self.game_session()

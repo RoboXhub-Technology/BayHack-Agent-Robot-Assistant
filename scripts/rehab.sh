@@ -9,10 +9,12 @@ for arg in "$@"; do
         -h|--help)
             echo "bash scripts/rehab.sh [--orbbec-serial SERIAL]  仅用 Gemini 336L 和语音计分"
             echo "bash scripts/rehab.sh --execute --plan FILE     真机每段须操作员点击 NEXT"
+            echo "两种模式都可以加 --ws-url ws://PC_IP:8000/ws/arm 接收网页关卡指令"
+            echo "bash scripts/rehab.sh --mirror can2 --ws-url ws://PC_IP:8000/ws/arm  只读同步关节"
             echo "均订阅 /bayhack/voice_text，收到 停止 退出。默认 ROS 域 42、仅本机。"
             echo "首次安装手部环境用 bash scripts/jetson.sh hand-setup"
             exit 0 ;;
-        --execute) live=1 ;;
+        --execute|--mirror|--mirror=*) live=1 ;;
     esac
 done
 python=.runtime/hand-venv/bin/python

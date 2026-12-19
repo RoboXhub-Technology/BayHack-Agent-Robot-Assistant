@@ -29,9 +29,10 @@ def _marker():
 class RehabArm:
     """Caller owns operator_lock and the open Driver, and validates the route and consent."""
 
-    def __init__(self, driver, channel, poll, *, check_origin=None):
+    def __init__(self, driver, channel, poll, *, check_origin=None, on_state=None):
         self.driver, self.channel, self.poll = driver, channel, poll
         self.check_origin = check_origin
+        self.on_state = on_state
         self.port = self.marker = self.motion = None
         self.closed = self.busy = False
 
@@ -93,6 +94,8 @@ class RehabArm:
         limits = TOLERANCE if moving else guard.STILL_SPAN_RAD
         for name, q, a, b, tol in zip(MOTORS, state.positions, start, end, limits):
             require(min(a, b)-tol <= q <= max(a, b)+tol, f"{name} 偏离本次确认范围")
+        if self.on_state is not None:
+            self.on_state(state.positions, state.state == "TRAJ_RUNNING")
         return state
 
     @contextmanager

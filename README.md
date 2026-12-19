@@ -11,6 +11,8 @@
 
 ## 比赛演示
 
+**[语音关卡和 WebSocket 联调](docs/robot-arm-comm.md)** 在 Jetson 运行 `bash scripts/rehab.sh --ws-url ws://PC_IP:8000/ws/arm` 体验网页下发关卡和真实相机计分。加 `--mirror can2` 可单独同步实测六轴角度。另有 PC 测试服务和需现场确认的真机联动模式。
+
 **[腕载 Gemini 336L 掌心对准游戏](docs/rehab.md)** 用 `bash scripts/rehab.sh` 先试相机计分和 ROS 2 语音“停止”。真机模式从已验收路线随机选六轴目标，操作员每次确认撤手后点击 `NEXT` 换姿。停稳后，用直径 20 mm 的掌心圆对准绿色夹爪尖端，连续 0.35 秒得一分。无需手眼标定。
 
 **在 Jetson 桌面运行 `bash scripts/roadshow.sh` 即可让观众体验真实 RGB-D 互动。** 脚本使用已安装的手部环境。机械臂停机隔离后，在工作区外固定相机，清空桌面，浏览器按 `S`。掌心依次对准 3 个随机目标，手腕平放后自行抬高 30 mm。完成后可导出实测曲线图，原始数据保存在 `runs/`。[桌面采样步骤](docs/stage.md#只用相机采集掌心和抬腕样本)

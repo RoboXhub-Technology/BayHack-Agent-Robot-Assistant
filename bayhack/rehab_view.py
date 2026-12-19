@@ -102,6 +102,10 @@ def _draw(sample, live, phase, score, progress, target):
 
     instruction = obs.reason if obs and obs.circle is None else "Align the tip with the palm circle"
     title, detail = {
+        "offline": ("Connecting to PC", "Waiting for the rehabilitation server. No moves queued."),
+        "level": ("Waiting for a level", "Connected. Start a level on the PC."),
+        "point": ("Point ready", "Waiting for the PC to send the next point."),
+        "complete": ("Level complete", "Move your hand away. Waiting for the PC."),
         "waiting": ("Scoring paused", "No current depth frame. Keep the work area clear."),
         "select": ("Click the green tip", "Select the far end of the gripper in the camera image."),
         "check": ("Checking the arm", "Keep clear during the motor and position checks."),

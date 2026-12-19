@@ -1,3 +1,4 @@
 # Optional Windows x64, CPython 3.10-3.13. On Jetson use Ubuntu packages instead.
 numpy==2.2.6
 opencv-python-headless==4.12.0.88
+websockets==15.0.1

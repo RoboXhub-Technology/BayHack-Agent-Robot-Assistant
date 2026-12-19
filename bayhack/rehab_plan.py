@@ -5,6 +5,7 @@
 """
 import argparse
 from dataclasses import dataclass
+from heapq import heappop, heappush
 from itertools import combinations
 import json
 import math
@@ -71,17 +72,49 @@ class Plan:
                     f"{name} 的 {axis} 实测 {value:.6f} rad 偏离登记值 {expected:.6f} rad")
         return q
 
-    def choose(self, name, positions, rng) -> tuple[str, Motion]:
-        """只选一次。所选段实测超限即报错，不重抽、不补段。"""
+    def _origin(self, name, positions):
         require(self.commissioned is True, "未验收的互动路线不能生成真机动作")
-        actual = self.check_pose(name, positions)
-        outgoing = tuple(edge for edge in self.edges if edge.source == name)
-        require(outgoing, f"{name} 没有登记出边")
-        edge = rng.choice(outgoing)
-        require(edge in outgoing, "不能跨越未登记的路段")
+        return self.check_pose(name, positions)
+
+    def _segment(self, name, actual, edge):
+        require(edge in self.edges and edge.source == name, "不能跨越未登记的路段")
         end = (*self.poses[edge.target][:6], actual[6])
         _check_segment(actual, end, edge.seconds)
         return edge.target, Motion("rehab", actual, end, edge.seconds)
+
+    def choose(self, name, positions, rng) -> tuple[str, Motion]:
+        """只选一次。所选段实测超限即报错，不重抽、不补段。"""
+        actual = self._origin(name, positions)
+        outgoing = tuple(edge for edge in self.edges if edge.source == name)
+        require(outgoing, f"{name} 没有登记出边")
+        return self._segment(name, actual, rng.choice(outgoing))
+
+    def towards_start(self, name, positions) -> tuple[str, Motion] | None:
+        """按登记总时长最短的路线回到起点，每次只选一段供现场确认。"""
+        actual = self._origin(name, positions)
+        if name == self.start:
+            return None
+
+        # 从起点反向计算耗时，保存的动作仍沿文件中登记的方向。
+        incoming = {point: [] for point in self.poses}
+        for edge in self.edges:
+            incoming[edge.target].append(edge)
+        seconds = {self.start: 0}
+        next_edge = {}
+        pending = [(0, self.start)]
+        while pending:
+            duration, point = heappop(pending)
+            if duration != seconds[point]:
+                continue
+            if point == name:
+                return self._segment(name, actual, next_edge[name])
+            for edge in incoming[point]:
+                total = duration + edge.seconds
+                if total < seconds.get(edge.source, math.inf):
+                    seconds[edge.source] = total
+                    next_edge[edge.source] = edge
+                    heappush(pending, (total, edge.source))
+        raise ValueError(f"{name} 没有返回起点的登记路径")
 
 
 def _reaches_all(start, graph):

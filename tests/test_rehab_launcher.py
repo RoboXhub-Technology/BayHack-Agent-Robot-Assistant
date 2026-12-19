@@ -50,6 +50,9 @@ class LauncherTests(unittest.TestCase):
                                 b'printf "%s\\n" "$@"\n')
         self.python.chmod(0o755)
         self.assertEqual(self.launch(), ["1::42:1", "-m", "bayhack.rehab"])
+        for args in (["--mirror", "can2", "--ws-url", "ws://localhost:8000/ws/arm"],
+                     ["--ws-url", "ws://localhost:8000/ws/arm", "--mirror=can2"]):
+            self.assertEqual(self.launch(*args), ["1:1:42:1", "-m", "bayhack.rehab", *args])
         args = ["--execute", "--plan", "my route.json", "--resume-at", "left"]
         self.assertEqual(self.launch(*args, ROS_DOMAIN_ID="8", ROS_LOCALHOST_ONLY="0"),
                          ["1:1:8:0", "-m", "bayhack.rehab", *args])
