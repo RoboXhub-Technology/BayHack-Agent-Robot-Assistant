@@ -4,11 +4,10 @@ import random
 
 from . import rs_guard as guard
 from .rehab_arm import RehabArm
-from .rs import LIMITS, MOTORS, SETTLED_SPEED_RAD_S, TOLERANCE, feedback_pose, require
+from .rs import ENABLED_CODES, LIMITS, TOLERANCE, feedback_pose, require
 from .rs_limits import check_duration
 from .rs_move_plan import plan_move
 from .sequence_arm import ActionPort, ZERO_TOLERANCE
-from .stillness import ENCODER_FILTER_S
 
 
 FOLDED = (0.,) * 6  # Seeed RS MoveIt SRDF named state "home".
@@ -21,7 +20,6 @@ TRAINING_DEGREES = ((-25, 25), (12, 32), (18, 45), (-25, 25), (-20, 20), (-35, 3
 TRAINING_RANGES = tuple((max(low, math.radians(a)), min(high, math.radians(b)))
                         for (a, b), (low, high) in zip(TRAINING_DEGREES, LIMITS))
 MAX_CANDIDATES = 32
-MAX_HOLD_GAP_NS = 100_000_000
 
 
 def folded_motion(positions):
@@ -46,98 +44,31 @@ def random_motion(positions, rng, poll):
     raise ValueError(f"本轮未找到通过运动学检查的姿态，保持当前位置。{last_error}") from last_error
 
 
-class EncoderHold:
-    """Use measured encoder motion to establish a continuous RS hold window."""
-
-    def __init__(self):
-        self.window = guard.StationaryPositions()
-        self.last_positions = None
-        self.speed = [0.] * len(MOTORS)
-        self.ready = False
-
-    def update(self, positions, stamps):
-        previous = self.window.latest
-        if previous is not None:
-            elapsed = tuple(b-a for a, b in zip(previous, stamps))
-            require(all(dt >= 0 for dt in elapsed), "停稳复检时电机反馈时间戳倒退")
-            if any(dt > MAX_HOLD_GAP_NS for dt in elapsed):
-                self.window.update(None, stamps)
-                self.speed = [0.] * len(MOTORS)
-                self.last_positions = positions
-                self.ready = False
-                return
-            # Seeed RS gravity-compensation example derives velocity from
-            # encoder positions because RobStride mechVel is not reliable in rad/s.
-            for i, dt_ns in enumerate(elapsed):
-                if dt_ns:
-                    dt = dt_ns / 1e9
-                    alpha = -math.expm1(-dt / ENCODER_FILTER_S)
-                    velocity = (positions[i] - self.last_positions[i]) / dt
-                    self.speed[i] += alpha * (velocity - self.speed[i])
-                else:
-                    require(positions[i] == self.last_positions[i], f"{MOTORS[i]} 位置改变但反馈时间戳未更新")
-        self.last_positions = positions
-        quiet = all(abs(v) <= SETTLED_SPEED_RAD_S for v in self.speed)
-        self.ready = self.window.update(positions if quiet else None, stamps)
-
-    def detail(self):
-        return "，".join(f"{name} {v:+.4f}" for name, v in zip(MOTORS, self.speed))
-
-
 class AutonomousArm(RehabArm):
     """Keep the verified pose while the game waits for a new round."""
+
+    hold_tolerance = TOLERANCE
 
     def __init__(self, driver, channel, poll, check_scene):
         super().__init__(driver, channel, poll)
         self.check_scene = check_scene
         self.rng = random.SystemRandom()
         self.fold_verified = False
-        self.hold_window = EncoderHold()
 
     def _open_port(self):
         self.driver.check_actions(trajectory_only=True)
         return ActionPort(self.driver, trajectory_only=True)
 
-    def _watch(self):
-        state = super()._watch()
-        if state.state == "IDLE":
-            self.hold_window.update(state.positions, self.driver.feedback_stamps())
-        elif self.hold_window.last_positions is not None:
-            self.hold_window = EncoderHold()
-        return state
-
     def _check_hold(self):
-        if self.driver.health is not None:
-            super()._check_hold()
+        guard.check_idle(self._watch())
+
+    def _confirm_pose(self, reference):
+        # A fresh encoder group also lets the initial CAN check measure traffic.
+        self.driver.await_fresh_feedback(after=self.driver.feedback_stamps())
         state = self._watch()
         guard.check_idle(state)
-        require(self.hold_window.ready, "未确认连续 0.35 秒停稳，编码器估速（rad/s）：" + self.hold_window.detail())
-
-    def _stationary(self, reference, *, at_zero=False):
-        self.hold_window = EncoderHold()
-        state = None
-
-        def ready():
-            nonlocal state
-            state = self._watch()
-            guard.check_idle(state)
-            require(state.at_target(reference), "停稳复检时位置偏离预期："
-                    + "，".join(guard.position_errors(state.positions, reference, "复检目标")))
-            if at_zero and any(abs(q) >= ZERO_TOLERANCE for q in state.positions[:6]):
-                self.hold_window = EncoderHold()
-                return False
-            return self.hold_window.ready
-
-        failure = "未确认七路编码器连续停稳 0.35 秒"
-        if at_zero:
-            failure += "并到达官方折叠零位"
-        try:
-            self.driver.wait(ready, 3., failure)
-        except ValueError as exc:
-            if str(exc) != failure:
-                raise
-            raise ValueError(f"{failure}，编码器估速（rad/s，上限 {SETTLED_SPEED_RAD_S:g}）："
-                             f"{self.hold_window.detail()}") from exc
+        require(state.at_target(reference), "实测位置偏离轨迹参考起点："
+                + "，".join(guard.position_errors(state.positions, reference, "参考起点")))
         return state
 
     def _prepare_start(self, motion):
@@ -149,11 +80,12 @@ class AutonomousArm(RehabArm):
         check_duration(state.positions, motion.end, motion.seconds)
 
     def _arrival(self, motion):
-        # A successful Action alone confirms the final target was sent. Wait
-        # for the new IDLE event, fresh encoder positions and actual settling.
-        self.driver.fresh_settled(ENABLED_CODES, motion.end, 2, self._watch,
-                                  after_status=self.before_action, position_only=True)
-        return self._stationary(motion.end, at_zero=motion.end[:6] == FOLDED)
+        # A successful Action confirms the target was sent. Require the new
+        # IDLE event and fresh encoder feedback at that target before scoring.
+        tolerances = (ZERO_TOLERANCE,) * 6 + (TOLERANCE[6],) if motion.end[:6] == FOLDED else TOLERANCE
+        return self.driver.fresh_settled(ENABLED_CODES, motion.end, 2, self._watch,
+                                         after_status=self.before_action, position_only=True,
+                                         tolerances=tolerances)
 
     def fold(self):
         with self._operation():

@@ -69,13 +69,13 @@ class MovePlanTests(unittest.TestCase):
                     plan_move(START, target, 4)
 
     def test_measured_near_zero_feedback_adds_a_physical_sample_but_keeps_commands_legal(self):
-        reported = (0., -.002301, -.001, 0., 0., 0., START[-1])
+        reported = (0., -.005369, -.001, 0., 0., 0., START[-1])
         motion, report = plan_move(reported, WRIST, 4, measured=True)
         self.assertEqual(motion.start, START)
         self.assertEqual(report["samples"], 14)
         self.assertNotEqual(report["start_xyz_mm"], plan_move(START, WRIST, 4)[1]["start_xyz_mm"])
         with self.assertRaisesRegex(ValueError, "joint2"):
-            plan_move((0., -.006, *reported[2:]), WRIST, 4, measured=True)
+            plan_move((0., -.010001, *reported[2:]), WRIST, 4, measured=True)
         with self.assertRaisesRegex(ValueError, "joint2"):
             plan_move(reported, (0., -.002301, *WRIST[2:]), 4, measured=True)
 

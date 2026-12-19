@@ -25,6 +25,8 @@ def _checked_motion(motion):
 class RehabArm:
     """Caller owns operator_lock and the open Driver, and validates the route and consent."""
 
+    hold_tolerance = guard.STILL_SPAN_RAD
+
     def __init__(self, driver, channel, poll, *, check_origin=None, on_state=None):
         self.driver, self.channel, self.poll = driver, channel, poll
         self.check_origin = check_origin
@@ -37,7 +39,7 @@ class RehabArm:
         self.driver.check_actions()
         return ActionPort(self.driver)
 
-    def _stationary(self, reference):
+    def _confirm_pose(self, reference):
         return guard.stationary(self.driver, reference=reference, monitor=self._watch)
 
     def _check_hold(self):
@@ -58,7 +60,7 @@ class RehabArm:
             self.last = d.feedback_stamps()
             self.reference = d.state().positions
             self.opening = self.reference[6]
-            start = self._stationary(self.reference)
+            start = self._confirm_pose(self.reference)
             self._check_hold()
             self.next_hold = time.monotonic() + .35
             self.reference = start.positions
@@ -98,7 +100,7 @@ class RehabArm:
         start, end = (self.motion.start, self.motion.end) if moving else (self.reference, self.reference)
         if not moving and self.check_origin is not None:
             self.check_origin(state.positions)
-        limits = TOLERANCE if moving else guard.STILL_SPAN_RAD
+        limits = TOLERANCE if moving else self.hold_tolerance
         for name, q, a, b, tol in zip(MOTORS, state.positions, start, end, limits):
             require(min(a, b)-tol <= q <= max(a, b)+tol, f"{name} 偏离本次确认范围")
         if self.on_state is not None:
@@ -152,13 +154,13 @@ class RehabArm:
     def _arrival(self, motion):
         d = self.driver
         d.fresh_settled(ENABLED_CODES, motion.end, 2, self._watch, after_status=self.before_action)
-        final = self._stationary(motion.end)
+        final = self._confirm_pose(motion.end)
         require(final.settled(motion.end), "互动动作末次反馈尚未停稳或到位")
         return final
 
     def _move(self, motion, *, verify_travel=True, refresh=None, before_send=None):
         d = self.driver
-        self._stationary(motion.start)
+        self._confirm_pose(motion.start)
         self._prepare_start(motion)
         checked_origin = None
         if refresh is not None:

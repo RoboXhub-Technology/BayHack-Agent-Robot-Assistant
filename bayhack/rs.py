@@ -18,9 +18,9 @@ SITE = Path.home() / ".config" / "bayhack" / "b601-rs.json"
 EXAMPLE = Path(__file__).resolve().parents[1] / "skills/rebot-b601-rs/references/example.json"
 TOLERANCE = (0.025,) * 6 + (0.08,)
 SETTLED_SPEED_RAD_S = 0.05
-# Only encoder feedback near the zero lower stop of J2/J3 may be projected.
-# Commands still use the published limits, including an exact zero minimum.
-ZERO_FEEDBACK_RAD = .005
+# The pinned Seeed RS SDK recognizes home within .01 rad. Apply that
+# tolerance only to measured J2/J3 below zero; commanded limits stay exact.
+ZERO_FEEDBACK_RAD = .01
 # MotorBridge maps RobStride mode_state 2 to ENABLED.
 ENABLED_CODES = (2,) * len(MOTORS)
 AVAILABLE = STEPS + ("inspect_pose", "retreat")
@@ -59,7 +59,7 @@ def feedback_pose(values):
     if len(projected) == 7:
         for i in (1, 2):
             angle = projected[i]
-            if type(angle) in (float, int) and -ZERO_FEEDBACK_RAD <= angle < 0:
+            if type(angle) in (float, int) and -ZERO_FEEDBACK_RAD < angle < 0:
                 projected[i] = 0.
     return pose(projected, gripper_feedback_only=True)
 
@@ -148,8 +148,8 @@ class State:
         require(self.codes == codes,
                 f"实时电机状态码尚未确认运行模式 {self.codes}（RobStride 运行码为 2；0 也可能是驱动占位值）")
 
-    def at_target(self, target):
-        return all(abs(x - y) <= margin for x, y, margin in zip(self.positions, target, TOLERANCE))
+    def at_target(self, target, *, tolerances=TOLERANCE):
+        return all(abs(x - y) <= margin for x, y, margin in zip(self.positions, target, tolerances))
 
     def settled(self, target):
         return self.at_target(target) and all(abs(v) <= SETTLED_SPEED_RAD_S for v in self.velocities)

@@ -368,7 +368,7 @@ class Driver:
         return {**report, **asdict(self.state())}
 
     def fresh_settled(self, codes, target, timeout, monitor=None, *, expected_state="IDLE",
-                      after_status=None, position_only=False):
+                      after_status=None, position_only=False, tolerances=TOLERANCE):
         consecutive = 0
         peaks = [0.] * len(MOTORS)
         last = self.feedback_stamps()
@@ -400,7 +400,7 @@ class Driver:
                     consecutive = 0
                     last = current
                     return False
-            arrived = state.at_target(target) if position_only else state.settled(target)
+            arrived = state.at_target(target, tolerances=tolerances) if position_only else state.settled(target)
             if state.state != expected_state or not arrived:
                 for i, velocity in enumerate(state.velocities):
                     peaks[i] = max(peaks[i], abs(velocity))

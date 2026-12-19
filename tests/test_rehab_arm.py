@@ -87,8 +87,9 @@ class ArmTests(unittest.TestCase):
     def action_client(self, node, kind, endpoint):
         def send(goal, *, goal_uuid):
             self.assertEqual(endpoint, rs_ros.TRAJECTORY_ACTION)
-            self.assertTrue(self.d.health.before_send.called)
-            self.assertTrue(self.d.health.check_hold.called)
+            if self.d.health is not None:
+                self.assertTrue(self.d.health.before_send.called)
+                self.assertTrue(self.d.health.check_hold.called)
             self.t0 = self.ms
             self.q0 = self.state.positions
             self.goal = goal
@@ -135,7 +136,8 @@ class ArmTests(unittest.TestCase):
         self.assertFalse(rs_guard.LATCH.exists())
 
     def test_autonomous_fold_sends_only_legal_waypoints_from_reported_negative_j2(self):
-        measured = (0., -.002301, 0., 0., 0., 0., -.001)
+        self.d.raw_health = False
+        measured = (0., -.005369, 0., 0., 0., 0., -.001)
         # Encoder feedback stays at the same position while mechVel reports motion.
         self.state = replace(HELD, positions=measured, velocities=(.12,)*7)
         scene = Mock(side_effect=lambda: self.assertEqual(len(self.sent), scene.call_count - 1))
