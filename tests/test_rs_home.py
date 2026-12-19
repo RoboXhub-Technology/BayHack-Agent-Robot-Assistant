@@ -2,6 +2,7 @@
 from contextlib import nullcontext, redirect_stderr
 from dataclasses import replace
 from io import StringIO
+from math import radians
 import sys
 from types import SimpleNamespace as NS
 import unittest
@@ -115,6 +116,31 @@ class HomeTests(unittest.TestCase):
         self.driver.start_health.assert_called_once_with("can2")
         self.confirm.assert_not_called()
         self.client.call_async.assert_not_called()
+
+    def test_signed_home_changes_are_visible_in_preview_and_before_confirmation(self):
+        start = tuple(map(radians, (30.83, 1., 2., -6.5, 0., -3.25))) + (.03,)
+        self.feedback = replace(self.feedback, positions=start)
+        report = rs_home.run_home("can2")
+        self.assertEqual(report["start_rad"], start)
+        self.assertEqual(report["joint_delta_deg"], {
+            "J1": -30.83, "J2": -1., "J3": -2., "J4": 6.5, "J5": 0., "J6": 3.25})
+        self.assertTrue(report["closes_gripper"])
+        self.confirm.side_effect = self.prompt
+        notice = StringIO()
+
+        def decline():
+            text = notice.getvalue()
+            self.assertIn("先闭爪", text)
+            self.assertIn("不预测轨迹", text)
+            self.assertIn("J1 -30.83°  J2 -1.00°  J3 -2.00°  J4 +6.50°  J5 +0.00°  J6 +3.25°", text)
+            self.assertNotIn("J7", text)
+            self.assertLess(text.index("J1 "), text.index("HOME-"))
+            return "no"
+
+        with redirect_stderr(notice), patch.object(sys.stdin, "isatty", return_value=True), \
+                patch.object(notice, "isatty", return_value=True), patch("builtins.input", side_effect=decline) as answer:
+            self.assert_blocked()
+        answer.assert_called_once()
 
     def test_health_fault_after_confirmation_blocks_trigger_and_keeps_lock(self):
         self.driver.check_health.side_effect = ValueError("过温")

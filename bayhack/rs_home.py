@@ -1,5 +1,6 @@
 """Standalone, attended Seeed B601-RS homing. Never used as an exception handler."""
 import json
+from math import degrees
 import secrets
 import sys
 import time
@@ -44,10 +45,17 @@ def check_service(driver):
             f"未确认 {HOME} 仅由官方控制器提供")
 
 
+def _joint_delta_deg(positions):
+    """Signed six-axis endpoint differences only. Gripper closes separately."""
+    return {f"J{i}": round(degrees(-q), 2) or 0.0 for i, q in enumerate(positions[:6], 1)}
+
+
 def confirm_home(positions, channel):
     require(sys.stdin.isatty() and sys.stderr.isatty(), "回位需要现场操作员在交互终端确认")
     token = f"HOME-{secrets.token_hex(3)}"
-    print(f"{channel} 当前角度 rad {json.dumps(positions)}。Seeed 将先闭爪再让六轴回零。"
+    changes = "  ".join(f"{axis} {delta:+.2f}°" for axis, delta in _joint_delta_deg(positions).items())
+    print(f"{channel} 当前角度 rad {json.dumps(positions)}。Seeed 将先闭爪再让六轴回零。\n"
+          f"六轴角度变化（零位减去实测角度，仅比较起终点，不预测轨迹）\n{changes}\n"
           "只有完成检修、核对电机温度与故障、恢复独立防护、确认空载、人员已隔离、"
           "整段路径及零位已验收、急停可用后，"
           f"才可在 15 秒内手输 {token}。退出客户端不能取消回位。", file=sys.stderr, flush=True)
@@ -145,7 +153,7 @@ def home_in_session(channel, *, execute):
     with Driver() as driver:
         start, _, bus = preflight(driver, channel)
     report = {"channel": channel, "service": HOME, "start_rad": start,
-              "target_rad": (0.,) * 7, "closes_gripper": True}
+              "target_rad": (0.,) * 7, "joint_delta_deg": _joint_delta_deg(start), "closes_gripper": True}
     if not execute:
         return {**report, "mode": "preview", "verified": False}
     print("健康及回位预检通过。", flush=True)

@@ -13,7 +13,7 @@ import time
 from .health_stats import MAX_GAP_NS, MIN_CONSECUTIVE, MotorStats, window_criteria
 from .rs import MOTORS, require
 from .rs_can_feedback import PassiveCAN
-from .stillness import MIN_SPAN_NS, analyze_window
+from .stillness import MIN_SPAN_NS, analyze_window, describe_issue, reversal_issue
 
 
 # Project inhibition thresholds, independent of the drive's own thermal trips.
@@ -118,13 +118,8 @@ class Recorder:
             if len(frames) >= count:
                 rows = [(f.at, f.position, f.velocity, f.torque)
                         for f in islice(frames, len(frames)-count, None)]
-                split = first["samples"]
-                for label, chunk in (("前窗", rows[:split]), ("末窗", rows[split:]), ("两窗合并", rows)):
-                    result = analyze_window(chunk, axis.name)
-                    if result["status"] not in ("stable", "micro_motion"):
-                        reason = f"{label}联合检查未通过，{result['reason']}"
-                        break
-                else:
+                reason = reversal_issue(axis.name, rows, first["samples"])
+                if reason is None:
                     # This only suppresses a counter-only persistent trip.
                     # A warning NEVER counts as a successful hold check.
                     self.reversal_warnings.add(axis.name)
@@ -327,7 +322,7 @@ class HealthGuard:
                     "start_s": (round(rows[0][0]*_NS)-origin)/_NS if rows else None,
                     "end_s": (round(rows[-1][0]*_NS)-origin)/_NS if rows else None,
                 }
-                reason = f"{name} 未确认静止，{result['reason']}"
+                reason = f"{name} 未确认静止，{describe_issue(result)}"
                 if result["status"] == "micro_motion":
                     # A single ambiguous short window denies this attempt.
                     # It does not by itself establish a new persistent fault.
@@ -398,11 +393,15 @@ class HealthGuard:
                 save_report(report, path)
                 print(f"电机监测报告已保存到 {path}", file=sys.stderr, flush=True)
                 if r.fault:
-                    from .health_replay import describe_trigger, reversal_window
+                    from .health_replay import describe_trigger, independent_issues, reversal_window
                     trigger = reversal_window(report)
                     if trigger and "stillness" in trigger:
                         print(describe_trigger(report, trigger, trigger["stillness"]),
                               file=sys.stderr, flush=True)
+                        covered = {name: [w for w in windows if "stillness" in w]
+                                   for name, windows in report["windows"].items()}
+                        for line in independent_issues(report, covered, include_primary=False):
+                            print(line, file=sys.stderr, flush=True)
             except Exception as exc:
                 if not r.fault:
                     raise

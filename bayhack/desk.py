@@ -41,6 +41,10 @@ class DeskSession:
         self.palm = self.wrist = self.wrist_uv = self.z_error = None
         self.last_lift = -math.inf
         self.lift_rows = 0
+        self._table_ms = self._rest_ms = None
+        self._palm_errors = []
+        self._lift_trace = []
+        self._result = None
         self.hint = "请让空桌面覆盖方框，按 S 开始。"
 
     @property
@@ -51,7 +55,31 @@ class DeskSession:
         return dict(phase=self.phase, index=self.index, count=len(self.goals), target=self.target,
                     radius=RADIUS, progress=self.progress, wrist_mm=self.wrist, wrist=self.wrist_uv,
                     palm_mm=self.palm, baseline_mm=self.baseline, lift_mm=self.lift, tolerance_mm=self.tol,
-                    reference_mm=self.reference, z_error_mm=self.z_error, hint=self.hint)
+                    reference_mm=self.reference, z_error_mm=self.z_error, hint=self.hint,
+                    result=self._result)
+
+    def _record(self, event):
+        """Only summarize successfully persisted events. Never include a camera profile."""
+        self.log.record(event)
+        kind, ms = event["kind"], event["ms"]
+        if kind == "table":
+            self._table_ms = ms
+        elif kind == "palm":
+            self._palm_errors.append(event["optical_z_error_mm"])
+        elif kind == "rest":
+            self._rest_ms = ms
+            self._lift_trace.append([0, 0.])
+        elif kind in ("lift", "done"):
+            # A final sample may coincide with a logged lift or fall between samples.
+            elapsed = ms - self._rest_ms
+            if elapsed > self._lift_trace[-1][0]:
+                self._lift_trace.append([elapsed, event["raised_mm"]])
+            if kind == "done":
+                self._result = dict(count=len(self._palm_errors), raised_mm=event["raised_mm"],
+                                    lateral_mm=event["lateral_mm"], baseline_mm=self.baseline,
+                                    wrist_mm=event["wrist_height_mm"], target_mm=self.lift,
+                                    tolerance_mm=self.tol, duration_ms=ms-self._table_ms,
+                                    palm_errors_mm=self._palm_errors, lift_trace=self._lift_trace)
 
     def _reset(self, hint):
         self.window.clear()
@@ -74,8 +102,8 @@ class DeskSession:
         self.hint = f"正在测量空桌面 {len(self.window)}/5，请保持相机固定。"
         if len(self.window) == 5:
             self.plane = min(self.window, key=lambda p:p.rms_mm)
-            self.log.record(dict(kind="table", ms=stamp, device_us=int(frame.device_us),
-                                 camera=profile, plane=self.plane.as_dict(), targets=self.goals))
+            self._record(dict(kind="table", ms=stamp, device_us=int(frame.device_us),
+                              camera=profile, plane=self.plane.as_dict(), targets=self.goals))
             self.phase = "palm"
             self._reset("把一只手的掌心移入圆内，停稳后记录第一个高度。")
             print("桌面已记录。请用一只手依次对准虚拟夹爪。", flush=True)
@@ -154,8 +182,8 @@ class DeskSession:
             return
         if self.reference is None:
             self.reference = self.palm
-        self.log.record(dict(kind="palm", index=self.index + 1, target_uv=self.target,
-                             reference_height_mm=self.reference, optical_z_error_mm=self.z_error, **row))
+        self._record(dict(kind="palm", index=self.index + 1, target_uv=self.target,
+                          reference_height_mm=self.reference, optical_z_error_mm=self.z_error, **row))
         self.index += 1
         print(f"掌心样本 {self.index}/{len(self.goals)} 已保存。", flush=True)
         if self.index == len(self.goals):
@@ -174,7 +202,7 @@ class DeskSession:
             return
         self.baseline = self.wrist
         self.origin = w.copy()
-        self.log.record(dict(kind="rest", **row))
+        self._record(dict(kind="rest", **row))
         self.phase = "lift"
         self._reset(f"请自行缓慢抬腕 {self.lift:g} mm，尽量不要横移。")
         print(f"腕部起始高度 {self.baseline:.1f} mm。请自行抬腕 {self.lift:g} mm。", flush=True)
@@ -187,7 +215,7 @@ class DeskSession:
             return
         row.update(raised_mm=delta, lateral_mm=lateral)
         if self.lift_rows < 120 and row["ms"] - self.last_lift >= 100:
-            self.log.record(dict(kind="lift", **row))
+            self._record(dict(kind="lift", **row))
             self.last_lift = row["ms"]
             self.lift_rows += 1
         err = self.lift - delta
@@ -197,7 +225,7 @@ class DeskSession:
         if not self._stable(row, "wrist_camera_mm", 350):
             self.hint = "已进入目标高度范围，请短暂停留。"
             return
-        self.log.record(dict(kind="done", **row))
+        self._record(dict(kind="done", **row))
         self.phase = "done"
         self.hint = f"已保存 {self.index} 个掌心样本，实测抬腕 {delta:.1f} mm。按 Ctrl+C 退出。"
         print(f"{self.hint} 文件位于 {self.log.path}", flush=True)

@@ -4,9 +4,10 @@ import json
 import math
 from pathlib import Path
 
-from .health_stats import MAX_GAP_NS
+from .health_stats import FAST_DENOMINATOR, MAX_GAP_NS, MIN_REVERSALS, window_criteria
 from .rs import MOTORS, SETTLED_SPEED_RAD_S, require
-from .stillness import analyze_window
+from .rs_guard import STILL_SPAN_RAD
+from .stillness import MIN_SPAN_NS, analyze_window, reversal_issue
 
 
 _NS = 1_000_000_000
@@ -109,6 +110,75 @@ def describe_trigger(data, window, result):
             f"末窗位置差分滤波峰速 {_metric(result['encoder_peak_rad_s'])} rad/s，{result['reason']}。")
 
 
+def independent_issues(data, covered, *, include_primary=True):
+    """Recheck complete pairs only, after recording. Never replace the first fault."""
+    if data.get("strict_reversals") is not False or data.get("window_criteria") != window_criteria():
+        return []
+    primary = (data.get("reversal_trace") or {}).get("name")
+    issues = []
+    for name, windows in covered.items():
+        if len(windows) < 2 or (not include_primary and name == primary):
+            continue
+        trace = data["motor_traces"][name]["samples"]
+        stamps = [_ns(row[0]) for row in trace]
+        limit = STILL_SPAN_RAD[MOTORS.index(name)]
+        for first, last in zip(windows, windows[1:]):
+            # Use the verified raw counts, not a stored suspect or stillness label.
+            if not all(w["span_rad"] <= limit and w["reversals"] >= MIN_REVERSALS
+                       and (w["fast_positive"] + w["fast_negative"]) * FAST_DENOMINATOR >= w["samples"]
+                       for w in (first, last)):
+                continue
+            start = bisect_left(stamps, _ns(first["start_s"]))
+            end = bisect_right(stamps, _ns(last["end_s"]))
+            if (end-start != first["samples"] + last["samples"]
+                    or _ns(last["start_s"])-_ns(first["end_s"]) > MAX_GAP_NS):
+                continue
+            rows = [row[:4] for row in trace[start:end]]
+            issue = reversal_issue(name, rows, first["samples"])
+            if issue:
+                issues.append((last["end_s"], f"逐轴复算 {name}，窗口结束于 {last['end_s']:.6f} 秒，{issue}。"))
+                break
+    return [line for _, line in sorted(issues)]
+
+
+def _hold_overview(traces):
+    """Sample the last four common seconds at 10 ms intervals, without fabricating ROS messages."""
+    if any(not traces.get(name, {}).get("samples") for name in MOTORS):
+        return []
+    stamps = {name: [_ns(row[0]) for row in traces[name]["samples"]] for name in MOTORS}
+    end = min(times[-1] for times in stamps.values())
+    start = max(max(times[0] for times in stamps.values()), end-4*_NS)
+    ticks = range(start+MIN_SPAN_NS, end+1, 10_000_000)
+    if not ticks:
+        return []
+    stable = {name: 0 for name in MOTORS}
+    complete = together = 0
+    for tick in ticks:
+        results = {}
+        for name, times in stamps.items():
+            hi = bisect_right(times, tick)
+            if not hi or tick-times[hi-1] > MAX_GAP_NS:
+                break
+            lo = bisect_right(times, times[hi-1]-MIN_SPAN_NS)-1
+            if lo < 0:
+                break
+            rows = [row[:4] for row in traces[name]["samples"][lo:hi]]
+            status = analyze_window(rows, name)["status"]
+            if status == "insufficient":
+                break
+            results[name] = status == "stable"
+        if len(results) == len(MOTORS):
+            complete += 1
+            together += all(results.values())
+            for name in results:
+                stable[name] += results[name]
+    if not complete:
+        return ["没有可复算的完整七路静止窗口。"]
+    counts = "，".join(f"{name} {n}" for name, n in stable.items())
+    return [f"历史 CAN 抽查（350 ms 窗口，每 10 ms 取一次，非 ROS 复检）。七路同时判稳 {together}/{complete} 组，"
+            f"数据不足跳过 {len(ticks)-complete} 组。", f"各轴判稳组数　{counts}。"]
+
+
 def review(path: Path):
     """Return a read-only diagnostic. No replay into live monitors or commands."""
     require(path.is_file(), "请指定本地 health.json 文件")
@@ -136,14 +206,15 @@ def review(path: Path):
         if data.get("strict_reversals") is False and isinstance(data["fault"], dict):
             lines.append(str(data["fault"].get("reason", "")))
     trigger = reversal_window(data)
-    lines.append("超限正/负为原始速度超限的正负帧数。峰速按状态帧原始值/100 ms 均值/位置差分低通值显示。")
-    lines.append("电机      时段(s)         帧数  超限正/负  换向  位置极差(rad)  峰速(rad/s)               转矩极差原始/滤后(N·m)  判断")
-    missing, skipped = [], 0
+    table = ["超限正/负为原始速度超限的正负帧数。峰速按状态帧原始值/100 ms 均值/位置差分低通值显示。",
+             "电机      时段(s)         帧数  超限正/负  换向  位置极差(rad)  峰速(rad/s)               转矩极差原始/滤后(N·m)  判断"]
+    missing, skipped, covered = [], 0, {}
     for name in MOTORS:
         if name not in traces:
             missing.append(name)
             continue
         results = list(analyze_recorded_windows(name, traces[name], windows.get(name)))
+        covered[name] = [w for w, _ in results]
         skipped += len(windows[name])-len(results)
         if not results:
             missing.append(name)
@@ -155,10 +226,14 @@ def review(path: Path):
             speed = (f"{_metric(w['peak_rad_s'])}/{_metric(result['filtered_peak_rad_s'])}/"
                      f"{_metric(result['encoder_peak_rad_s'])}")
             torque = f"{_metric(result['torque_span_nm'])}/{_metric(result['torque_shift_nm'])}"
-            lines.append(f"{name:<7} {period:>15}  {w['samples']:4d}  "
+            table.append(f"{name:<7} {period:>15}  {w['samples']:4d}  "
                          f"{w['fast_positive']:4d}/{w['fast_negative']:<4d}  {w['reversals']:4d}  "
                          f"{w['span_rad']:12.6f}  {speed:>25}  {torque:>17}  {label}  {result['reason']}")
     require(len(missing) < len(MOTORS), "没有完整逐帧窗口，证据不足，不能判断静止")
+    if trigger and data.get("motor_traces"):
+        lines.extend(independent_issues(data, covered))
+        lines.extend(_hold_overview(traces))
+    lines.extend(table)
     if skipped:
         lines.append(f"逐帧记录未完整覆盖的 {skipped} 个窗口未判定。")
     if missing:

@@ -4,6 +4,7 @@ from copy import deepcopy
 from io import StringIO
 import json
 from pathlib import Path
+from random import Random
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -98,6 +99,47 @@ class HealthReplayTests(unittest.TestCase):
             self.assertTrue(lines)
         self.assertNotIn("forged", text)
         self.assertNotIn("未判定", text)
+
+    def test_followup_axis_uses_its_own_pair_without_replacing_initial_alarm(self):
+        recorder = motor_health.Recorder("DEMO", 0., synthetic=True)
+        rng = Random(23)
+        for i in range(202):
+            for axis in (5, 3):
+                stamp = i/100 + (axis == 3)*.001
+                # J5 has a pulse in its second window. J3 has a load step
+                # only at the boundary, invisible to either window alone.
+                tau = float(i == 140) if axis == 5 else float(i >= 101)
+                recorder.feed(Feedback(axis, stamp, 0., rng.choice([.051, -.051]), tau, 26., 2, ()), stamp)
+        data = recorder.report(2.02)
+        self.assertIn("joint5", data["fault"]["reason"])
+        self.assertIn("极差 1.000000，项目阈值", data["fault"]["reason"])
+        # Older reports contain no numeric torque detail.
+        data["fault"]["reason"] = "joint5 原始转矩极差偏大"
+        for w in data["windows"]["joint3"]:
+            w.update(suspect=False, stillness={"status": "stable"})
+        text = health_replay.review(self.save(data))
+        self.assertEqual(text.count("首次阻断"), 1)
+        self.assertIn("首次阻断为 joint5", text)
+        self.assertIn("逐轴复算 joint5，窗口结束于 2.010000 秒，末窗", text)
+        self.assertIn("逐轴复算 joint3，窗口结束于 2.011000 秒，两窗合并", text)
+        self.assertIn("100 ms 均值极差", text)
+        self.assertNotIn("七路同时判稳", text)
+        data["motor_traces"]["joint3"]["samples"].pop(0)
+        self.assertNotIn("逐轴复算 joint3", health_replay.review(self.save(data)))
+
+    def test_historical_holds_require_same_time_and_actual_seven_axis_coverage(self):
+        traces = {name: {"samples": [[i/100, 0., 0., 0., 27.] for i in range(46)]}
+                  for name in rs_health.MOTORS}
+        overview = health_replay._hold_overview
+        self.assertIn("七路同时判稳 11/11", overview(traces)[0])
+        traces["joint2"]["samples"][20][3] = 1.
+        text = "\n".join(overview(traces))
+        self.assertIn("七路同时判稳 0/11", text)
+        self.assertIn("joint1 11，joint2 0", text)
+        del traces["joint3"]["samples"][10:20]
+        self.assertIn("没有可复算", overview(traces)[0])
+        traces.pop("gripper")
+        self.assertEqual(overview(traces), [])
 
     def test_feedback_gap_too_wide_for_filter_does_not_invent_zero(self):
         # A gap can be valid for the original 100 ms continuity rule but too

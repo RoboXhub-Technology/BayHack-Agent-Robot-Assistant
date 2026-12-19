@@ -88,3 +88,24 @@ assert.equal(frame(3510,3510).state,"live");
 preview.reset();
 assert.equal(preview.read(3520).image,undefined);
 assert.equal(frame(3530,3510).raw,null);
+
+// Only completed, timestamped desk measurements go into the shareable card.
+require("../bayhack/stage_ui/desk.js");
+const result = {
+  count:3, raised_mm:31.2, lateral_mm:2.1, baseline_mm:19, wrist_mm:50.2,
+  target_mm:30, tolerance_mm:10, duration_ms:7120, palm_errors_mm:[null,-2,5],
+  lift_trace:[[0,0],[100,-2],[350,16],[601,30],[701,31.2]],
+  file:"private", camera:"private", serial:"private", jpg:"private"
+};
+const card=deskResultSvg(result);
+assert.match(card,/^<svg .*<\/svg>$/);
+for (const value of ["31.2 mm","30 ± 10 mm","3 个","7.1 s","0.7 s","缺少连续样本"])
+  assert.ok(card.includes(value));
+assert.doesNotMatch(card,/private|href|<image|<script|data:|NaN|Infinity/);
+const trace = /<path d="(M[^"]+)" stroke="#006f5c"/.exec(card)[1];
+assert.equal(trace.replace(/[^ML]/g,""),"MLLML");
+assert.equal(deskResultSvg(null),null);
+assert.equal(deskResultSvg({...result,raised_mm:"<script>"}),null);
+assert.equal(deskResultSvg({...result,lift_trace:[[0,0],[0,31.2]]}),null);
+assert.equal(deskResultSvg({...result,lift_trace:[[0,0],[150,22.2]]}),null);
+assert.doesNotMatch(deskResultSvg({...result,lift_trace:[[0,0],[150,31.2]]}),/缺少连续样本/);

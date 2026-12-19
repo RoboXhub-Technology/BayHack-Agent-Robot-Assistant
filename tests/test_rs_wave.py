@@ -145,7 +145,36 @@ class WaveTests(unittest.TestCase):
         self.assertEqual(point.positions, [*Q[:5], Q[5]+.12])
         self.assertEqual(report["start_rad"], Q)
         self.assertEqual(report["final_rad"], (*point.positions, Q[6]))
+        trace = report["j6_trace"]
+        self.assertEqual(trace[0], (0, Q[5]))
+        self.assertEqual(trace[-1][1], point.positions[5])
+        self.assertGreater(trace[-1][0], 4000)
+        self.assertTrue(all(b[0] > a[0] for a, b in zip(trace, trace[1:])))
+        self.assertIn((2000, Q[5]+.06), trace)
         self.assertEqual(tuple(point.positions), self.authorize.call_args.args[0].end[:6])
+        self.assertFalse(rs_guard.inhibited())
+        self.health.start.assert_called_once()
+        self.health.close.assert_called_once()
+        self.cancel.call_async.assert_not_called()
+
+    def test_trace_starts_at_actual_feedback_and_missing_samples_are_not_filled(self):
+        def shifted(*_):
+            self.state = replace(STILL, positions=(*Q[:5], Q[5]+.001, Q[6]))
+        self.authorize.side_effect = shifted
+        def miss_sample():
+            if self.sent and self.ms-self.sent == 1000:
+                self.ms += 200
+        self.after_spin = miss_sample
+        trace = self.run_wave()["j6_trace"]
+        self.assertAlmostEqual(trace[0][1], Q[5]+.001)
+        self.assertNotIn(1100, [t for t, _ in trace])
+
+    def test_export_failure_never_reissues_action_or_claims_motion_failed(self):
+        report = self.run_wave()
+        with patch("bayhack.wave_result.save_wave_result", side_effect=OSError("disk")) as save:
+            self.assertEqual(rs_wave.present(report), report)
+            self.assertEqual(rs_wave.present({"mode": "preview"}), {"mode": "preview"})
+            save.assert_called_once_with(report)
         self.assertFalse(rs_guard.inhibited())
         self.health.start.assert_called_once()
         self.health.close.assert_called_once()

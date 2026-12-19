@@ -67,7 +67,10 @@ def main(argv=None):
         if args.check_controller_start:
             check_controller_start(args.channel)
             return 0
-        print(json.dumps(run(args.channel), ensure_ascii=False, allow_nan=False, indent=2))
+        from .rs_wave import present
+        report = run(args.channel)
+        report["wave"] = present(report["wave"])
+        print(json.dumps(report, ensure_ascii=False, allow_nan=False, indent=2))
         return 0
     except (Exception, KeyboardInterrupt) as exc:
         reason = exc or type(exc).__name__

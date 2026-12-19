@@ -60,6 +60,7 @@ def _gesture(driver, channel, motion, camera, view, deadline, bus, port, *, from
     next_check = 0.
     moving_until = None
     status_before = None
+    j6 = []
 
     def supervise():
         nonlocal last, next_check, bus
@@ -80,6 +81,8 @@ def _gesture(driver, channel, motion, camera, view, deadline, bus, port, *, from
             require(all(abs(q) < .01 for q in state.positions[:6]), "等待手势期间已偏离回零位")
         stamps = driver.feedback_stamps()
         require(all(a >= b for a, b in zip(stamps, last)), "电机反馈时间戳倒退")
+        if moving and stamps[5] > last[5]:
+            j6.append((stamps[5], state.positions[5]))
         last = stamps
         margins = TOLERANCE if moving else guard.STILL_SPAN_RAD
         for name, actual, a, b, tol in zip(MOTORS, state.positions, motion.start, motion.end, margins):
@@ -95,13 +98,15 @@ def _gesture(driver, channel, motion, camera, view, deadline, bus, port, *, from
             require(all(abs(q) < .01 for q in state.positions[:6]), "挥手发令前已偏离回零位")
         state.check_start(motion, ENABLED_CODES)
         require(abs(state.positions[5]-motion.end[5]) > TOLERANCE[5], "腕轴已在目标范围内")
+        return state
 
     def commit():
         nonlocal status_before, moving_until
         # Called by ActionPort after the CAN queue has caught up. Never
         # retain a pending trigger across an invalid frame or a new lock.
         driver.check_hold()
-        verify_start()
+        start = verify_start()
+        j6.append((driver.feedback_stamps()[5], start.positions[5]))
         camera.require_match()
         status_before = driver.status
         moving_until = time.monotonic()+motion.seconds
@@ -138,7 +143,7 @@ def _gesture(driver, channel, motion, camera, view, deadline, bus, port, *, from
         driver.check_sources()
         check_traffic(before_motion, can_sample(channel))
         require(guard.inhibited(), "动作锁丢失")
-        return final.positions
+        return final.positions, j6
     except BaseException:
         try:
             port.cancel()
@@ -161,11 +166,31 @@ def _execute(channel, camera, *, from_home=False):
     with Driver() as driver:
         bus, port = _prepare(driver, channel)
         with WaveView() as view:
-            final = _gesture(driver, channel, motion, camera, view, deadline, bus, port, from_home=from_home)
+            final, samples = _gesture(driver, channel, motion, camera, view, deadline, bus, port,
+                                      from_home=from_home)
     # A fault during health teardown must not be hidden by an Action success.
     guard.LATCH.unlink()
+    # Only observations from this command. Preserve the final reading if
+    # several messages share a millisecond. Never interpolate a missing frame.
+    by_ms = {(ns-samples[0][0])//1_000_000: angle for ns, angle in samples}
+    by_ms[0] = samples[0][1]
     return {"mode": "executed", "channel": channel, "wave": True, "verified": True,
-            **motion.summary(), "final_rad": final}
+            **motion.summary(), "final_rad": final, "j6_trace": list(by_ms.items())}
+
+
+def present(wave):
+    """Write the projection file only after motion, monitoring and camera teardown."""
+    if wave.get("mode") != "executed" or wave.get("verified") is not True:
+        return wave
+    from .wave_result import save_wave_result
+    brief = {key: value for key, value in wave.items() if key != "j6_trace"}
+    try:
+        path = save_wave_result(wave)
+    except (OSError, ValueError) as exc:
+        print(f"动作已完成，未能导出结果图，{exc}。无需重新执行动作。", file=sys.stderr)
+        return wave
+    print(f"J6 实测结果已保存至 {path}", file=sys.stderr)
+    return {**brief, "result_file": str(path)}
 
 
 def check_terminal(execute):
@@ -199,7 +224,7 @@ def main(argv=None):
     add_orbbec_selection(parser.add_mutually_exclusive_group())
     args = parser.parse_args(argv)
     try:
-        print(json.dumps(run(args), ensure_ascii=False, allow_nan=False, indent=2))
+        print(json.dumps(present(run(args)), ensure_ascii=False, allow_nan=False, indent=2))
         return 0
     except (Exception, KeyboardInterrupt) as exc:
         print(f"挥手互动中止，{exc or type(exc).__name__}", file=sys.stderr)

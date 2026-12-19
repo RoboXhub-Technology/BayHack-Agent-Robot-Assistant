@@ -104,7 +104,8 @@ def analyze_window(samples, name):
     filtered_peak = max(abs(x) for x in _means(times, v))
     encoder_peak = _encoder_peak(times, q)
     tau_shift = _span(tuple(_means(times, tau)))
-    tau_span = _span(tau)
+    tau_min, tau_max = min(tau), max(tau)
+    tau_span = tau_max-tau_min
     # Estimate typical frame-to-frame scatter without learning a new zero
     # or subtracting gravity torque. A sustained step or a single shock
     # must remain visible even if a signed moving average would hide it.
@@ -115,9 +116,11 @@ def analyze_window(samples, name):
     # while cancelling in every moving average. Check runs around the load.
     center = sum(tau)/len(tau)
     sides = [x > center for x in tau if abs(x-center) > floor]
-    unusual_load_runs = tau_span > 8*floor and _regular(sides, _changes(sides))
+    load_switches = _changes(sides)
+    unusual_load_runs = tau_span > 8*floor and _regular(sides, load_switches)
     filtered_load = tau_shift > 2*noise
-    raw_load = tau_span > min(8*noise, .05*scale)
+    raw_limit = min(8*noise, .05*scale)
+    raw_load = tau_span > raw_limit
     load_change = unusual_load_runs or filtered_load or raw_load
     span = _span(q)
     # Convert the decoded f32 angles back to integer bins before counting
@@ -173,6 +176,33 @@ def analyze_window(samples, name):
                 encoder_peak_rad_s=encoder_peak, span_rad=span, position_steps=steps,
                 position_changes=transitions, adjacent_runs_abnormal=ordered,
                 torque_span_nm=tau_span, torque_shift_nm=tau_shift, torque_noise_nm=noise,
+                torque_min_nm=tau_min, torque_max_nm=tau_max, torque_span_limit_nm=raw_limit,
+                torque_switches=load_switches, torque_signs=len(sides),
                 torque_change=load_change, torque_runs_abnormal=unusual_load_runs,
                 torque_raw_excursion=raw_load, torque_filtered_change=filtered_load,
                 speed_reversals=flips)
+
+
+def describe_issue(result):
+    """Distinguish a range across the window from a step or a drive trip."""
+    reason = result["reason"]
+    if result.get("torque_raw_excursion"):
+        excess = result["torque_span_nm"]/result["torque_span_limit_nm"]-1
+        reason += (f"（{result['torque_min_nm']:+.6f} 至 {result['torque_max_nm']:+.6f} N·m，"
+                   f"极差 {result['torque_span_nm']:.6f}，项目阈值 {result['torque_span_limit_nm']:.6f} N·m，"
+                   f"超出 {excess:.2%}）")
+    if result.get("torque_raw_excursion") or result.get("torque_filtered_change"):
+        reason += (f"，100 ms 均值极差 {result['torque_shift_nm']:.6f} N·m"
+                   f"（项目阈值 {2*result['torque_noise_nm']:.6f} N·m）")
+    if result.get("torque_runs_abnormal"):
+        reason += f"（{result['torque_signs']} 个有效读数中跨均值切换 {result['torque_switches']} 次）"
+    return reason
+
+
+def reversal_issue(name, rows, split):
+    """Use exactly the same adjacent windows and boundary for live and saved samples."""
+    for label, chunk in (("前窗", rows[:split]), ("末窗", rows[split:]), ("两窗合并", rows)):
+        result = analyze_window(chunk, name)
+        if result["status"] not in ("stable", "micro_motion"):
+            return f"{label}联合检查未通过，{describe_issue(result)}"
+    return None

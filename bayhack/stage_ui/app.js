@@ -33,7 +33,7 @@
   };
   const tabs = [...document.querySelectorAll("nav button")];
   const home = [.32,.58];
-  let collecting=false, deskState=desk;
+  let collecting=false, deskState=desk, resultSvg=null, resultImage=null;
   let mode, round, elapsed, since, index, doneAt, prior, pointer, paused, depth = false;
   let generation = 0;
   const live = new StagePreview();
@@ -109,18 +109,25 @@
       else await document.documentElement.requestFullscreen();
     } catch { text("full","请按 F11"); }
   };
+  function download(blob,name) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href=url;
+    a.download=name;
+    a.click();
+    setTimeout(()=>URL.revokeObjectURL(url),2000);
+  }
   $("save").onclick = ()=>{
+    if (desk) {
+      if (resultSvg) download(new Blob([resultSvg],{type:"image/svg+xml;charset=utf-8"}),"bayhack-desk.svg");
+      return;
+    }
     const records = round.samples.map((s,i)=>({...s,point:plan[i].name,
       ms:s.ms-round.samples[0].ms}));
     const data = {format:"bayhack.palm-hits.v1",input:mode,synthetic:mode!=="live",virtual_arm:true,
       calibration:false,units:"normalized xy, optical z in mm, ms since first hit",
       reference_z_mm:round.reference, depth_tolerance_mm:depth ? 40 : null, records};
-    const url = URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:"application/json"}));
-    const a = document.createElement("a");
-    a.href=url;
-    a.download="bayhack-"+mode+"-hits.json";
-    a.click();
-    setTimeout(()=>URL.revokeObjectURL(url),2000);
+    download(new Blob([JSON.stringify(data,null,2)],{type:"application/json"}),"bayhack-"+mode+"-hits.json");
   };
   function move(e) {
     if (mode!=="pointer") return;
@@ -183,7 +190,10 @@
     lastCount=count;
     text("count",pad(count));
     steps.forEach((dot,i)=>{dot.className=i<count?"done":i===count?"active":"";});
-    $("save").disabled=!count;
+    $("save").disabled=desk ? !resultSvg : !count;
+  }
+  function deskLabels(labels) {
+    ["pose","tcp","motion"].forEach((id,i)=>{$(id).previousElementSibling.textContent=labels[i];});
   }
   function setupDesk() {
     document.body.classList.add("desk");
@@ -200,9 +210,7 @@
     text("total",String(phases.length));
     $("steps").style.gridTemplateColumns="repeat("+phases.length+",1fr)";
     ["掌心位置","掌心深度","腕部深度"].forEach((label,i)=>text("m"+(i+1),label));
-    for (const [id,label] of [["pose","掌心离桌"],["tcp","手腕离桌"],["motion","抬升量"]]) {
-      $(id).previousElementSibling.textContent=label;
-    }
+    deskLabels(["掌心离桌","手腕离桌","抬升量"]);
     text("note","自动保存至 "+desk.file+" · 终端 Ctrl+C 退出");
     $("pause").onclick=()=>{
       collecting=!collecting;
@@ -216,7 +224,22 @@
     if (preview.desk) deskState=preview.desk;
     const s=deskState, done=s.phase==="done";
     const fresh=done || !!(collecting && preview.measured);
-    const visual={...s,fresh,collecting};
+    if (done && !resultSvg && s.result) {
+      resultSvg=deskResultSvg(s.result);
+      if (resultSvg) {
+        resultImage=new Image();
+        resultImage.src="data:image/svg+xml;charset=utf-8,"+encodeURIComponent(resultSvg);
+        $("save").hidden=$("save").disabled=false;
+        $("save").title="导出本轮 SVG 成绩图，不含相机影像";
+        text("save","导出成绩图");
+        deskLabels(["起点腕高","终点腕高","横向偏移"]);
+        const values=[s.result.baseline_mm,s.result.wrist_mm,s.result.lateral_mm];
+        ["pose","tcp","motion"].forEach((id,i)=>text(id,Number.isFinite(values[i])?values[i].toFixed(1)+" mm":"—"));
+        $("deskPlot").setAttribute("aria-label","自主抬腕曲线，实测 "+mm(s.result.raised_mm)+
+          "，目标 "+s.result.target_mm+" ± "+s.result.tolerance_mm+" mm，掌心命中 "+s.result.count+" 个");
+      }
+    }
+    const visual={...s,fresh,collecting,resultImage};
     const overlay=preview.overlay;
     const active=fresh && s.phase==="palm";
     paintPalm(canvas,{...overlay,image:preview.image,opacity:preview.opacity??1,virtual:false,
@@ -227,16 +250,18 @@
     text("v1",xy(overlay?.palm));
     text("v2",mm(overlay?.palm?.[2]));
     text("v3",mm(overlay?.wrist?.[2]));
-    text("pose",fresh?mm(s.palm_mm):"—");
-    text("tcp",fresh?mm(s.wrist_mm):"—");
-    text("motion",fresh && s.baseline_mm!=null && s.wrist_mm!=null?mm(s.wrist_mm-s.baseline_mm):"—");
+    if (!resultSvg) {
+      text("pose",fresh?mm(s.palm_mm):"—");
+      text("tcp",fresh?mm(s.wrist_mm):"—");
+      text("motion",fresh && s.baseline_mm!=null && s.wrist_mm!=null?mm(s.wrist_mm-s.baseline_mm):"—");
+    }
     const count=s.phase==="table"?0:1+s.index+Number(s.baseline_mm!=null)+Number(done);
     showCount(count);
     if (done) {
       collecting=false;
       $("pause").disabled=true;
       text("pause","已保存");
-      text("rightTitle","最终样本 · 侧视示意");
+      text("rightTitle",resultImage?.naturalWidth?"本轮实测 · 抬腕曲线":"最终样本 · 侧视示意");
       text("hint",s.hint);
     } else {
       const idle=s.phase==="table"?"清空方框内的桌面，按 S 或点击「采空桌」。":"已暂停，按 S 继续采样。";

@@ -45,6 +45,9 @@ body.desk nav{display:none}
 body.desk footer{flex-wrap:wrap;gap:6px;overflow-wrap:anywhere}
 body.desk .readings{grid-template-columns:repeat(3,1fr)}
 body.desk button:disabled{opacity:1}
+body.desk #save{background:var(--green);border-color:var(--green);color:white}
+body.desk #save:hover{background:#04564b}
+body.desk #pause:disabled{color:var(--green);background:#e2eeeb;border-color:#cfe4df}
 #arm:active{cursor:grabbing}
 #palm{cursor:default}
 #palm.manual{cursor:crosshair}

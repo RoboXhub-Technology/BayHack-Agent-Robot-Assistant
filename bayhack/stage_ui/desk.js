@@ -164,6 +164,65 @@
     }
   }
 
+  // The download and the projector use the same vector drawing. Only numbers
+  // from the completed session are interpolated, never camera pixels or IDs.
+  window.deskResultSvg = function(r) {
+    if (!r || ![r.count,r.raised_mm,r.target_mm,r.tolerance_mm,r.duration_ms].every(finite)) return null;
+    const rows=r.lift_trace, target=r.target_mm, tol=r.tolerance_mm;
+    if (!Array.isArray(rows) || rows.length<2 || rows.length>122 ||
+        !rows.every((p,i)=>Array.isArray(p) && p.length===2 && p.every(finite) &&
+          (i ? p[0]>rows[i-1][0] : p[0]===0 && p[1]===0))) return null;
+    const [duration,last]=rows[rows.length-1];
+    if (last!==r.raised_mm || duration>r.duration_ms) return null;
+    const ys=rows.map(p=>p[1]), low=Math.floor(Math.min(0,...ys)/10)*10;
+    const high=Math.ceil((Math.max(target+tol,...ys)+3)/10)*10;
+    const x=t=>+(76+774*t/duration).toFixed(2);
+    const y=v=>+(395-170*(v-low)/(high-low)).toFixed(2);
+    const txt=(a,b,s,size,color=ink,weight=600,anchor="start")=>
+      '<text x="'+a+'" y="'+b+'" font-size="'+size+'" fill="'+color+'" font-weight="'+weight+
+      '" text-anchor="'+anchor+'">'+s+'</text>';
+    const sec=ms=>(ms/1000).toFixed(1)+" s";
+    const svg=[
+      '<svg xmlns="http://www.w3.org/2000/svg" width="1800" height="1000" viewBox="0 0 900 500" font-family="system-ui, Microsoft YaHei, Noto Sans CJK SC, sans-serif">',
+      '<title>BayHack 掌心定位与自主抬腕测量结果</title>',
+      '<rect width="900" height="500" fill="#f8fcfb"/>',
+      '<rect width="900" height="58" fill="#103538"/>',
+      txt(34,39,"BayHack   /   RGB-D",27,"#a4f6db",750),
+      txt(866,38,"掌心定位与自主抬腕",24,"#ffffff",600,"end"),
+      txt(34,98,"实测抬升量",23,muted),
+      txt(34,155,r.raised_mm.toFixed(1)+" mm",46,teal,800),
+      txt(290,98,"目标及容差",23,muted),
+      txt(290,151,+target.toFixed(2)+" ± "+(+tol.toFixed(2))+" mm",29),
+      txt(555,98,"掌心命中",23,muted),txt(555,151,r.count+" 个",32),
+      txt(866,98,"本轮用时",23,muted,600,"end"),txt(866,151,sec(r.duration_ms),32,ink,600,"end"),
+      txt(34,201,"抬升量（mm）",21,muted),
+      '<rect x="707" y="185" width="30" height="16" rx="3" fill="#9ee8cb"/>',
+      txt(750,201,"目标范围",21,muted),
+      '<rect x="76" y="'+y(target+tol)+'" width="774" height="'+(y(target-tol)-y(target+tol))+'" fill="#b9f1dc"/>',
+      '<path d="M76 '+y(target)+'h774" stroke="#16886c" stroke-width="2" stroke-dasharray="8 8"/>'
+    ];
+    for (const v of [low,(low+high)/2,high]) {
+      svg.push('<path d="M76 '+y(v)+'h774" stroke="#c3d8d6" stroke-width="2"/>',
+               txt(64,y(v)+7,v,21,muted,600,"end"));
+    }
+    // Match DeskSession.MAX_GAP_MS. Keep isolated points, including a final
+    // sample after the log's 120-row limit. Never bridge a missing interval.
+    let path="", gap=false;
+    rows.forEach(([t,v],i)=>{
+      const skip=i && t-rows[i-1][0]>250;
+      if (skip) gap=true;
+      path+=(i && !skip ? "L" : "M")+x(t)+" "+y(v);
+      svg.push('<circle cx="'+x(t)+'" cy="'+y(v)+'" r="4" fill="'+teal+'"/>');
+    });
+    svg.push('<path d="'+path+'" stroke="'+teal+'" stroke-width="5" stroke-linejoin="round" fill="none"/>',
+      '<circle cx="850" cy="'+y(last)+'" r="10" stroke="white" stroke-width="3" fill="'+teal+'"/>',
+      txt(76,432,"0 s",21,muted),txt(463,432,"抬腕阶段用时",21,muted,600,"middle"),
+      txt(850,432,sec(duration),21,muted,600,"end"),
+      txt(450,480,"相机测量 · 自主抬腕 · 无机械臂接触"+(gap?" · 曲线断开处缺少连续样本":""),21,muted,500,"middle"),
+      '</svg>');
+    return svg.join("");
+  };
+
   window.paintDesk = function(canvas,state) {
     const {width:w,height:h}=canvas.getBoundingClientRect();
     if (!w || !h) return;
@@ -175,6 +234,15 @@
     c.save();
     c.setTransform(W/w,0,0,H/h,0,0);
     c.lineCap=c.lineJoin="round";
+    const card=state.resultImage;
+    if (card?.naturalWidth) {
+      const scale=Math.min(w/card.naturalWidth,h/card.naturalHeight);
+      const width=scale*card.naturalWidth, height=scale*card.naturalHeight;
+      c.fillStyle="#f8fcfb"; c.fillRect(0,0,w,h);
+      c.drawImage(card,(w-width)/2,(h-height)/2,width,height);
+      c.restore();
+      return;
+    }
     const bg=c.createLinearGradient(0,0,0,h);
     bg.addColorStop(0,"#f8fcfb"); bg.addColorStop(1,"#e9f4f4");
     c.fillStyle=bg; c.fillRect(0,0,w,h);
