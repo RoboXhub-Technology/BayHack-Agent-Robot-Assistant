@@ -91,7 +91,7 @@ class AutonomousArm(RehabArm):
         with self._operation():
             require(not self.fold_verified and not self.has_moved, "折叠轨迹只在训练开始时执行一次")
             motion, _ = folded_motion(self._watch().positions)
-            print("正在前往 Seeed 折叠零位，六轴目标 rad [0, 0, 0, 0, 0, 0]。", flush=True)
+            print("已规划 Seeed 折叠零位，六轴目标 rad [0, 0, 0, 0, 0, 0]。", flush=True)
             final = self._move(motion, verify_travel=False, refresh=lambda positions: folded_motion(positions)[0],
                                before_send=self.check_scene)
             self.fold_verified = True

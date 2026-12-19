@@ -8,10 +8,10 @@ import re
 import sys
 import time
 
-from .rehab_arm import RehabArm
+from .rehab_arm import RehabArm, SceneNotReady
 from .rehab_level import LevelSession
 from .rehab_plan import load_plan
-from .rehab_sensor import POSE_MODEL, Sample, gemini
+from .rehab_sensor import AUTONOMOUS_RESULT_AGE_S, POSE_MODEL, Sample, gemini
 from .rehab_stop import StopRequested, listen
 from .rehab_view import GameView
 from .rehab_vision import Observation, PRESETS, Scoring
@@ -25,6 +25,8 @@ CLEAR_S, GAP_S = .60, .18
 GAME_GAP_S = .30
 DISPLAY_GRACE_S = .45
 AUTONOMOUS_VISION_RECOVERY_S = 12.
+AUTONOMOUS_RESULT_GAP_S = .30
+AUTONOMOUS_MOVING_AGE_S = .45
 
 
 class Game:
@@ -116,8 +118,16 @@ class Game:
         return hold == 0 or (self.count >= 2 and self.hit_time + 1e-9 >= hold)
 
     def _invalid(self):
+        if self.awaiting_send:
+            raise SceneNotReady("发令前视觉帧中断，需重新确认撤手")
         require(self.phase != "moving", "换姿时相机反馈超时或中断")
         self._reset()
+
+    def _fresh(self, sample, now, *, in_transit=False):
+        if self.autonomous_channel is None:
+            return sample.fresh(now)
+        limit = AUTONOMOUS_MOVING_AGE_S if in_transit else AUTONOMOUS_RESULT_AGE_S
+        return sample.fresh(now, max_age=limit)
 
     def _level_changed(self):
         self._reset()
@@ -135,11 +145,18 @@ class Game:
 
     def _observe(self, sample, now):
         frame, obs = sample.frame, sample.observation
-        if (not obs.valid or frame.device_us <= self.last_us or not sample.fresh(now)
+        fresh = self._fresh(sample, now)
+        if self.autonomous_channel is not None and self.phase == "moving" and not fresh:
+            # A late result cannot renew visual authorization. An observed
+            # hand still aborts, and the last accepted pair remains on deadline.
+            require(sample.hands == 0, "换姿期间画面出现手部")
+            return
+        if (not obs.valid or frame.device_us <= self.last_us or not fresh
                 or (self.last_received is not None and frame.received_at <= self.last_received)):
             self._invalid()
             return
-        if (self.last_received is not None and frame.received_at-self.last_received > GAP_S
+        gap = AUTONOMOUS_RESULT_GAP_S if self.autonomous_channel is not None else GAP_S
+        if (self.last_received is not None and frame.received_at-self.last_received > gap
                 and not self._keep_progress(frame.received_at)):
             self._invalid()
         if self.vision_waiting:
@@ -150,11 +167,14 @@ class Game:
         if self.live and sample.paired:
             self.last_pair = sample
         if self.awaiting_send:
-            require(self._autonomous_clear_sample(sample, now), "发令前手部、人体或同步彩深条件发生变化")
+            if not self._autonomous_clear_sample(sample, now):
+                raise SceneNotReady("发令前手部、人体或同步彩深条件发生变化")
+            return
         if self.phase == "moving" or (self.arrived is not None and frame.received_at <= self.arrived):
             # A frame acquired in transit may finish inference after the Action.
             require(sample.hands == 0, "换姿期间画面出现手部")
-            require(self.last_pair is not None and self.last_pair.fresh(now), "换姿期间同步深度中断")
+            require(self.last_pair is not None and self._fresh(self.last_pair, now, in_transit=True),
+                    "换姿期间同步深度中断")
             return
         if self.phase == "align":
             if self._aligned(sample):
@@ -188,18 +208,20 @@ class Game:
                     print("现场确认手已撤离、整段路径净空后，点击 NEXT 执行这一段。", flush=True)
 
     def _autonomous_clear_sample(self, sample, now):
-        return (sample is not None and sample.observation.valid and sample.fresh(now)
+        return (sample is not None and sample.observation.valid and self._fresh(sample, now)
                 and sample.hands == 0 and sample.paired
                 and (self.score == 0 or sample.person_visible is True))
 
     def check_motion_scene(self):
         """Recheck the newest observation after planning, immediately before sending."""
-        require(self.autonomous_channel is not None and self.awaiting_send and self.phase == "moving",
+        require(self.autonomous_channel is not None and self.awaiting_send and self.phase == "preparing",
                 "自主换姿尚未满足发令条件")
         self.poll()
-        require(self._autonomous_clear_sample(self.sample, time.monotonic()),
-                "发令前需要新鲜同步彩深、无手部；得分后用户须留在镜头内")
+        if (not self._autonomous_clear_sample(self.sample, time.monotonic())
+                or not isinstance(self.stream.preview(), Frame)):
+            raise SceneNotReady("发令前需要新鲜同步彩深、无手部；得分后用户须留在镜头内")
         self.awaiting_send = False
+        self.phase = "moving"
         self.stream.person_tracking(False)
 
     def _color_frame(self):
@@ -213,7 +235,7 @@ class Game:
         return shown
 
     def _paint(self, now):
-        phase = self.phase
+        phase = "auto_ready" if self.phase == "preparing" else self.phase
         # The display grace period never extends a sample's validity.
         if not self.sample or now-self.last_received >= DISPLAY_GRACE_S:
             phase = "waiting"
@@ -291,7 +313,8 @@ class Game:
         now = time.monotonic()
         for sample in samples:
             self._observe(sample, now)
-        if self.sample is not None and not self.sample.fresh(now) and not self._keep_progress(now):
+        if (self.sample is not None and not self._fresh(self.sample, now, in_transit=self.phase == "moving")
+                and not self._keep_progress(now)):
             self._invalid()
         self._check_vision_timeout(now)
         if self._paint(now) or now >= self.next_events:
@@ -299,7 +322,9 @@ class Game:
             self._event(self.view.poll())
         self._commands()
         if self.phase == "moving":
-            require(self.last_pair is not None and self.last_pair.fresh(time.monotonic()),
+            if self.autonomous_channel is not None:
+                require(isinstance(self.stream.preview(), Frame), "换姿时相机取流中断")
+            require(self.last_pair is not None and self._fresh(self.last_pair, time.monotonic(), in_transit=True),
                     "换姿时相机画面过期")
 
     def _choose(self, state):
@@ -351,25 +376,31 @@ class Game:
     def _auto_move(self, arm, target, move):
         self.stream.person_tracking(self.score > 0)
         self.target = target
-        self.phase = "clear"
-        self._reset()
         while True:
-            arm.hold()
-            if self.phase == "auto_ready":
-                self.poll()
-                if self.phase == "auto_ready" and self._autonomous_clear_sample(self.sample, time.monotonic()):
-                    break
-            time.sleep(.002)
+            self.phase = "clear"
+            self._reset()
+            while True:
+                arm.hold()
+                if self.phase == "auto_ready":
+                    self.poll()
+                    if self.phase == "auto_ready" and self._autonomous_clear_sample(self.sample, time.monotonic()):
+                        break
+                time.sleep(.002)
 
-        self.phase = "moving"
-        self._reset()
-        self.awaiting_send = True
-        try:
-            move()
-            require(not self.awaiting_send, "未验证自主换姿发令")
-        finally:
-            self.awaiting_send = False
-        self.arrived = time.monotonic()
+            self.phase = "preparing"
+            self.awaiting_send = True
+            try:
+                move()
+                require(not self.awaiting_send, "未验证自主换姿发令")
+            except SceneNotReady as exc:
+                if not self.awaiting_send:
+                    raise
+                print(f"{exc}。本次轨迹尚未提交，等待新画面。", flush=True)
+                continue
+            finally:
+                self.awaiting_send = False
+            self.arrived = time.monotonic()
+            return
 
     def play_autonomous(self, arm):
         self._auto_move(arm, "Fold", arm.fold)

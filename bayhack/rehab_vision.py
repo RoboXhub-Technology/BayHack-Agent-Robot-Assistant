@@ -124,13 +124,13 @@ class PalmTracker:
     def __init__(self):
         self._last_us = -1
 
-    def observe(self, camera: Camera, frame: Frame, hands) -> Observation:
+    def observe(self, camera: Camera, frame: Frame, hands, *, max_age=MAX_FRAME_AGE_S) -> Observation:
         try:
             fresh = (math.isfinite(frame.device_us) and frame.device_us >= 0
                      and frame.device_us > self._last_us
-                     and 0 <= time.monotonic() - frame.received_at <= MAX_FRAME_AGE_S
+                     and 0 <= time.monotonic() - frame.received_at <= max_age
                      and (frame.host_epoch_s is None
-                          or abs(time.time() - frame.host_epoch_s) <= MAX_FRAME_AGE_S))
+                          or abs(time.time() - frame.host_epoch_s) <= max_age))
         except (TypeError, ValueError, OverflowError):
             return Observation()
         if not fresh:

@@ -19,13 +19,16 @@ from .rs import require
 
 
 POSE_MODEL = Path(__file__).resolve().parents[1] / ".runtime/hand-models/pose_landmarker_lite.task"
+# End-to-end age from the original capture through autonomous perception.
+# Newly acquired frames still have to meet MAX_FRAME_AGE_S before inference.
+AUTONOMOUS_RESULT_AGE_S = .30
 _PERSON_CONFIDENCE = .65
 
 
-def frame_fresh(frame: Frame, now: float) -> bool:
-    return (0 <= now-frame.received_at <= MAX_FRAME_AGE_S
+def frame_fresh(frame: Frame, now: float, *, max_age=MAX_FRAME_AGE_S) -> bool:
+    return (0 <= now-frame.received_at <= max_age
             and (frame.host_epoch_s is None
-                 or abs(time.time()-frame.host_epoch_s) <= MAX_FRAME_AGE_S))
+                 or abs(time.time()-frame.host_epoch_s) <= max_age))
 
 
 @dataclass(frozen=True)
@@ -35,8 +38,8 @@ class Sample:
     hands: int
     person_visible: bool = False
 
-    def fresh(self, now):
-        return frame_fresh(self.frame, now)
+    def fresh(self, now, *, max_age=MAX_FRAME_AGE_S):
+        return frame_fresh(self.frame, now, max_age=max_age)
 
     @cached_property
     def paired(self) -> bool:
@@ -160,24 +163,25 @@ class Stream:
         with ExitStack() as detectors:
             detector = detectors.enter_context(vision.HandLandmarker.create_from_options(options))
             pose_detector = None
-            max_width = 640 if pose_model is not None else 800
+            result_age = AUTONOMOUS_RESULT_AGE_S if pose_model is not None else MAX_FRAME_AGE_S
+            max_width = 480 if pose_model is not None else 800
             last = -1
             while not self.stop.is_set():
                 frame = frames.read()
-                if frame is None:
+                started = time.monotonic()
+                if frame is None or not frame_fresh(frame, started):
                     continue
                 stamp = int(frame.device_us // 1000)
                 if stamp <= last:
                     continue
                 last = stamp
-                started = time.monotonic()
                 bgr = frame.bgr
                 if bgr.shape[1] > max_width:
                     bgr = cv2.resize(bgr, (max_width, round(max_width*bgr.shape[0]/bgr.shape[1])),
                                      interpolation=cv2.INTER_AREA)
                 image = mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
                 hands = detector.detect_for_video(image, stamp).hand_landmarks
-                observation = tracker.observe(camera, frame, hands)
+                observation = tracker.observe(camera, frame, hands, max_age=result_age)
                 person_visible = False
                 if not hands and pose_model is not None and self._person_tracking.is_set():
                     if pose_detector is None:
@@ -188,11 +192,11 @@ class Stream:
                             min_pose_presence_confidence=_PERSON_CONFIDENCE,
                             min_tracking_confidence=_PERSON_CONFIDENCE)
                         pose_detector = detectors.enter_context(vision.PoseLandmarker.create_from_options(pose_options))
-                    if self._person_tracking.is_set() and frame_fresh(frame, time.monotonic()):
+                    if self._person_tracking.is_set() and frame_fresh(frame, time.monotonic(), max_age=result_age):
                         poses = pose_detector.detect_for_video(image, stamp).pose_landmarks
                         person_visible = self._person_tracking.is_set() and _person_visible(poses)
                 finished = time.monotonic()
-                fresh = frame_fresh(frame, finished)
+                fresh = frame_fresh(frame, finished, max_age=result_age)
                 with self.lock:
                     self._detections += 1
                     self._stale_results += not fresh

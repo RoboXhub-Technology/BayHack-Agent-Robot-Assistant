@@ -37,6 +37,7 @@ class AutonomousGameTests(unittest.TestCase):
         self.advance(.125)
         stamp = self.now - age
         frame = Frame(self.image, self.depth if paired else None, round(stamp*1e6), stamp, None)
+        self.stream.preview.return_value = frame
         hit = hands == 1
         observation = Observation(palm=(31.5, 23.5) if hit else None, distance_px=0. if hit else None, valid=True)
         return Sample(frame, observation, hands, person_visible=person)
@@ -63,7 +64,7 @@ class AutonomousGameTests(unittest.TestCase):
         self.assertEqual(self.game.phase, "clear")
 
     def test_any_person_loss_at_send_revokes_dispatch_even_if_the_latest_frame_is_clear(self):
-        self.game.phase = "moving"
+        self.game.phase = "preparing"
         self.game.score = 1
         self.game.awaiting_send = True
         self.stream.read.return_value = ([self.sample(person=False), self.sample()], False)
@@ -72,7 +73,7 @@ class AutonomousGameTests(unittest.TestCase):
         self.assertTrue(self.game.awaiting_send)
 
     def test_body_can_leave_the_camera_view_in_transit_but_hands_abort(self):
-        self.game.phase = "moving"
+        self.game.phase = "preparing"
         self.game.score = 1
         self.game.awaiting_send = True
         self.stream.read.return_value = ([self.sample()], False)
@@ -86,6 +87,7 @@ class AutonomousGameTests(unittest.TestCase):
         sent = []
         candidate_clear_frames = []
         score_frames = 0
+        fold_attempts = 0
 
         def sense():
             nonlocal score_frames
@@ -101,9 +103,16 @@ class AutonomousGameTests(unittest.TestCase):
             return [self.sample(person=self.game.score > 0)], False
 
         def move(kind):
+            nonlocal fold_attempts
             self.assertGreaterEqual(len(candidate_clear_frames), 4)
             self.assertGreaterEqual(candidate_clear_frames[-1]-candidate_clear_frames[0], rehab.CLEAR_S)
             candidate_clear_frames.clear()
+            if kind == "fold":
+                fold_attempts += 1
+                if fold_attempts == 1:
+                    with patch.object(self.stream, "read", return_value=([], False)):
+                        self.advance(.32)
+                        self.game.check_motion_scene()
             self.game.check_motion_scene()
             sent.append((kind, self.game.score))
             # Drain a transit observation after the wrist view changes.
@@ -116,6 +125,7 @@ class AutonomousGameTests(unittest.TestCase):
         with self.assertRaisesRegex(StopRequested, "done"):
             self.game.play_autonomous(arm)
         self.assertEqual(sent, [("fold", 0), ("random", 0), ("random", 1)])
+        self.assertEqual(fold_attempts, 2)
         self.assertEqual(score_frames, 1)
 
     def test_autonomous_cli_stays_distinct_from_existing_modes(self):

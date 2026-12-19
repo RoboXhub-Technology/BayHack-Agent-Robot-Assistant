@@ -10,6 +10,10 @@ from .rs_home import can_sample, check_traffic
 from .sequence_arm import ActionPort
 
 
+class SceneNotReady(ValueError):
+    """The autonomous scene changed before a trajectory was submitted."""
+
+
 def _checked_motion(motion):
     require(isinstance(motion, Motion) and motion.name == "rehab" and not motion.gripper,
             "互动仅允许登记的六轴轨迹")
@@ -115,9 +119,10 @@ class RehabArm:
             self.poll()
             self._refresh_after_io()
             yield
-        except BaseException:
+        except BaseException as exc:
             # A caller catching the stop inside the with block cannot keep driving.
-            self.__exit__(*sys.exc_info())
+            if not (isinstance(exc, SceneNotReady) and self.motion is None and self.port.current is None):
+                self.__exit__(*sys.exc_info())
             raise
         finally:
             self.busy = False
