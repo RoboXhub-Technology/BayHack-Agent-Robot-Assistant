@@ -7,7 +7,7 @@ import time
 import uuid
 
 from .rs import (ENABLED_CODES, JOINTS, MOTORS, SETTLED_SPEED_RAD_S, TOLERANCE, State,
-                 check_gripper_feedback, pose, require)
+                 check_gripper_feedback, feedback_pose, pose, require)
 from .rs_limits import check_duration
 
 DRIVER = "reBotArmController"
@@ -382,10 +382,13 @@ class Driver:
         from unique_identifier_msgs.msg import UUID
         require(self.identity() == channel, "控制器 CAN 通道与工位配置不符")
         self.start_health(channel)
-        from dataclasses import replace
         initial = self.state()
         initial.check_start(motion, codes)
-        motion = replace(motion, start=initial.positions)
+        start = initial.positions if motion.gripper else feedback_pose(initial.positions)
+        if not motion.gripper and start != initial.positions:
+            from .rs_move_plan import _geometry
+            _geometry(start, motion.end, measured_start=initial.positions)
+        motion = replace(motion, start=start)
         kind, endpoint, goal = build_goal(motion)
         client = ActionClient(self.node, kind, endpoint)
         cancel = self.node.create_client(CancelGoal, endpoint + "/_action/cancel_goal")

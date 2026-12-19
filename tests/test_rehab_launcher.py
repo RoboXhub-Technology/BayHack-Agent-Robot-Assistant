@@ -35,7 +35,7 @@ class LauncherTests(unittest.TestCase):
 
     def launch(self, *args, **changes):
         env = os.environ.copy()
-        for key in ("BASE", "OVERLAY", "ROS_DOMAIN_ID", "ROS_LOCALHOST_ONLY"):
+        for key in ("BASE", "OVERLAY", "ROS_DOMAIN_ID", "ROS_LOCALHOST_ONLY", "BAYHACK_ROS_SETUP", "BAYHACK_ARM_SETUP"):
             env.pop(key, None)
         env.update(changes)
         result = subprocess.run([BASH, str(self.script), *args], cwd=self.cwd, env=env,
@@ -45,7 +45,7 @@ class LauncherTests(unittest.TestCase):
 
     def test_help_before_setup_and_exact_mode_forwarding(self):
         help_text = "\n".join(self.launch("--help"))
-        for option in ("/bayhack/voice_text", "--difficulty", "--hold-seconds", "--radius-percent"):
+        for option in ("/bayhack/voice_text", "--difficulty", "--hold-seconds", "--radius-percent", "--autonomous"):
             self.assertIn(option, help_text)
         self.python.parent.mkdir(parents=True)
         self.python.write_bytes(b'#!/usr/bin/env bash\necho "$BASE:$OVERLAY:$ROS_DOMAIN_ID:$ROS_LOCALHOST_ONLY"\n'
@@ -60,3 +60,11 @@ class LauncherTests(unittest.TestCase):
         args = ["--execute", "--plan", "my route.json", "--resume-at", "left"]
         self.assertEqual(self.launch(*args, ROS_DOMAIN_ID="8", ROS_LOCALHOST_ONLY="0"),
                          ["1:1:8:0", "-m", "bayhack.rehab", *args])
+        args = ["--autonomous", "--channel", "can2"]
+        self.assertEqual(self.launch(*args), ["1:1:42:1", "-m", "bayhack.rehab", *args])
+        root = self.script.parent.parent
+        (root/"robot base.bash").write_bytes(b"export BASE=2\n")
+        (root/"robot overlay.bash").write_bytes(b"export OVERLAY=3\n")
+        self.assertEqual(self.launch(*args, BAYHACK_ROS_SETUP="./robot base.bash",
+                                     BAYHACK_ARM_SETUP="./robot overlay.bash"),
+                         ["2:3:42:1", "-m", "bayhack.rehab", *args])

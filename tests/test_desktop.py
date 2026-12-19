@@ -1,12 +1,14 @@
 """Desktop settings, process ownership and cooperative worker cancellation."""
 import json
 from dataclasses import asdict
+import math
 from pathlib import Path
+import signal
 import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from bayhack import desktop
 from bayhack.rs import ENABLED_CODES, State
@@ -44,6 +46,50 @@ class DesktopServiceTests(unittest.TestCase):
         self.assertEqual(desktop.window_size(1080, 720), (960, 600))
         self.assertEqual(desktop.window_size(800, 600), (736, 480))
         self.assertEqual(desktop.angle_text(1.18682389135614), "1.1868")
+
+    def test_rehab_stop_signals_only_the_game_and_drains_its_messages(self):
+        stop, update, log = threading.Event(), Mock(), Mock()
+        game = MagicMock()
+        game.stdout = iter(["game running\n", "game cancelled\r\n"])
+        game.poll.return_value = None
+        game.wait.return_value = 130
+
+        def launch(*args, **kwargs):
+            stop.set()
+            manager = MagicMock()
+            manager.__enter__.return_value = game
+            return manager
+
+        with patch.object(desktop.sys, "platform", "linux"), patch.object(desktop.os, "access", return_value=True), \
+             patch.object(Path, "is_file", return_value=True), \
+             patch.object(desktop, "start_controller", return_value="controller connected") as connect, \
+             patch.object(desktop.subprocess, "Popen", side_effect=launch) as popen:
+            with self.assertRaises(desktop.MotionStopped):
+                desktop.start_rehab("can2", stop=stop, update=update, log=log)
+        connect.assert_called_once_with("can2", update=update, log=log)
+        self.assertEqual(popen.call_args.args[0][-3:], ["--autonomous", "--channel", "can2"])
+        self.assertTrue(popen.call_args.kwargs["start_new_session"])
+        game.send_signal.assert_called_once_with(signal.SIGINT)
+        game.terminate.assert_not_called()
+        self.assertEqual([call.args[0] for call in log.call_args_list],
+                         ["controller connected", "game running", "game cancelled"])
+
+    def test_rehab_missing_hand_environment_or_model_does_not_start_controller(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(desktop, "ROOT", Path(folder)), \
+             patch.object(desktop.sys, "platform", "linux"), patch.object(desktop.os, "access", return_value=False) as access, \
+             patch.object(desktop, "start_controller") as connect, patch.object(desktop.subprocess, "Popen") as launch:
+            with self.assertRaisesRegex(ValueError, "缺少手部环境"):
+                desktop.start_rehab("can2", stop=threading.Event(), update=Mock(), log=Mock())
+            access.return_value = True
+            with self.assertRaisesRegex(ValueError, "缺少手部模型"):
+                desktop.start_rehab("can2", stop=threading.Event(), update=Mock(), log=Mock())
+            models = Path(folder)/".runtime/hand-models"
+            models.mkdir(parents=True)
+            (models/"hand_landmarker.task").touch()
+            with self.assertRaisesRegex(ValueError, "--pose-only"):
+                desktop.start_rehab("can2", stop=threading.Event(), update=Mock(), log=Mock())
+        connect.assert_not_called()
+        launch.assert_not_called()
 
 
 class DesktopWindowTests(unittest.TestCase):
@@ -131,6 +177,29 @@ class DesktopWindowTests(unittest.TestCase):
         self.app.copy_pose()
         self.assertEqual(self.app.target[1].get(), "57.2958")
         self.assertEqual(self.app.target[2].get(), "68.7549")
+
+    def test_copy_pose_projects_tiny_negative_feedback_and_rounds_within_limits(self):
+        start = (2.8, -.002301, 3.14, 0., 0., 0., 0.)
+        self.app.last_state = State(start, (0.,)*7, ENABLED_CODES, True, True, "mit", "IDLE", ())
+        self.app.copy_pose()
+        values = [math.radians(float(v.get())) for v in self.app.target]
+        self.assertLessEqual(values[0], 2.8)
+        self.assertEqual(values[1], 0.)
+        self.assertLessEqual(values[2], 3.14)
+        self.assertEqual(self.app.last_state.positions, start)
+
+    def test_rehab_is_explicit_and_does_not_parse_manual_trajectory_fields(self):
+        self.app.feature.set("自主康复训练")
+        self.app.feature_changed()
+        self.app.seconds.set("invalid")
+        with patch.object(desktop, "start_rehab") as start:
+            self.app.run()
+            start.assert_not_called()
+            self.app.simulate.set(False)
+            self.app.run()
+            self.pump_until(lambda: not self.app.worker.is_alive())
+        self.assertEqual(start.call_args.args, (self.app.channel.get(),))
+        self.assertIs(start.call_args.kwargs["stop"], self.app.stop)
 
     def test_status_read_ignores_invalid_motion_fields_and_updates_zero_codes(self):
         self.app.seconds.set("invalid")

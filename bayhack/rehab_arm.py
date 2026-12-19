@@ -139,10 +139,14 @@ class RehabArm:
         require(final.settled(motion.end), "互动动作末次反馈尚未停稳或到位")
         return final
 
-    def _move(self, motion):
+    def _move(self, motion, *, verify_travel=True, refresh=None, before_send=None):
         d = self.driver
         guard.stationary(d, reference=motion.start, monitor=self._watch)
         self._prepare_start(motion)
+        checked_origin = None
+        if refresh is not None:
+            checked_origin = self._watch().positions
+            motion = refresh(checked_origin)
         d.check_sources()
         d.check_hold()
         self._check_start(self._watch(), motion)
@@ -155,13 +159,19 @@ class RehabArm:
             self.poll()
             state = self._watch()
             self._check_start(state, motion)
-            require(any(abs(q-b) > tol for q, b, tol in zip(state.positions[:6], motion.end, TOLERANCE)),
-                    "目标与实测起点过近，无法验证运动")
+            if verify_travel:
+                require(any(abs(q-b) > tol for q, b, tol in zip(state.positions[:6], motion.end, TOLERANCE)),
+                        "目标与实测起点过近，无法验证运动")
             self.before_action = d.status
             self.poll()
             d.check_health()
-            self._check_start(self._watch(), motion)
+            state = self._watch()
+            self._check_start(state, motion)
+            if checked_origin is not None:
+                require(state.positions == checked_origin, "发令前实测起点变化，需重新检查路径")
             self.poll()  # A stop may arrive during the bounded CAN drain.
+            if before_send is not None:
+                before_send()
             self.motion = motion
 
         self.port.send(motion, before_send=commit)

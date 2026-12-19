@@ -5,7 +5,7 @@ import sys
 import threading
 import time
 
-from .rs import ENABLED_CODES, Motion, State, operator_lock, require
+from .rs import ENABLED_CODES, Motion, State, feedback_pose, operator_lock, require
 from .rs_move_plan import plan_move
 
 
@@ -116,7 +116,7 @@ class MotionContext:
 
     def move_to(self, target):
         state = self.state()
-        motion, geometry = plan_move(state.positions, target, self.settings.seconds)
+        motion, geometry = plan_move(state.positions, target, self.settings.seconds, measured=True)
         check_stop(self.stop)
         self.log(f"六轴目标（度）：{[round(math.degrees(q), 2) for q in motion.end[:6]]}，"
                  f"{motion.seconds:g} 秒，运动学采样 {geometry['samples']} 点")
@@ -130,13 +130,14 @@ def round_trip(context):
     require(type(settings.amplitude_rad) in (float, int)
             and math.isfinite(settings.amplitude_rad) and settings.amplitude_rad > 0,
             "往返幅度须为正有限数值")
-    origin = context.state().positions
+    measured = context.state().positions
+    origin = feedback_pose(measured)
     target = list(origin[:6])
     from .rs import LIMITS
     delta = settings.amplitude_rad
     target[5] += delta if origin[5] + delta <= LIMITS[5][1] else -delta
     # Validate both directions before the first command.
-    outward, _ = plan_move(origin, target, settings.seconds)
+    outward, _ = plan_move(measured, target, settings.seconds, measured=True)
     plan_move(outward.end, origin[:6], settings.seconds)
     for cycle in range(settings.cycles):
         context.log(f"往返 {cycle+1}/{settings.cycles}")

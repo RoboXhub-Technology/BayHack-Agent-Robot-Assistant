@@ -48,18 +48,40 @@ deps() {
         libssl-dev python3 python3-numpy python3-opencv v4l-utils
 }
 
+install_hand_model() {
+    local model="$1" model_url="$2" model_sha="$3"
+    mkdir -p "${model%/*}"
+    if [[ ! -e "$model" ]]; then
+        curl -fL --retry 2 "$model_url" -o "$model.part"
+        printf '%s  %s\n' "$model_sha" "$model.part" | sha256sum --check
+        mv -- "$model.part" "$model"
+    else
+        printf '%s  %s\n' "$model_sha" "$model" | sha256sum --check ||
+            fail "现有模型校验失败。请将 $model 移出后重试。"
+    fi
+}
+
+install_rehab_pose_model() {
+    install_hand_model "$runtime/hand-models/pose_landmarker_lite.task" \
+        https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task \
+        59929e1d1ee95287735ddd833b19cf4ac46d29bc7afddbbf6753c459690d574a
+}
+
 hand_setup() {
     local venv="$runtime/hand-venv"
     local python="$venv/bin/python"
-    local model="$runtime/hand-models/hand_landmarker.task"
-    local model_url=https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task
-    local model_sha=fbc2a30080c3c557093b5ddfc334698132eb341044ccee322ccf8bcf3607cde1
     local setup_lock
 
+    [[ -z "${1:-}" || "$1" == --pose-only ]] || fail "请用 hand-setup 或 hand-setup --pose-only。"
     command -v curl >/dev/null || fail "请先安装 curl。"
     mkdir -p "$runtime"
     exec {setup_lock}>"$runtime/hand-setup.lock"
     flock -n "$setup_lock" || fail "手部环境正在安装，请等当前安装结束后再试。"
+    if [[ "${1:-}" == --pose-only ]]; then
+        install_rehab_pose_model
+        echo "人体姿态模型已准备好。"
+        return
+    fi
     if [[ ! -r "$venv/bin/activate" || ! -x "$python" ]]; then
         /usr/bin/python3 -m venv --system-site-packages "$venv" ||
             fail "创建虚拟环境失败。若缺少 ensurepip，请安装 python3-venv 后重试。"
@@ -70,15 +92,10 @@ hand_setup() {
     "$python" -m pip install --only-binary=:all: --no-deps "mediapipe==1.4.0"
     "$python" -c 'import cv2, pyorbbecsdk; from mediapipe.tasks.python import vision; print("OpenCV", cv2.__version__, "and MediaPipe ready")'
 
-    mkdir -p "${model%/*}"
-    if [[ ! -e "$model" ]]; then
-        curl -fL --retry 2 "$model_url" -o "$model.part"
-        printf '%s  %s\n' "$model_sha" "$model.part" | sha256sum --check
-        mv -- "$model.part" "$model"
-    else
-        printf '%s  %s\n' "$model_sha" "$model" | sha256sum --check ||
-            fail "现有模型校验失败。请将 $model 移出后重试。"
-    fi
+    install_hand_model "$runtime/hand-models/hand_landmarker.task" \
+        https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task \
+        fbc2a30080c3c557093b5ddfc334698132eb341044ccee322ccf8bcf3607cde1
+    install_rehab_pose_model
     echo "手部环境已准备好。在当前终端运行 source .runtime/hand-venv/bin/activate"
 }
 
@@ -107,14 +124,14 @@ case "$action" in
         build_server
         python3 -m bayhack.weights pull "$profile"
         ;;
-    hand-setup) hand_setup ;;
+    hand-setup) hand_setup "${2:-}" ;;
     build) platform_check; build_server ;;
     list) python3 -m bayhack.weights list ;;
     pull|verify) python3 -m bayhack.weights "$action" "$profile" ;;
     serve) exec python3 -m bayhack.weights serve "$profile" --server "$build/bin/llama-server" ;;
     help|-h|--help)
         echo "bash scripts/jetson.sh {doctor|setup|build|list|pull|verify|serve} [8b-q4]"
-        echo "bash scripts/jetson.sh hand-setup"
+        echo "bash scripts/jetson.sh hand-setup [--pose-only]"
         ;;
     *) fail "命令无效。用 bash scripts/jetson.sh help 查看。" ;;
 esac

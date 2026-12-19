@@ -1,0 +1,90 @@
+"""Fold, move and hold through Seeed's cancellable six-joint Action."""
+import math
+import random
+
+from . import rs_guard as guard
+from .rehab_arm import RehabArm
+from .rs import LIMITS, TOLERANCE, feedback_pose, require
+from .rs_move_plan import plan_move
+from .sequence_arm import ActionPort, ZERO_TOLERANCE
+
+
+FOLDED = (0.,) * 6  # Seeed RS MoveIt SRDF named state "home".
+FOLDED_START_RAD = math.radians(8)
+FOLD_SECONDS = 3.
+MOVE_SECONDS = 4.
+# Compact training envelope in degrees, intersected with the official limits.
+# Independently sampling the entire URDF joint box can swing past the workcell.
+TRAINING_DEGREES = ((-25, 25), (12, 32), (18, 45), (-25, 25), (-20, 20), (-35, 35))
+TRAINING_RANGES = tuple((max(low, math.radians(a)), min(high, math.radians(b)))
+                        for (a, b), (low, high) in zip(TRAINING_DEGREES, LIMITS))
+MAX_CANDIDATES = 32
+
+
+def folded_motion(positions):
+    feedback_pose(positions)
+    require(all(abs(angle) <= FOLDED_START_RAD for angle in positions[:6]),
+            "启动姿态离官方折叠位过远；请按工位流程从折叠位启动（六轴各 ±8° 内）")
+    require(abs(positions[6]) <= TOLERANCE[6], "启动时夹爪须已空载闭合，接近官方 0 rad")
+    return plan_move(positions, FOLDED, FOLD_SECONDS, measured=True, allow_stationary=True)
+
+
+def random_motion(positions, rng, poll):
+    """Reject unsuitable candidates before opening a new Action goal."""
+    feedback_pose(positions)
+    last_error = None
+    for _ in range(MAX_CANDIDATES):
+        poll()
+        target = tuple(rng.uniform(low, high) for low, high in TRAINING_RANGES)
+        try:
+            return plan_move(positions, target, MOVE_SECONDS, measured=True)
+        except ValueError as exc:
+            last_error = exc
+    raise ValueError(f"本轮未找到通过运动学检查的姿态，保持当前位置。{last_error}") from last_error
+
+
+class AutonomousArm(RehabArm):
+    """Keep the verified pose while the game waits for a new round."""
+
+    def __init__(self, driver, channel, poll, check_scene):
+        super().__init__(driver, channel, poll)
+        self.check_scene = check_scene
+        self.rng = random.SystemRandom()
+        self.fold_verified = False
+
+    def _open_port(self):
+        self.driver.check_actions(trajectory_only=True)
+        return ActionPort(self.driver, trajectory_only=True)
+
+    def _arrival(self, motion):
+        final = super()._arrival(motion)
+        if motion.end[:6] != FOLDED:
+            return final
+        if any(abs(q) >= ZERO_TOLERANCE for q in final.positions[:6]):
+            self.driver.wait(lambda: all(abs(q) < ZERO_TOLERANCE for q in self.driver.state().positions[:6]),
+                             1.5, "六轴未停在官方折叠零位容差内", self._watch)
+        return guard.stationary(self.driver, reference=motion.end, at_zero=True, monitor=self._watch)
+
+    def fold(self):
+        with self._operation():
+            require(not self.fold_verified and not self.has_moved, "折叠轨迹只在训练开始时执行一次")
+            motion, _ = folded_motion(self._watch().positions)
+            print("正在前往 Seeed 折叠零位，六轴目标 rad [0, 0, 0, 0, 0, 0]。", flush=True)
+            final = self._move(motion, verify_travel=False, refresh=lambda positions: folded_motion(positions)[0],
+                               before_send=self.check_scene)
+            self.fold_verified = True
+            return final
+
+    def move_random(self):
+        with self._operation():
+            require(self.fold_verified, "须先核验官方折叠零位")
+            motion, _ = random_motion(self._watch().positions, self.rng, self.poll)
+
+            def refresh(positions):
+                checked, geometry = plan_move(positions, motion.end[:6], motion.seconds, measured=True)
+                angles = [round(math.degrees(angle), 2) for angle in checked.end[:6]]
+                print(f"随机目标 J1–J6（度）{angles}，检查 {geometry['samples']} 个轨迹姿态，"
+                      f"最低连杆原点 {geometry['min_height_mm']:.1f} mm。", flush=True)
+                return checked
+
+            return self._move(motion, refresh=refresh, before_send=self.check_scene)

@@ -7,22 +7,30 @@ import math
 
 import numpy as np
 
-from .calibration_plan import frames
+from .calibration_plan import _link_frames, frames
 from .rehab_plan import _check_segment, _positions
-from .rs import Motion, require
+from .rs import Motion, feedback_pose, require
+from .rs_limits import check_duration
 
 
 _STEP_RAD = .01
 _ORIGINS = ("base_link", *(f"link{i}" for i in range(1, 7)), "gripper_end")
 
 
-def _geometry(start, end):
+def _geometry(start, end, *, measured_start=None):
     peak = max(abs(a - b) for a, b in zip(start[:6], end[:6]))
     samples = math.ceil(peak / _STEP_RAD) + 1
     path = np.linspace(start[:6], end[:6], samples)
     # frames validates a virtual gripper opening, but its six-axis transform
     # is independent of that opening. Only the FK input gets a placeholder.
-    chain = np.asarray([frames((*q, 0.)) for q in path])
+    chain = [frames((*q, 0.)) for q in path]
+    if measured_start is not None and tuple(measured_start[:6]) != tuple(start[:6]):
+        # Also check the physical encoder pose before the small correction to
+        # the legal first waypoint. The correction is shorter than one FK step.
+        require(feedback_pose(measured_start) == tuple(start), "实测零位与轨迹起点不匹配")
+        chain.insert(0, _link_frames(measured_start[:6]))
+        samples += 1
+    chain = np.asarray(chain)
     require(chain.shape == (samples, len(_ORIGINS), 4, 4) and np.isfinite(chain).all(),
             "正运动学返回的连杆位姿不完整或数值非法")
     rotations = chain[:, :, :3, :3]
@@ -50,11 +58,15 @@ def _geometry(start, end):
     }
 
 
-def plan_move(positions, target_rad, seconds) -> tuple[Motion, dict]:
+def plan_move(positions, target_rad, seconds, *, measured=False, allow_stationary=False) -> tuple[Motion, dict]:
     """Validate a measured seven-motor start and an explicit six-joint target."""
-    start = _positions(positions)
+    start = _positions(feedback_pose(positions) if measured else positions)
     require(isinstance(target_rad, (list, tuple)) and len(target_rad) == 6,
             "目标须按 joint1 到 joint6 输入六个 rad 值，不含夹爪")
     end = _positions((*target_rad, start[6]))
-    _check_segment(start, end, seconds)
-    return Motion("rehab", start, end, seconds), _geometry(start, end)
+    if allow_stationary:
+        check_duration(start, end, seconds)
+    else:
+        _check_segment(start, end, seconds)
+    geometry = _geometry(start, end, measured_start=positions) if measured else _geometry(start, end)
+    return Motion("rehab", start, end, seconds), geometry

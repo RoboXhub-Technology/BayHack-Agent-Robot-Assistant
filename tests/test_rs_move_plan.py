@@ -68,6 +68,17 @@ class MovePlanTests(unittest.TestCase):
                 with self.subTest(i=i, value=value), self.assertRaisesRegex(ValueError, f"joint{i+1}"):
                     plan_move(START, target, 4)
 
+    def test_measured_near_zero_feedback_adds_a_physical_sample_but_keeps_commands_legal(self):
+        reported = (0., -.002301, -.001, 0., 0., 0., START[-1])
+        motion, report = plan_move(reported, WRIST, 4, measured=True)
+        self.assertEqual(motion.start, START)
+        self.assertEqual(report["samples"], 14)
+        self.assertNotEqual(report["start_xyz_mm"], plan_move(START, WRIST, 4)[1]["start_xyz_mm"])
+        with self.assertRaisesRegex(ValueError, "joint2"):
+            plan_move((0., -.006, *reported[2:]), WRIST, 4, measured=True)
+        with self.assertRaisesRegex(ValueError, "joint2"):
+            plan_move(reported, (0., -.002301, *WRIST[2:]), 4, measured=True)
+
     def test_segment_limits_apply_before_geometry(self):
         with patch("bayhack.rs_move_plan.frames") as sampled:
             for delta, seconds in ((0, 4), (.025, 4), (.8, 1), (.3, 1), (.12, 0),

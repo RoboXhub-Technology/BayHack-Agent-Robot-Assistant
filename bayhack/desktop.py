@@ -3,18 +3,24 @@ import argparse
 from dataclasses import asdict
 import json
 import math
+import os
 from pathlib import Path
 import queue
 import re
+import signal
+import subprocess
 import sys
 import threading
 
-from .motion_runtime import FEATURES, MotionStopped, RunSettings, run_feature
-from .rs import State, require
+from .motion_runtime import FEATURES, MotionStopped, RunSettings, check_stop, run_feature
+from .rs import LIMITS, State, feedback_pose, require
 from .rs_connection import connect_or_start
 
 
 CONFIG = Path.home() / ".config/bayhack/desktop.json"
+ROOT = Path(__file__).resolve().parents[1]
+TASKS = {feature.title: feature.key for feature in FEATURES}
+TASKS["自主康复训练"] = "rehab"
 
 
 def desktop_entry(binary):
@@ -48,6 +54,41 @@ def start_controller(channel, *, update=lambda state: None, log=lambda message: 
     if result.get("logfile"):
         detail += f"。PID {result['pid']}，日志：{result['logfile']}"
     return detail
+
+
+def start_rehab(channel, *, stop, update, log):
+    """Run the camera UI in its hand environment and let it cancel its own Action."""
+    require(sys.platform == "linux", "自主康复训练需要 Jetson/Linux")
+    require(re.fullmatch(r"can[0-9]+", channel), "CAN 通道格式应为 can2 等")
+    require(os.access(ROOT/".runtime/hand-venv/bin/python", os.X_OK),
+            "缺少手部环境。请先运行 bash scripts/jetson.sh hand-setup")
+    models = ROOT/".runtime/hand-models"
+    require((models/"hand_landmarker.task").is_file(),
+            "缺少手部模型。请先运行 bash scripts/jetson.sh hand-setup")
+    require((models/"pose_landmarker_lite.task").is_file(),
+            "缺少人体姿态模型。请先运行 bash scripts/jetson.sh hand-setup --pose-only")
+    check_stop(stop)
+    log(start_controller(channel, update=update, log=log))
+    check_stop(stop)
+    with subprocess.Popen(["bash", str(ROOT/"scripts/rehab.sh"), "--autonomous", "--channel", channel],
+                          cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, encoding="utf-8", errors="replace",
+                          start_new_session=True) as game:
+        def copy_output():
+            for line in game.stdout:
+                log(line.rstrip("\r\n"))
+
+        reader = threading.Thread(target=copy_output, name="rehab-log")
+        reader.start()
+        while game.poll() is None:
+            if stop.wait(.1):
+                game.send_signal(signal.SIGINT)
+                break
+        result = game.wait()
+        reader.join()
+    if result in (130, -signal.SIGINT) or (result == 0 and stop.is_set()):
+        raise MotionStopped("自主康复训练已退出")
+    require(result == 0, f"自主康复训练退出，状态 {result}。请查看上方日志")
 
 
 def window_size(screen_width, screen_height):
@@ -129,7 +170,7 @@ class Desktop:
         task.columnconfigure(0, weight=1)
         task.rowconfigure(1, weight=1)
         panes.add(task, weight=1)
-        self.selector = ttk.Combobox(task, textvariable=self.feature, values=[f.title for f in FEATURES], state="readonly")
+        self.selector = ttk.Combobox(task, textvariable=self.feature, values=list(TASKS), state="readonly")
         self.selector.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 5))
         self.selector.bind("<<ComboboxSelected>>", self.feature_changed)
         canvas = self.canvas = tk.Canvas(task, width=1, height=1, highlightthickness=0)
@@ -162,6 +203,9 @@ class Desktop:
         self.copy_button.grid(row=2, column=0, sticky="w", pady=(4, 0))
         self.feedback_label = ttk.Label(self.form, textvariable=self.feedback, wraplength=600)
         self.feedback_label.grid(row=3, column=0, sticky="ew", pady=(5, 0))
+        self.rehab_hint = ttk.Label(self.form, text="打开康复小游戏。折叠归零后随机换姿，得分并撤手后继续。",
+                                    wraplength=600)
+        self.rehab_hint.grid(row=4, column=0, sticky="ew", pady=(5, 0))
         logs = ttk.LabelFrame(panes, text="运行日志", padding=4)
         logs.columnconfigure(0, weight=1)
         logs.rowconfigure(0, weight=1)
@@ -186,21 +230,26 @@ class Desktop:
             label.configure(wraplength=max(200, event.width-22))
 
     def feature_changed(self, *_):
-        move = self.feature.get() == next(f.title for f in FEATURES if f.key == "move")
-        if move:
+        task = TASKS.get(self.feature.get())
+        if task == "move":
             self.target_panel.grid()
             self.copy_button.grid()
         else:
             self.target_panel.grid_remove()
             self.copy_button.grid_remove()
+        if task == "rehab":
+            self.rehab_hint.grid()
+        else:
+            self.rehab_hint.grid_remove()
         self.resize_form()
         self.canvas.yview_moveto(0)
 
     def resize_form(self, event=None):
         width = max(1, event.width if event is not None else self.canvas.winfo_width())
         self.canvas.itemconfigure(self.form_window, width=width)
-        self.feedback_label.configure(wraplength=max(100, width-12))
-        feature = next(f.key for f in FEATURES if f.title == self.feature.get())
+        for label in (self.feedback_label, self.rehab_hint):
+            label.configure(wraplength=max(100, width-12))
+        feature = TASKS.get(self.feature.get())
         visible = self.option_frames if feature == "round-trip" else self.option_frames[:1] if feature == "move" else []
         for group in self.option_frames:
             group.grid_remove()
@@ -227,8 +276,19 @@ class Desktop:
         if self.last_state is None:
             self.log("请先读取机械臂状态。")
             return
-        for variable, value in zip(self.target, self.last_state.positions[:6]):
-            variable.set(angle_text(math.degrees(value)))
+        try:
+            target = feedback_pose(self.last_state.positions)[:6]
+        except ValueError as exc:
+            self.log(f"实测姿态无法填入目标：{exc}")
+            return
+        for variable, value, (low, high) in zip(self.target, target, LIMITS):
+            # Round towards the interior when a four-decimal display would
+            # produce a command just outside an official radian limit.
+            lower = math.ceil(math.degrees(low)*10_000)/10_000
+            upper = math.floor(math.degrees(high)*10_000)/10_000
+            variable.set(angle_text(min(upper, max(lower, math.degrees(value)))))
+        if target != self.last_state.positions[:6]:
+            self.log("J2/J3 零位附近的微小负反馈已按 0° 填入目标。")
 
     def log(self, message):
         self.events.put(("log", str(message)))
@@ -236,7 +296,7 @@ class Desktop:
     def settings(self, feature=None):
         channel = self.channel.get().strip()
         require(re.fullmatch(r"can[0-9]+", channel), "CAN 通道格式应为 can2 等")
-        if feature == "status":
+        if feature in ("status", "rehab"):
             return RunSettings(channel=channel)
         return RunSettings(channel=channel, seconds=float(self.seconds.get()),
                            cycles=int(self.cycles.get()) if feature in (None, "round-trip") else 1,
@@ -273,15 +333,25 @@ class Desktop:
 
     def run(self, key=None):
         try:
-            feature = next(f for f in FEATURES if f.key == key) if key else next(f for f in FEATURES if f.title == self.feature.get())
-            settings = self.settings(feature.key)
+            feature = key if key is not None else TASKS.get(self.feature.get())
+            require(feature in TASKS.values(), "请选择任务")
+            settings = self.settings(feature)
             simulate = self.simulate.get()
-        except (ValueError, StopIteration) as exc:
+        except ValueError as exc:
             self.log(f"参数错误：{exc}")
             return
+        def update(state):
+            self.events.put(("state", state))
+
+        if feature == "rehab":
+            if simulate:
+                self.log("自主康复训练需要真机及腕部相机。仅用相机计分可运行 bash scripts/rehab.sh。")
+                return
+            self.submit(lambda: start_rehab(settings.channel, stop=self.stop, update=update, log=self.log))
+            return
         self.log("模拟模式，无硬件指令" if simulate else f"真机模式，CAN {settings.channel}")
-        self.submit(lambda: run_feature(feature.key, settings, simulate=simulate, stop=self.stop,
-                                       log=self.log, update=lambda s: self.events.put(("state", s))))
+        self.submit(lambda: run_feature(feature, settings, simulate=simulate, stop=self.stop,
+                                       log=self.log, update=update))
 
     def read_status(self):
         self.run("status")

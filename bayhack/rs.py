@@ -18,6 +18,9 @@ SITE = Path.home() / ".config" / "bayhack" / "b601-rs.json"
 EXAMPLE = Path(__file__).resolve().parents[1] / "skills/rebot-b601-rs/references/example.json"
 TOLERANCE = (0.025,) * 6 + (0.08,)
 SETTLED_SPEED_RAD_S = 0.05
+# Only encoder feedback near the zero lower stop of J2/J3 may be projected.
+# Commands still use the published limits, including an exact zero minimum.
+ZERO_FEEDBACK_RAD = .005
 # MotorBridge maps RobStride mode_state 2 to ENABLED.
 ENABLED_CODES = (2,) * len(MOTORS)
 AVAILABLE = STEPS + ("inspect_pose", "retreat")
@@ -48,6 +51,17 @@ def pose(values, *, gripper_feedback_only=False):
     if violations:
         raise PositionLimitError(violations)
     return tuple(float(x) for x in values)
+
+
+def feedback_pose(values):
+    """Get a legal six-axis command origin without changing the state report."""
+    projected = list(values)
+    if len(projected) == 7:
+        for i in (1, 2):
+            angle = projected[i]
+            if type(angle) in (float, int) and -ZERO_FEEDBACK_RAD <= angle < 0:
+                projected[i] = 0.
+    return pose(projected, gripper_feedback_only=True)
 
 
 def check_gripper_feedback(position, limits=LIMITS[-1]):
@@ -127,7 +141,7 @@ class State:
         require(len(self.velocities) == 7 and all(math.isfinite(v) for v in self.velocities),
                 "速度反馈异常")
         # A six-axis trajectory uses the gripper only as observed feedback.
-        pose(list(self.positions), gripper_feedback_only=True)
+        feedback_pose(self.positions)
 
     def check(self, codes, *, moving=False, expected_state="IDLE"):
         self.check_controller(moving=moving, expected_state=expected_state)

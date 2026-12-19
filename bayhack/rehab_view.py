@@ -109,6 +109,12 @@ _PROMPTS = {
               "正在检查电机和位置，请保持运动区净空。", "Keep clear during the motor and position checks."),
     "clear": ("请将手撤出画面和运动区", "Move your hands away",
               "请保持运动区净空，等待检查完成。", "Keep the work area clear and wait for the check."),
+    "auto_clear": ("请收手，准备自动换姿", "Retract your hands for automatic movement",
+                   "保持在运动区外。得分后请留在镜头内。", "Stay outside the work area and remain in view after scoring."),
+    "auto_person": ("请留在镜头内并收起双手", "Stay in view and retract your hands",
+                    "等待检测到用户，保持在机械臂运动区外。", "Keep outside the work area while tracking resumes."),
+    "auto_ready": ("正在核对换姿路径", "Checking the next path",
+                   "请保持双手撤离和运动区净空。", "Keep hands away and the work area clear."),
     "ready": ("请确认运动区已净空", "All hands clear?",
               "现场确认所有人已撤离后，点击 NEXT 换姿。", "Click NEXT only when everyone is outside the work area."),
     "moving": ("机械臂正在换姿，请勿靠近", "Arm moving. Keep clear",
@@ -160,7 +166,7 @@ def _draw(sample, live, phase, score, progress, target, scoring=Scoring()):
         _alignment_panel(canvas, scoring)
         return canvas
     title, title_en, detail, detail_en = _PROMPTS[phase]
-    caution = phase in ("moving", "check", "clear", "depth", "waiting")
+    caution = phase in ("moving", "check", "clear", "auto_clear", "auto_person", "auto_ready", "depth", "waiting")
     available = 750 if phase == "ready" else 980
     caption(canvas, title, title_en, 20, 485, 28, _GOLD if caution else _WHITE, _BG, available)
     caption(canvas, detail, detail_en, 20, 524, 20, _MUTED, _BG, available)
@@ -168,7 +174,7 @@ def _draw(sample, live, phase, score, progress, target, scoring=Scoring()):
         _block(canvas, _NEXT, _MINT, 12)
         _label(canvas, "NEXT", 847, 532, .85, _BG, 2)
         cv2.arrowedLine(canvas, (936, 522), (962, 522), _BG, 3, _AA, tipLength=.35)
-    if phase == "clear":
+    if phase in ("clear", "auto_clear"):
         cv2.line(canvas, (22, 561), (1002, 561), _LINE, 6, _AA)
         fill = round(980 * min(1., max(0., progress)))
         if fill:

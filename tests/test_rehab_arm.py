@@ -13,7 +13,7 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
-from bayhack import rehab, rehab_arm, rs, rs_guard, rs_move, rs_ros, sequence_arm
+from bayhack import rehab, rehab_arm, rehab_autonomous, rs, rs_guard, rs_move, rs_ros, sequence_arm
 from bayhack.can_diag import Adapter, Link
 from bayhack.rehab_plan import Edge, Plan
 from bayhack.rehab_sensor import Sample
@@ -89,6 +89,7 @@ class ArmTests(unittest.TestCase):
             self.assertTrue(self.d.health.check_hold.called)
             self.t0 = self.ms
             self.q0 = self.state.positions
+            self.goal = goal
             point = goal.trajectory.points[-1]
             self.q1 = (*point.positions, self.q0[-1])
             self.sent.append(goal_uuid)
@@ -127,6 +128,35 @@ class ArmTests(unittest.TestCase):
         self.health.close.assert_called_once()
         self.cancel.assert_not_called()
         self.assertFalse(rs_guard.LATCH.exists())
+
+    def test_autonomous_fold_sends_only_legal_waypoints_from_reported_negative_j2(self):
+        measured = (0., -.002301, 0., 0., 0., 0., -.001)
+        self.state = replace(HELD, positions=measured)
+        scene = Mock(side_effect=lambda: self.assertEqual(len(self.sent), scene.call_count - 1))
+        with rehab_autonomous.AutonomousArm(self.d, "can2", self.poll, scene) as arm, redirect_stdout(StringIO()):
+            self.assertEqual(arm.hold().positions, measured)
+            self.assertEqual(arm.fold().positions, (0.,)*6 + (-.001,))
+            points = self.goal.trajectory.points
+            self.assertEqual(self.goal.trajectory.joint_names, list(rs.JOINTS))
+            self.assertEqual(points[0].positions, [0.]*6)
+            self.assertEqual(points[-1].positions, [0.]*6)
+            self.assertEqual(arm.move_random().positions, self.q1)
+            self.assertEqual(arm.hold().positions, self.q1)
+        self.assertEqual(len(self.sent), 2)
+        self.assertEqual(scene.call_count, 2)
+        self.assertEqual(self.q1[6], measured[6])
+        for angle, (low, high) in zip(self.q1, rehab_autonomous.TRAINING_RANGES):
+            self.assertLessEqual(low, angle)
+            self.assertLessEqual(angle, high)
+
+    def test_autonomous_rechecks_scene_at_dispatch_and_sends_nothing_if_it_changed(self):
+        self.state = replace(HELD, positions=(0.,)*7)
+        scene = Mock(side_effect=ValueError("hand returned"))
+        with self.assertRaisesRegex(ValueError, "hand returned"), redirect_stdout(StringIO()), \
+                rehab_autonomous.AutonomousArm(self.d, "can2", self.poll, scene) as arm:
+            arm.fold()
+        scene.assert_called_once()
+        self.assertFalse(self.sent)
 
     def single(self, *, adapter=None):
         return rs_move._SingleMoveArm(self.d, "can2", MOVE, adapter or self.bus()[0])

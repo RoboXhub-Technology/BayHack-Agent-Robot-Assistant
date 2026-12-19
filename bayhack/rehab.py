@@ -1,16 +1,17 @@
-"""Gemini 336L 腕载相机康复游戏。默认只运行相机，真机每段须人工确认。"""
+"""Gemini 336L 腕载相机康复游戏，支持相机计分、登记路线和自主换姿。"""
 import argparse
 from contextlib import ExitStack
 import json
 from pathlib import Path
 import random
+import re
 import sys
 import time
 
 from .rehab_arm import RehabArm
 from .rehab_level import LevelSession
 from .rehab_plan import load_plan
-from .rehab_sensor import Sample, gemini
+from .rehab_sensor import POSE_MODEL, Sample, gemini
 from .rehab_stop import StopRequested, listen
 from .rehab_view import GameView
 from .rehab_vision import Observation, PRESETS, Scoring
@@ -26,20 +27,22 @@ DISPLAY_GRACE_S = .45
 
 
 class Game:
-    """A hit changes the score once. Only a separate, fresh click can start a move."""
+    """A hit changes the score once. Each live mode has its own dispatch condition."""
     def __init__(self, stream, view, signal, plan=None, *, link=None, initial=None,
-                 display_fps=20, scoring=PRESETS["easy"]):
+                 display_fps=20, scoring=PRESETS["easy"], autonomous_channel=None):
         self.stream, self.view, self.signal = stream, view, signal
         self.scoring = scoring
         self.changed_at = None
         self.plan = plan
+        self.autonomous_channel = autonomous_channel
+        self.awaiting_send = False
         self.name = (initial or plan.start) if plan else ""
         self.level = LevelSession(link, plan.start if plan else None) if link else None
         self.rng = random.SystemRandom()
         self.target = ""
         self.pending = None
         self.score = 0
-        self.phase = self.level.phase if self.level else ("check" if plan else "align")
+        self.phase = self.level.phase if self.level else ("check" if self.live else "align")
         self.sample = self.last_pair = None
         self.shown = self.presented = None
         self.last_us = -1
@@ -50,6 +53,10 @@ class Game:
         self.opened = time.monotonic()
         self._reset()
 
+    @property
+    def live(self):
+        return self.plan is not None or self.autonomous_channel is not None
+
     def _reset(self):
         self.since = None
         self.count = 0
@@ -58,7 +65,7 @@ class Game:
         self.paused = False
         self.progress = 0.
         self.confirmed = False
-        if self.phase == "ready":
+        if self.phase in ("ready", "auto_ready"):
             self.phase = "clear"
 
     def _clearance(self, stamp):
@@ -73,7 +80,7 @@ class Game:
         # round. Never extend a live arm's clearance or motion watchdog.
         if self.phase == "align":
             previous = self.last_hit
-        elif self.phase == "clear" and not self.plan:
+        elif self.phase == "clear" and not self.live:
             previous = self.last_received
         else:
             return False
@@ -133,8 +140,10 @@ class Game:
             self._invalid()
         self.last_received, self.last_us = frame.received_at, frame.device_us
         self.sample = sample
-        if self.plan and sample.paired:
+        if self.live and sample.paired:
             self.last_pair = sample
+        if self.awaiting_send:
+            require(self._autonomous_clear_sample(sample, now), "发令前手部、人体或同步彩深条件发生变化")
         if self.phase == "moving" or (self.arrived is not None and frame.received_at <= self.arrived):
             # A frame acquired in transit may finish inference after the Action.
             require(sample.hands == 0, "换姿期间画面出现手部")
@@ -153,17 +162,37 @@ class Game:
                     self.phase = "clear"
                     self._reset()
                 print(f"命中 {self.score} 次，距画面中心 {obs.distance_px:.1f} 像素。请将手撤出画面和运动区。", flush=True)
-        elif self.phase in ("clear", "ready"):
+        elif self.phase in ("clear", "ready", "auto_ready"):
             # RGB alone can earn a point, but cannot establish a clear work area.
-            if sample.hands != 0 or (self.plan and not sample.paired):
+            if self.autonomous_channel is not None:
+                clear = self._autonomous_clear_sample(sample, now)
+            else:
+                clear = sample.hands == 0 and (not self.live or sample.paired)
+            if not clear:
                 self._reset()
             elif self._clearance(frame.received_at):
-                if not self.plan:
+                if self.autonomous_channel is not None:
+                    self.phase = "auto_ready"
+                elif not self.live:
                     self.phase = "align"
                     self._reset()
                 elif self.pending and self.phase != "ready":
                     self.phase = "ready"
                     print("现场确认手已撤离、整段路径净空后，点击 NEXT 执行这一段。", flush=True)
+
+    def _autonomous_clear_sample(self, sample, now):
+        return (sample is not None and sample.observation.valid and sample.fresh(now)
+                and sample.hands == 0 and sample.paired
+                and (self.score == 0 or sample.person_visible is True))
+
+    def check_motion_scene(self):
+        """Recheck the newest observation after planning, immediately before sending."""
+        require(self.autonomous_channel is not None and self.awaiting_send and self.phase == "moving",
+                "自主换姿尚未满足发令条件")
+        self.poll()
+        require(self._autonomous_clear_sample(self.sample, time.monotonic()),
+                "发令前需要新鲜同步彩深、无手部；得分后用户须留在镜头内")
+        self.awaiting_send = False
 
     def _color_frame(self):
         # During model startup or inference stalls, raw preview is display only.
@@ -184,9 +213,11 @@ class Game:
             # A delayed detection can finish behind the displayed startup
             # preview. Hold that image until inference catches up.
             return False
-        elif self.plan and phase == "clear" and not self.sample.paired:
+        elif self.live and phase == "clear" and not self.sample.paired:
             if not self.last_pair or now-self.last_pair.frame.received_at >= DISPLAY_GRACE_S:
                 phase = "depth"
+        elif self.autonomous_channel is not None and phase == "clear":
+            phase = "auto_person" if self.score and not self.sample.person_visible else "auto_clear"
         changed = not self.shown or self.shown[1] != phase or self.shown[-1] != self.scoring
         if not changed and now < self.next_paint:
             return False
@@ -233,7 +264,7 @@ class Game:
         # A raw preview never refreshes the live arm's inference watchdog.
         timeout = self.opened + 20 if self.sample is None else self.last_received + 2.
         if now >= timeout:
-            preview = None if self.plan else self.stream.preview()
+            preview = None if self.live else self.stream.preview()
             require(isinstance(preview, Frame),
                     "等待 Gemini 336L 手部检测超时" if self.sample is None
                     else "腕部相机连续两秒无新鲜检测结果")
@@ -291,12 +322,51 @@ class Game:
                     print(f"回程已复检到达 {self.name}。", flush=True)
             time.sleep(.002)
 
+    def _auto_move(self, arm, target, move):
+        self.target = target
+        self.phase = "clear"
+        self._reset()
+        while True:
+            arm.hold()
+            if self.phase == "auto_ready":
+                self.poll()
+                if self.phase == "auto_ready" and self._autonomous_clear_sample(self.sample, time.monotonic()):
+                    break
+            time.sleep(.002)
+
+        self.phase = "moving"
+        self._reset()
+        self.awaiting_send = True
+        try:
+            move()
+            require(not self.awaiting_send, "未验证自主换姿发令")
+        finally:
+            self.awaiting_send = False
+        self.arrived = time.monotonic()
+
+    def play_autonomous(self, arm):
+        self._auto_move(arm, "Fold", arm.fold)
+        self._auto_move(arm, "Pose 1", arm.move_random)
+        while True:
+            self.phase = "align"
+            self._reset()
+            scored = self.score
+            while self.score == scored:
+                arm.hold()
+                time.sleep(.002)
+            self._auto_move(arm, f"Pose {self.score+1}", arm.move_random)
+
     def run(self, driver):
         self._announce_scoring()
         print("Q 或 Esc 退出。", flush=True)
-        while not self.plan or (not self.level and self.sample is None):
+        while not self.live or (not self.level and self.sample is None):
             self.poll()
             time.sleep(.004)
+        if self.autonomous_channel is not None:
+            from .rehab_autonomous import AutonomousArm
+            with AutonomousArm(driver, self.autonomous_channel, self.poll, self.check_motion_scene) as arm:
+                self.play_autonomous(arm)
+            return
         with RehabArm(driver, self.plan.channel, self.poll,
                       check_origin=lambda q: self.plan.check_pose(self.name, q),
                       on_state=self.level.link.state if self.level else None) as arm:
@@ -331,6 +401,7 @@ def run(args):
     with ExitStack() as stack:
         plan, driver = None, None
         link = None
+        autonomous = getattr(args, "autonomous", False)
         if args.ws_url is not None:
             from .arm_link import ArmLink
             link = ArmLink(args.ws_url, device=args.device_id, firmware=args.firmware, hz=args.state_hz)
@@ -342,7 +413,12 @@ def run(args):
             signal = stack.enter_context(listen())
             return mirror(driver, stack.enter_context(link), signal)
         serial = args.orbbec_serial
-        if args.execute:
+        if autonomous:
+            stack.enter_context(operator_lock())
+            print("真机自主康复。保持人员在机械臂运动区外，首次换姿前请收手，随后每次得分并撤手后换姿。",
+                  flush=True)
+            driver = stack.enter_context(Driver())
+        elif args.execute:
             require(args.plan, "真机须提供 --plan 已验收互动路线")
             plan = load_plan(args.plan)
             if args.resume_at is not None:
@@ -359,14 +435,16 @@ def run(args):
             require(args.plan is None and args.resume_at is None, "仅真机 --execute 接受 --plan 和 --resume-at")
             print("只用真实腕部相机计分，不连接机械臂。", flush=True)
         signal = stack.enter_context(listen(own_ros=driver is None))
-        stream = stack.enter_context(gemini(args.model, serial))
+        sensor_options = {"pose_model": POSE_MODEL} if autonomous else {}
+        stream = stack.enter_context(gemini(args.model, serial, **sensor_options))
         signal.check()
-        view = stack.enter_context(GameView(live=bool(plan)))
+        view = stack.enter_context(GameView(live=autonomous or bool(plan)))
         if link:
             stack.enter_context(link)
             print("联机模式。等待 PC 发送关卡和点号。原 ROS 停止指令仍可随时退出。", flush=True)
         game = Game(stream, view, signal, plan, link=link, initial=args.resume_at,
-                    display_fps=args.display_fps, scoring=args.scoring)
+                    display_fps=args.display_fps, scoring=args.scoring,
+                    autonomous_channel=args.channel if autonomous else None)
         try:
             game.run(driver)
         finally:
@@ -377,7 +455,9 @@ def main(argv=None):
     cli = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     mode = cli.add_mutually_exclusive_group()
     mode.add_argument("--execute", action="store_true", help="真机模式，须指定已验收路线")
+    mode.add_argument("--autonomous", action="store_true", help="真机自主折叠、随机换姿和游戏联动")
     mode.add_argument("--mirror", metavar="CAN", help="只读转发实测关节状态，不开相机，不执行动作")
+    cli.add_argument("--channel", metavar="CAN", help="自主模式使用的 SocketCAN 通道，默认 can2")
     cli.add_argument("--plan", type=Path, help="B601-RS 康复游戏路线 JSON")
     cli.add_argument("--resume-at", help="从正常退出时的已登记点继续，须与实测一致，不移动到起点")
     cli.add_argument("--orbbec-serial", help="多台相机时指定 Gemini 336L 序列号")
@@ -395,6 +475,15 @@ def main(argv=None):
     cli.add_argument("--firmware", default="bayhack-v0", help="握手版本标识")
     cli.add_argument("--state-hz", default=20, type=int, help="实测关节状态上报频率，10 至 50 Hz")
     args = cli.parse_args(argv)
+    if args.autonomous:
+        if args.plan is not None or args.resume_at is not None or args.ws_url is not None:
+            cli.error("--autonomous 独立进行本地关卡，不能同时指定 --plan、--resume-at 或 --ws-url")
+        if args.channel is None:
+            args.channel = "can2"
+        if not re.fullmatch(r"can[0-9]+", args.channel):
+            cli.error("--channel 需要实际 SocketCAN 通道，例如 can2")
+    elif args.channel is not None:
+        cli.error("--channel 仅用于 --autonomous；只读请使用 --mirror CAN")
     preset = PRESETS[args.difficulty]
     try:
         args.scoring = Scoring(
@@ -412,7 +501,7 @@ def main(argv=None):
         print(f"康复游戏中止，{exc}", file=sys.stderr)
         return 1
     finally:
-        if args.execute:
+        if args.execute or args.autonomous:
             print("客户端退出不会使控制器失能。中断时取消请求不保证停住，请按工位流程核对现场。"
                   "没有自动回位。", file=sys.stderr)
 

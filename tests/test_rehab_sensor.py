@@ -57,7 +57,7 @@ class SensorTests(unittest.TestCase):
         bgr = self.image if image is None else image
         return Frame(bgr, np.full(bgr.shape[:2], .5, np.float32), stamp, time.monotonic(), epoch)
 
-    def collect(self, stream, stamps):
+    def collect(self, stream, stamps, *, pose_model=None):
         # A deterministic frame source permits repeated or out-of-order PTS.
         def frames():
             for stamp in stamps:
@@ -68,8 +68,22 @@ class SensorTests(unittest.TestCase):
             self.capture.read.side_effect = frames()
             # Run the real SDK-to-preview filter synchronously in these tests.
             source.return_value.__enter__.return_value.read.side_effect = lambda: source.call_args.args[0]()
-            stream.collect(self.capture, MODEL)
+            stream.collect(self.capture, MODEL, pose_model)
             source.return_value.__exit__.assert_called_once()
+
+    def pose_detector(self):
+        detector = MagicMock()
+        detector.__enter__.return_value = detector
+        self.vision.PoseLandmarkerOptions = Mock(side_effect=NS)
+        self.vision.PoseLandmarker = NS(create_from_options=Mock(return_value=detector))
+        return detector
+
+    @staticmethod
+    def upper_body():
+        pose = [NS(x=.5, y=.4, visibility=.9, presence=.9) for _ in range(33)]
+        pose[11].x = .4
+        pose[12].x = .6
+        return pose
 
     def test_device_model_and_serial_checked_before_worker_start(self):
         sensor.check_device("Orbbec GEMINI-336L", SERIAL, None)
@@ -89,6 +103,47 @@ class SensorTests(unittest.TestCase):
             self.fail()
         self.slot.assert_not_called()
         self.device.assert_not_called()
+
+    def test_missing_pose_model_never_opens_camera(self):
+        with self.assertRaisesRegex(ValueError, "缺少人体姿态模型.*--pose-only"), \
+                sensor.gemini(MODEL, SERIAL, pose_model=MODEL.parent):
+            self.fail()
+        self.slot.assert_not_called()
+        self.device.assert_not_called()
+
+    def test_pose_checks_same_image_and_only_runs_without_detected_hands(self):
+        stream = sensor.Stream()
+        pose = self.pose_detector()
+        hand = [NS(x=.5, y=.5) for _ in range(21)]
+        self.detector.detect_for_video.side_effect = [NS(hand_landmarks=hands) for hands in ([hand], [], [], [])]
+        body = self.upper_body()
+        pose.detect_for_video.side_effect = [NS(pose_landmarks=detected) for detected in ([body], [], [body, body])]
+        self.collect(stream, [1000, 1999, 2000, 3000, 4000], pose_model=MODEL)
+        samples, overflow = stream.read()
+        self.assertFalse(overflow)
+        self.assertEqual([(sample.hands, sample.person_visible) for sample in samples],
+                         [(1, False), (0, True), (0, False), (0, False)])
+        self.assertEqual(pose.detect_for_video.call_args_list, self.detector.detect_for_video.call_args_list[1:])
+        self.assertEqual(self.vision.PoseLandmarkerOptions.call_args.kwargs["num_poses"], 2)
+        pose.__exit__.assert_called_once()
+
+    def test_person_needs_visible_in_frame_nose_and_both_shoulders(self):
+        for index, field, value in ((0, "x", -.01), (11, "y", 1.1),
+                                    (11, "visibility", .64), (12, "presence", None)):
+            with self.subTest(index=index, field=field):
+                pose = self.upper_body()
+                setattr(pose[index], field, value)
+                self.assertFalse(sensor._person_visible([pose]))
+        self.assertFalse(sensor._person_visible([self.upper_body()[:12]]))
+
+    def test_pose_failure_discards_queued_clearance_evidence(self):
+        stream = sensor.Stream()
+        pose = self.pose_detector()
+        pose.detect_for_video.side_effect = [NS(pose_landmarks=[self.upper_body()]), OSError("pose unavailable")]
+        self.collect(stream, [1000, 2000], pose_model=MODEL)
+        with self.assertRaisesRegex(RuntimeError, "pose unavailable"):
+            stream.read()
+        pose.__exit__.assert_called_once()
 
     def test_age_checks_monotonic_and_optional_hardware_host_timestamp(self):
         for epoch, fresh in ((None, True), (99.9, True), (100.3, False), (99.7, False)):

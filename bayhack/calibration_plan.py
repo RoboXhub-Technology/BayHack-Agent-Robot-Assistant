@@ -107,8 +107,12 @@ _TOOL = _origin(0, 0, .16621, 3.1416, -1.5708)
 
 def frames(q) -> list[np.ndarray]:
     """Return base_from_link for base_link, link1..6 and gripper_end in metres."""
+    return _link_frames(_angles(q))
+
+
+def _link_frames(angles) -> list[np.ndarray]:
     result = [np.eye(4)]
-    for angle, (origin, sign) in zip(_angles(q), _JOINTS):
+    for angle, (origin, sign) in zip(angles, _JOINTS):
         c, s = cos(angle), sign * sin(angle)
         rotation = np.array([[c, -s, 0, 0], [s, c, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]])
         result.append(result[-1] @ origin @ rotation)

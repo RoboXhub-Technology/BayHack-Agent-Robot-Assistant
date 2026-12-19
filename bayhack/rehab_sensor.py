@@ -1,8 +1,9 @@
 """Live Gemini 336L only. Inference and SDK reads never block ROS action supervision."""
 from collections import deque
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from functools import cached_property
+from pathlib import Path
 import re
 from threading import Event, Lock, Thread
 import time
@@ -16,6 +17,10 @@ from .rgbd import Frame, LatestRgbdFrames, MAX_FRAME_AGE_S, RgbdCamera
 from .rs import require
 
 
+POSE_MODEL = Path(__file__).resolve().parents[1] / ".runtime/hand-models/pose_landmarker_lite.task"
+_PERSON_CONFIDENCE = .65
+
+
 def frame_fresh(frame: Frame, now: float) -> bool:
     return (0 <= now-frame.received_at <= MAX_FRAME_AGE_S
             and (frame.host_epoch_s is None
@@ -27,6 +32,7 @@ class Sample:
     frame: Frame
     observation: Observation
     hands: int
+    person_visible: bool = False
 
     def fresh(self, now):
         return frame_fresh(self.frame, now)
@@ -48,6 +54,19 @@ def check_device(name, actual_serial, requested_serial):
     require(re.search(r"(?<![a-z0-9])gemini[ _-]*336l(?![a-z0-9])", name.lower()) and actual_serial and
             (not requested_serial or actual_serial == requested_serial),
             f"相机型号或序列号不匹配，实测 {name}，{actual_serial}，需要腕载 Gemini 336L")
+
+
+def _person_visible(poses):
+    # MediaPipe Pose landmarks 0, 11, and 12 are the nose and shoulders.
+    if len(poses) != 1 or len(poses[0]) < 13:
+        return False
+    for index in (0, 11, 12):
+        point = poses[0][index]
+        if not (0 <= point.x <= 1 and 0 <= point.y <= 1
+                and point.visibility is not None and _PERSON_CONFIDENCE <= point.visibility <= 1
+                and point.presence is not None and _PERSON_CONFIDENCE <= point.presence <= 1):
+            return False
+    return True
 
 
 class Stream:
@@ -86,16 +105,16 @@ class Stream:
             overflow, self.overflow = self.overflow, False
             return samples, overflow
 
-    def collect(self, capture, model):
+    def collect(self, capture, model, pose_model=None):
         try:
             # Drain the SDK even during MediaPipe import and model initialization.
             with LatestRgbdFrames(lambda: self._capture(capture)) as frames:
-                self._infer(capture.camera, frames, model)
+                self._infer(capture.camera, frames, model, pose_model)
         except Exception as exc:
             with self.lock:
                 self.error = exc
 
-    def _infer(self, camera, frames, model):
+    def _infer(self, camera, frames, model, pose_model):
         import mediapipe as mp
         from mediapipe.tasks.python import BaseOptions, vision
 
@@ -105,7 +124,17 @@ class Stream:
             min_hand_detection_confidence=.65, min_hand_presence_confidence=.65,
             min_tracking_confidence=.60)
         tracker = PalmTracker()
-        with vision.HandLandmarker.create_from_options(options) as detector:
+        with ExitStack() as detectors:
+            detector = detectors.enter_context(vision.HandLandmarker.create_from_options(options))
+            pose_detector = None
+            if pose_model is not None:
+                pose_options = vision.PoseLandmarkerOptions(
+                    base_options=BaseOptions(model_asset_path=str(pose_model), delegate=BaseOptions.Delegate.CPU),
+                    running_mode=vision.RunningMode.VIDEO, num_poses=2,
+                    min_pose_detection_confidence=_PERSON_CONFIDENCE,
+                    min_pose_presence_confidence=_PERSON_CONFIDENCE,
+                    min_tracking_confidence=_PERSON_CONFIDENCE)
+                pose_detector = detectors.enter_context(vision.PoseLandmarker.create_from_options(pose_options))
             last = -1
             while not self.stop.is_set():
                 frame = frames.read()
@@ -122,14 +151,21 @@ class Stream:
                 image = mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
                 hands = detector.detect_for_video(image, stamp).hand_landmarks
                 observation = tracker.observe(camera, frame, hands)
+                person_visible = False
+                if not hands and pose_detector is not None:
+                    poses = pose_detector.detect_for_video(image, stamp).pose_landmarks
+                    person_visible = _person_visible(poses)
                 with self.lock:
                     self.overflow |= len(self.pending) == self.pending.maxlen
-                    self.pending.append(Sample(frame, observation, len(hands)))
+                    self.pending.append(Sample(frame, observation, len(hands), person_visible))
 
 
 @contextmanager
-def gemini(model, serial):
+def gemini(model, serial, *, pose_model=None):
     require(model.is_file(), f"缺少手部模型 {model}，请先运行 bash scripts/jetson.sh hand-setup")
+    if pose_model is not None:
+        pose_model = Path(pose_model)
+        require(pose_model.is_file(), f"缺少人体姿态模型 {pose_model}，请运行 bash scripts/jetson.sh hand-setup --pose-only")
     # Keep unmatched color frames for 2-D scoring. Motion checks require
     # Sample.paired in addition to fresh observations and operator clearance.
     with capture_slot(), RgbdCamera(serial=serial, preview=True) as capture:
@@ -137,7 +173,7 @@ def gemini(model, serial):
         check_device(capture.device_name, actual, serial)
         print(f"腕部相机 {capture.device_name}，序列号 {actual}", flush=True)
         stream = Stream()
-        worker = Thread(target=stream.collect, args=(capture, model), name="rehab-camera", daemon=True)
+        worker = Thread(target=stream.collect, args=(capture, model, pose_model), name="rehab-camera", daemon=True)
         worker.start()
         try:
             yield stream
