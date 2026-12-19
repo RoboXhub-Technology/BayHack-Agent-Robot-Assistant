@@ -232,7 +232,7 @@ class SensorTests(unittest.TestCase):
         self.assertFalse(overflow)
         self.assertEqual([s.frame.device_us for s in samples], [1000, 2000, 3000, 4000, 5000])
         self.assertEqual([s.paired for s in samples], [False, False, False, False, True])
-        self.assertTrue(all(s.hands == 1 and s.observation.hit for s in samples))
+        self.assertTrue(all(s.hands == 1 and s.observation.inside(160, 90) for s in samples))
         self.assertTrue(all(s.observation.palm_depth_mm is None for s in samples[:-1]))
         self.assertAlmostEqual(samples[-1].observation.palm_depth_mm, 500.)
         self.assertEqual(self.detector.detect_for_video.call_count, 5)

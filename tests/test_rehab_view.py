@@ -7,7 +7,7 @@ import numpy as np
 
 from bayhack import rehab_view as ui
 from bayhack.rehab_sensor import Sample
-from bayhack.rehab_vision import Observation
+from bayhack.rehab_vision import PRESETS, Observation, Scoring
 from bayhack.rgbd import Frame
 
 
@@ -49,7 +49,7 @@ class GameViewTests(unittest.TestCase):
                 cx, cy = 372, 271
                 self.assertEqual(canvas[cy, cx-100, 2], 217)
                 self.assertEqual(canvas[cy, cx+100, 2], 0)
-                radius = round(.06 * min(w, h) * min(704/w, 396/h))
+                radius = round(.10 * min(w, h) * min(704/w, 396/h))
                 for dx in (-radius, 0, radius):
                     np.testing.assert_array_equal(canvas[cy, cx+dx], ui._WHITE)
                 for x, y in ((30, 200), (240, 271), (cx, cy), (800, 200)):
@@ -69,22 +69,45 @@ class GameViewTests(unittest.TestCase):
             self.view.poll()
 
     def test_depth_dropout_keeps_center_prompt_and_progress_with_fresh_color(self):
-        obs = Observation(palm=(319.5, 239.5), distance_px=0., hit=True, valid=True)
+        obs = Observation(palm=(319.5, 239.5), distance_px=0., valid=True)
         sample = Sample(self.sample.frame, obs, 1)
         with patch.object(ui, "caption", wraps=ui.caption) as caption, patch.object(ui, "_label") as label:
             self.view.show(sample, "align", 0, .5, "")
             labels = [c.args[1] for c in label.call_args_list]
             self.assertEqual(labels.count("--"), 1)
             self.assertIn("0.0 px", labels)
-            self.assertIn("28.8 px", labels)
+            self.assertIn("48.0 px", labels)
             self.assertIn("请将掌心对准画面中心", [c.args[1] for c in caption.call_args_list])
             self.assertTrue(any("深度仅供参考" in c.args[1] for c in caption.call_args_list))
             canvas = cv2.imshow.call_args.args[1]
             np.testing.assert_array_equal(canvas[271, 372], ui._GOLD)
-            np.testing.assert_array_equal(canvas[271, 401], ui._MINT)
+            np.testing.assert_array_equal(canvas[271, 417], ui._MINT)
+
+    def test_radius_hold_time_hit_color_and_highlight_follow_the_same_setting(self):
+        obs = Observation(palm=(359.5, 239.5), distance_px=40., valid=True)
+        sample = Sample(self.sample.frame, obs, 1)
+        for rule, radius, message, active, inside in (
+                (PRESETS["instant"], 67.2, "即得分", 0, True),
+                (PRESETS["easy"], 48., "0.12 秒", 1, True),
+                (PRESETS["standard"], 28.8, "0.35 秒", 2, False),
+                (Scoring(.25, 8), 38.4, "0.25 秒", None, False)):
+            with self.subTest(rule=rule), patch.object(ui, "caption", wraps=ui.caption) as captions, \
+                    patch.object(ui, "_label", wraps=ui._label) as labels:
+                self.view.show(sample, "align", 0, 0., "", scoring=rule)
+                canvas = cv2.imshow.call_args.args[1]
+                self.assertTrue(any(message in c.args[1] for c in captions.call_args_list))
+                if active is None:
+                    self.assertTrue(any("自定义半径 8%" in c.args[1] for c in captions.call_args_list))
+                self.assertIn(f"{radius:.1f} px", [c.args[1] for c in labels.call_args_list])
+                offset, = [c.args for c in labels.call_args_list if c.args[1] == "40.0 px"]
+                self.assertEqual(offset[5], ui._MINT if inside else ui._WHITE)
+                px = round(radius * 396/480)
+                np.testing.assert_array_equal(canvas[271, 372-px], ui._WHITE)
+                for i, x in enumerate((76, 198, 320)):
+                    np.testing.assert_array_equal(canvas[516, x], ui._MINT if i == active else ui._PANEL)
 
     def test_waiting_preserves_video_without_old_metrics_or_authorization(self):
-        obs = Observation(palm=(319.5, 239.5), distance_px=0., hit=True, palm_depth_mm=433., valid=True)
+        obs = Observation(palm=(319.5, 239.5), distance_px=0., palm_depth_mm=433., valid=True)
         sample = Sample(self.sample.frame, obs, 1)
         for phase in ("waiting", "depth"):
             with patch.object(ui, "_label") as label:
@@ -103,7 +126,7 @@ class GameViewTests(unittest.TestCase):
 
     def test_overlay_real_measurement_and_preview_preserve_source(self):
         source = self.sample.frame.bgr.copy()
-        obs = Observation(palm=(325., 240.), distance_px=5.5, hit=True, palm_depth_mm=433., valid=True)
+        obs = Observation(palm=(325., 240.), distance_px=5.5, palm_depth_mm=433., valid=True)
         sample = Sample(self.sample.frame, obs, 1)
         with ui.GameView(False) as preview, patch.object(cv2, "putText", wraps=cv2.putText) as put:
             preview.show(sample, "align", 3, .5, "T1")
@@ -120,6 +143,42 @@ class GameViewTests(unittest.TestCase):
             labels = [call.args[1] for call in put.call_args_list]
             self.assertIn("Align your palm with the center", labels)
             self.assertTrue(any("Depth is optional" in text for text in labels))
+            self.assertTrue(any("Instant" in text for text in labels))
+
+    def test_difficulty_buttons_and_digits_are_limited_to_the_visible_alignment_stage(self):
+        self.view.show(self.sample, "align", 0, 0., "")
+        cv2.waitKey.return_value = ord("1")
+        self.assertIsNone(self.view.poll())  # Ignore queued key until first paint.
+        for key, x, name in (("1", 76, "instant"), ("2", 198, "easy"), ("3", 320, "standard")):
+            cv2.waitKey.return_value = ord(key)
+            self.assertEqual(self.view.poll(), ("difficulty", name))
+            cv2.waitKey.return_value = -1
+            self.down(x)
+            self.up(x)
+            self.assertEqual(self.view.poll(), ("difficulty", name))
+            self.assertIsNone(self.view.poll())
+        self.down(76)
+        self.up(320)
+        self.assertIsNone(self.view.poll())
+        for phase in ("check", "moving", "ready", "waiting", "depth", "clear", "complete", "offline"):
+            self.show(phase)
+            self.down(76)
+            self.up(76)
+            cv2.waitKey.return_value = ord("1")
+            self.assertIsNone(self.view.poll())
+            cv2.waitKey.return_value = -1
+
+    def test_difficulty_click_cannot_become_a_move_or_survive_a_rule_change(self):
+        self.show("align")
+        self.down(76)
+        self.show("ready")
+        self.up()
+        self.assertIsNone(self.view.poll())
+        self.show("align")
+        self.down(76)
+        self.up(76)
+        self.view.show(self.sample, "align", 0, 0., "A", PRESETS["standard"])
+        self.assertIsNone(self.view.poll())
 
     def test_next_only_in_ready_after_paint_and_one_per_confirmation(self):
         for phase in ("check", "clear", "moving", "align", "offline", "level", "point", "complete", "depth"):

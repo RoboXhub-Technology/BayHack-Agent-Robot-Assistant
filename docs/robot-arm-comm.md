@@ -33,7 +33,7 @@ python -m pip install websockets==15.0.1
 python -m bayhack.arm_peer --host 192.168.1.10 --port 8000 --points 3
 ```
 
-用 Jetson 的**相机计分模式**连接。服务每次握手后都会自动发送第一关和首点。每个点先把手撤离画面 0.6 秒，等白圈出现后，在隔离区外让掌心黄点进入画面中心白圈并保持 0.35 秒。PC 应打印三次命中和结束确认。只测试关节时，用下列命令替代上面的服务，并让 Jetson 运行 `--mirror can2`。
+用 Jetson 的**相机计分模式**连接。服务每次握手后都会自动发送第一关和首点。每个点先把手撤离画面 0.6 秒，等白圈出现后，在隔离区外让掌心黄点进入画面中心白圈。默认停留 0.12 秒，按 `1` 可切换为进圈即得分。PC 应打印三次命中和结束确认。只测试关节时，用下列命令替代上面的服务，并让 Jetson 运行 `--mirror can2`。
 
 ```powershell
 python -m bayhack.arm_peer --host 192.168.1.10 --port 8000 --state-only
@@ -76,7 +76,7 @@ python -m bayhack.arm_peer --host 192.168.1.10 --port 8000 --state-only
 
 - `arm.ack.ok` 表示指令已被受理。用 `command_seq` 对应 PC 原命令的 `seq`。成功时 `mode` 为 `camera` 或 `live`。状态 `accepted`、`operator_pending`、`return_pending`、`cancel_requested` 分别表示已接收、待现场确认、待回程、请求取消。均不能当作到位或物理停止证明。
 - `arm.state.joints` 直接把 Seeed `joint1` 到 `joint6` 的实际弧度值转为度。保持驱动零位和正方向，不含夹爪。网页端需用 `--mirror` 核对 GLB 的骨骼、轴向、正负号和初始偏移。默认目标频率 20 Hz，可加 `--state-hz 10` 至 `--state-hz 50`。慢连接只保留最新状态。可用 `--device-id` 和 `--firmware` 指定握手标识。默认版本指通信客户端。
-- `arm.touch` 表示掌心进入画面中心圆并连续保持 0.35 秒，每个点只报一次。半径为画面短边的 6%。这只表示二维对准，不能证明发生物理接触。**可选字段 `value`** 是掌心到相机的实测深度，单位米。没有可信深度时整项省略，例如 `{"type":"arm.touch","seq":6,"ts":1797600008200,"point_id":2}`。后端应按当前点号推进，不能要求 `value` 存在。
+- `arm.touch` 表示掌心对准画面中心并满足 Jetson 当前的[计分难度](rehab.md#调整计分难度)，每个点只报一次。默认半径为画面短边的 10%，停留 0.12 秒。切换难度无需修改协议。这只表示二维对准，不能证明发生物理接触。**可选字段 `value`** 是掌心到相机的实测深度，单位米。没有可信深度时整项省略，例如 `{"type":"arm.touch","seq":6,"ts":1797600008200,"point_id":2}`。后端应按当前点号推进，不能要求 `value` 存在。
 - `ok:false` 时检查 `reason`。常见值有 `no_level`、`level_busy`、`point_busy`、`unexpected_point`、`moving`、`unsupported_fields`、`duplicate_or_out_of_order`。两机时间相差超过 30 秒会收到 `expired_or_clock_skew`，请检查系统时钟与毫秒单位。带合法新序号的过期停止指令仍终止关卡，但不安排回程。
 
 ## 停止和断线

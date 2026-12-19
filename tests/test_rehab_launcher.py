@@ -44,12 +44,16 @@ class LauncherTests(unittest.TestCase):
         return result.stdout.splitlines()
 
     def test_help_before_setup_and_exact_mode_forwarding(self):
-        self.assertIn("/bayhack/voice_text", "\n".join(self.launch("--help")))
+        help_text = "\n".join(self.launch("--help"))
+        for option in ("/bayhack/voice_text", "--difficulty", "--hold-seconds", "--radius-percent"):
+            self.assertIn(option, help_text)
         self.python.parent.mkdir(parents=True)
         self.python.write_bytes(b'#!/usr/bin/env bash\necho "$BASE:$OVERLAY:$ROS_DOMAIN_ID:$ROS_LOCALHOST_ONLY"\n'
                                 b'printf "%s\\n" "$@"\n')
         self.python.chmod(0o755)
         self.assertEqual(self.launch(), ["1::42:1", "-m", "bayhack.rehab"])
+        settings = ["--difficulty", "instant", "--hold-seconds", "0", "--radius-percent", "16"]
+        self.assertEqual(self.launch(*settings), ["1::42:1", "-m", "bayhack.rehab", *settings])
         for args in (["--mirror", "can2", "--ws-url", "ws://localhost:8000/ws/arm"],
                      ["--ws-url", "ws://localhost:8000/ws/arm", "--mirror=can2"]):
             self.assertEqual(self.launch(*args), ["1:1:42:1", "-m", "bayhack.rehab", *args])

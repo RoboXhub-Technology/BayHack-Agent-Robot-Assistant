@@ -3,12 +3,18 @@ import cv2
 import numpy as np
 
 from .rehab_guide import caption
-from .rehab_vision import target_circle
+from .rehab_vision import PRESETS, Scoring, target_circle
 
 
 WINDOW = "BayHack | Palm Align"
 _EXIT = (876, 14, 1004, 51)
 _NEXT = (797, 492, 1004, 554)
+# Difficulty controls stay outside the NEXT area, even across a phase change.
+_DIFFICULTY = (
+    ("instant", (20, 510, 132, 560), "1  即时", "1  Instant"),
+    ("easy", (142, 510, 254, 560), "2  轻松", "2  Easy"),
+    ("standard", (264, 510, 376, 560), "3  标准", "3  Standard"),
+)
 _BG = (33, 23, 15)
 _PANEL = (54, 39, 27)
 _LINE = (85, 68, 51)
@@ -34,7 +40,7 @@ def _block(canvas, rect, color, radius=9):
             cv2.circle(canvas, (cx, cy), r, color, -1, _AA)
 
 
-def _video(canvas, sample, phase, progress):
+def _video(canvas, sample, phase, progress, scoring, inside):
     image = sample.frame.bgr
     h, w = image.shape[:2]
     ratio = min(704/w, 396/h)
@@ -49,7 +55,7 @@ def _video(canvas, sample, phase, progress):
         return (round((xy[0]+.5)*width/w-.5), round((xy[1]+.5)*height/h-.5))
 
     # Draw against the actual image, never the canvas or the optical principal point.
-    center, radius = target_circle(w, h)
+    center, radius = target_circle(w, h, scoring)
     u, v = pixel(center)
     r = round(radius*ratio)
     for color, thickness in ((_BG, 5), (_WHITE, 2)):
@@ -58,17 +64,35 @@ def _video(canvas, sample, phase, progress):
         cv2.line(view, (u, v-7), (u, v+7), color, thickness, _AA)
     obs = sample.observation
     if obs.valid and obs.palm is not None:
-        if obs.hit and progress > 0:
+        if inside and progress > 0:
             cv2.ellipse(view, (u, v), (r+5, r+5), -90., 0., 360.*progress, _MINT, 4, _AA)
         point = pixel(obs.palm)
         cv2.circle(view, point, 8, _BG, -1, _AA)
         cv2.circle(view, point, 5, _GOLD, -1, _AA)
 
 
+def _alignment_panel(canvas, scoring):
+    if scoring in PRESETS.values():
+        cn, en = "切换难度　点击或按数字键", "Difficulty   Click or press 1, 2 or 3"
+    else:
+        cn = f"自定义半径 {scoring.radius_percent:g}%　按数字键切换"
+        en = f"Custom radius {scoring.radius_percent:g}%   Press 1, 2 or 3"
+    caption(canvas, cn, en, 20, 481, 18, _MUTED, _BG, 356)
+    for name, rect, cn, en in _DIFFICULTY:
+        fg, bg = (_BG, _MINT) if scoring == PRESETS[name] else (_WHITE, _PANEL)
+        _block(canvas, rect, bg)
+        caption(canvas, cn, en, rect[0]+14, 525, 21, fg, bg, 86)
+    cv2.line(canvas, (398, 486), (398, 555), _LINE, 1)
+    caption(canvas, "请将掌心对准画面中心", "Align your palm with the center",
+            422, 485, 28, _WHITE, _BG, 582)
+    hold = scoring.hold_seconds
+    condition = f"黄点在白圈内停留 {hold:g} 秒得分" if hold else "黄点进入白圈即得分"
+    english = f"Hold the dot in the ring for {hold:g} s" if hold else "Enter the ring to score instantly"
+    caption(canvas, condition+"。深度仅供参考。", english+". Depth is optional.",
+            422, 526, 20, _MUTED, _BG, 582)
+
+
 _PROMPTS = {
-    "align": ("请将掌心对准画面中心", "Align your palm with the center",
-              "张开一只手，让掌心黄点在白圈内停留 0.35 秒。深度仅供参考。",
-              "Hold the yellow palm dot in the white ring for 0.35 s. Depth is optional."),
     "waiting": ("正在等待相机和手部检测", "Waiting for camera and hand tracking",
                 "请保持运动区净空，等待检测结果更新。", "Keep clear until tracking is ready."),
     "depth": ("请将手撤出运动区", "Move your hands away",
@@ -92,10 +116,14 @@ _PROMPTS = {
 }
 
 
-def _draw(sample, live, phase, score, progress, target):
+def _draw(sample, live, phase, score, progress, target, scoring=Scoring()):
     canvas = np.full((576, 1024, 3), _BG, np.uint8)
+    obs = sample.observation if sample and phase == "align" and sample.observation.valid else None
+    inside = False
     if sample is not None:
-        _video(canvas, sample, phase, progress)
+        h, w = sample.frame.bgr.shape[:2]
+        inside = obs is not None and obs.inside(w, h, scoring)
+        _video(canvas, sample, phase, progress, scoring, inside)
     else:
         _label(canvas, "Connecting to Gemini 336L...", 177, 277, .8, _MUTED)
     cv2.circle(canvas, (37, 32), 14, _MINT, 3, _AA)
@@ -107,7 +135,6 @@ def _draw(sample, live, phase, score, progress, target):
     _block(canvas, _EXIT, _PANEL)
     _label(canvas, "Q / Esc  Exit", 889, 39, .47)
 
-    obs = sample.observation if sample and phase == "align" and sample.observation.valid else None
     _block(canvas, (743, 73, 1004, 468), _PANEL, 13)
     caption(canvas, "得分", "SCORE", 765, 91, 19, _MUTED, _PANEL, 217)
     _label(canvas, f"{score:02d}", 763, 177, 2.26, _MINT, 4)
@@ -120,15 +147,18 @@ def _draw(sample, live, phase, score, progress, target):
         _label(canvas, target, 765, 270, .7, _WHITE, 2)
     else:
         caption(canvas, "目标半径", "TARGET RADIUS", 765, 219, 18, _MUTED, _PANEL, 217)
-        radius = target_circle(*sample.frame.bgr.shape[:2][::-1])[1] if sample else None
+        radius = target_circle(w, h, scoring)[1] if sample else None
         _label(canvas, "--" if radius is None else f"{radius:.1f} px", 765, 270, .86, _WHITE, 2)
     caption(canvas, "掌心偏差", "CENTER OFFSET", 765, 306, 18, _MUTED, _PANEL, 217)
     offset = "--" if not obs or obs.distance_px is None else f"{obs.distance_px:.1f} px"
-    _label(canvas, offset, 765, 360, .86, _MINT if obs and obs.hit else _WHITE, 2)
+    _label(canvas, offset, 765, 360, .86, _MINT if inside else _WHITE, 2)
     caption(canvas, "参考深度", "PALM DEPTH", 765, 395, 18, _MUTED, _PANEL, 217)
     depth = "--" if not obs or obs.palm_depth_mm is None else f"{obs.palm_depth_mm:.0f} mm"
     _label(canvas, depth, 765, 449, .86, _WHITE, 2)
 
+    if phase == "align":
+        _alignment_panel(canvas, scoring)
+        return canvas
     title, title_en, detail, detail_en = _PROMPTS[phase]
     caution = phase in ("moving", "check", "clear", "depth", "waiting")
     available = 750 if phase == "ready" else 980
@@ -182,31 +212,42 @@ class GameView:
         except cv2.error as exc:
             raise KeyboardInterrupt from exc
 
+    def _button(self, x, y):
+        if self._context[3] is None:
+            return None
+        if self._context[0] == "align":
+            for name, rect, _, _ in _DIFFICULTY:
+                if _inside(rect, x, y):
+                    return "difficulty", name
+        if self._context[0] == "ready":
+            # Stay inside the visible button, including its rounded corners.
+            bounds = (_NEXT[0]+12, _NEXT[1], _NEXT[2]-12, _NEXT[3])
+            if _inside(bounds, x, y):
+                return "next", None
+        return None
+
     def _mouse(self, event, x, y, flags, param):
         if event == cv2.EVENT_LBUTTONDOWN and _inside(_EXIT, x, y):
             self._exit = True
         if not self._armed or self._pending or self._consumed:
             return
-        if self._context[0] != "ready" or self._context[3] is None:
-            return
-        # Stay inside the visible button, including its rounded corners.
-        bounds = (_NEXT[0]+12, _NEXT[1], _NEXT[2]-12, _NEXT[3])
-        if not _inside(bounds, x, y) or event == cv2.EVENT_LBUTTONDBLCLK:
+        button = self._button(x, y)
+        if event == cv2.EVENT_LBUTTONDOWN:
+            self._press = button
+        elif button != self._press or event == cv2.EVENT_LBUTTONDBLCLK:
             self._press = None
-        elif event == cv2.EVENT_LBUTTONDOWN:
-            self._press = True
         elif event == cv2.EVENT_LBUTTONUP and self._press:
+            self._pending = self._press
             self._press = None
-            self._pending = ("next", None)
-            self._consumed = True
+            self._consumed = button[0] == "next"
 
-    def show(self, sample, phase, score, progress, target):
+    def show(self, sample, phase, score, progress, target, scoring=Scoring()):
         self._visible()  # imshow would otherwise reopen a closed window.
-        context = phase, score, target, sample.frame.bgr.shape[:2] if sample else None
+        context = phase, score, target, sample.frame.bgr.shape[:2] if sample else None, scoring
         if context != self._context:
             self._armed = self._consumed = False
             self._press = self._pending = None
-        cv2.imshow(WINDOW, _draw(sample, self.live, phase, score, progress, target))
+        cv2.imshow(WINDOW, _draw(sample, self.live, phase, score, progress, target, scoring))
         self._context = context
 
     def poll(self):
@@ -214,6 +255,10 @@ class GameView:
         self._visible()
         if self._exit or key in (27, ord("q"), ord("Q")):
             raise KeyboardInterrupt
+        if (self._armed and self._context[0] == "align" and self._context[3] is not None
+                and ord("1") <= key <= ord("3")):
+            self._press = self._pending = None
+            return "difficulty", _DIFFICULTY[key-ord("1")][0]
         # Ignore input queued before the button was first painted by HighGUI.
         self._armed = self._context is not None
         event, self._pending = self._pending, None

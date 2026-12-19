@@ -13,21 +13,25 @@ from .rehab_plan import load_plan
 from .rehab_sensor import Sample, gemini
 from .rehab_stop import StopRequested, listen
 from .rehab_view import GameView
-from .rehab_vision import Observation
-from .rgbd import Frame
+from .rehab_vision import Observation, PRESETS, Scoring
+from .rgbd import Frame, MAX_FRAME_AGE_S
 from .rs import operator_lock, require
 from .rs_guard import check_channel, inhibited, require_unlocked
 from .rs_ros import Driver
 
 MODEL = Path(__file__).resolve().parents[1] / ".runtime/hand-models/hand_landmarker.task"
-HIT_S, CLEAR_S, GAP_S = .35, .60, .18
+CLEAR_S, GAP_S = .60, .18
+GAME_GAP_S = .30
 DISPLAY_GRACE_S = .45
 
 
 class Game:
     """A hit changes the score once. Only a separate, fresh click can start a move."""
-    def __init__(self, stream, view, signal, plan=None, *, link=None, initial=None, display_fps=20):
+    def __init__(self, stream, view, signal, plan=None, *, link=None, initial=None,
+                 display_fps=20, scoring=PRESETS["easy"]):
         self.stream, self.view, self.signal = stream, view, signal
+        self.scoring = scoring
+        self.changed_at = None
         self.plan = plan
         self.name = (initial or plan.start) if plan else ""
         self.level = LevelSession(link, plan.start if plan else None) if link else None
@@ -49,17 +53,56 @@ class Game:
     def _reset(self):
         self.since = None
         self.count = 0
+        self.last_hit = None
+        self.hit_time = 0.
+        self.paused = False
         self.progress = 0.
         self.confirmed = False
         if self.phase == "ready":
             self.phase = "clear"
 
-    def _dwell(self, stamp, duration):
+    def _clearance(self, stamp):
         if self.since is None:
             self.since = stamp
         self.count += 1
-        self.progress = min(1., (stamp-self.since)/duration, self.count/4)
+        self.progress = min(1., (stamp-self.since)/CLEAR_S, self.count/4)
         return self.progress >= 1.
+
+    def _keep_progress(self, stamp):
+        # A low frame rate may affect scoring or rearming a camera-only
+        # round. Never extend a live arm's clearance or motion watchdog.
+        if self.phase == "align":
+            previous = self.last_hit
+        elif self.phase == "clear" and not self.plan:
+            previous = self.last_received
+        else:
+            return False
+        return previous is not None and 0 <= stamp-previous <= GAME_GAP_S
+
+    def _aligned(self, sample):
+        """Only fresh, single-hand observations in the displayed circle can score."""
+        obs, stamp = sample.observation, sample.frame.received_at
+        if self.changed_at is not None and stamp <= self.changed_at:
+            return False  # Still in the detector when the operator changed difficulty.
+        if self.last_hit is not None and not self._keep_progress(stamp):
+            self._reset()
+        if sample.hands == 0 or (sample.hands == 1 and obs.palm is None):
+            self.paused = True  # Retain short-term progress, credit no time for a missed hand.
+            return False
+        height, width = sample.frame.bgr.shape[:2]
+        if sample.hands != 1 or not obs.inside(width, height, self.scoring):
+            self._reset()
+            return False
+        if self.last_hit is not None and not self.paused:
+            # A slow camera may still deliver two fresh images. Bound the
+            # contribution of each interval and never advance on a UI refresh.
+            self.hit_time += min(stamp-self.last_hit, MAX_FRAME_AGE_S)
+        self.paused = False
+        self.last_hit = stamp
+        self.count += 1
+        hold = self.scoring.hold_seconds
+        self.progress = min(1., self.hit_time/hold) if hold else 1.
+        return hold == 0 or (self.count >= 2 and self.hit_time + 1e-9 >= hold)
 
     def _invalid(self):
         require(self.phase != "moving", "换姿时相机反馈超时或中断")
@@ -85,7 +128,8 @@ class Game:
                 or (self.last_received is not None and frame.received_at <= self.last_received)):
             self._invalid()
             return
-        if self.last_received is not None and frame.received_at-self.last_received > GAP_S:
+        if (self.last_received is not None and frame.received_at-self.last_received > GAP_S
+                and not self._keep_progress(frame.received_at)):
             self._invalid()
         self.last_received, self.last_us = frame.received_at, frame.device_us
         self.sample = sample
@@ -97,10 +141,7 @@ class Game:
             require(self.last_pair is not None and self.last_pair.fresh(now), "换姿期间同步深度中断")
             return
         if self.phase == "align":
-            # Scoring uses only the single palm in the current color image.
-            if sample.hands != 1 or not obs.hit or obs.palm is None or obs.distance_px is None:
-                self._reset()
-            elif self._dwell(frame.received_at, HIT_S):
+            if self._aligned(sample):
                 if self.level:
                     accepted = self.level.hit(obs.palm_depth_mm)
                     self._level_changed()
@@ -116,7 +157,7 @@ class Game:
             # RGB alone can earn a point, but cannot establish a clear work area.
             if sample.hands != 0 or (self.plan and not sample.paired):
                 self._reset()
-            elif self._dwell(frame.received_at, CLEAR_S):
+            elif self._clearance(frame.received_at):
                 if not self.plan:
                     self.phase = "align"
                     self._reset()
@@ -146,22 +187,37 @@ class Game:
         elif self.plan and phase == "clear" and not self.sample.paired:
             if not self.last_pair or now-self.last_pair.frame.received_at >= DISPLAY_GRACE_S:
                 phase = "depth"
-        changed = not self.shown or self.shown[1] != phase
+        changed = not self.shown or self.shown[1] != phase or self.shown[-1] != self.scoring
         if not changed and now < self.next_paint:
             return False
         self.next_paint = now + self.paint_period
         shown = self._color_frame() if phase == "waiting" else self.sample
-        scene = (shown.frame.device_us if shown else None, phase, self.target, self.score)
+        scene = (shown.frame.device_us if shown else None, phase, self.target, self.score, self.scoring)
         if scene == self.shown:
             return False
-        self.view.show(shown, phase, self.score, self.progress, self.target)
+        self.view.show(shown, phase, self.score, self.progress, self.target, self.scoring)
         self.presented, self.shown = shown, scene
         return True
 
     def _event(self, event):
-        if event and event[0] == "next" and self.phase == "ready" and self.pending:
+        if not event:
+            return
+        if event[0] == "difficulty" and self.phase == "align":
+            setting = PRESETS[event[1]]
+            if self.scoring != setting:
+                self.scoring = setting
+                self.changed_at = time.monotonic()
+                self._reset()
+                self._announce_scoring()
+        elif event[0] == "next" and self.phase == "ready" and self.pending:
             self.confirmed = (self.sample is not None and self.sample.paired
                               and self.sample.fresh(time.monotonic()))
+
+    def _announce_scoring(self):
+        hold = self.scoring.hold_seconds
+        rule = f"停留 {hold:g} 秒得分" if hold else "进圈即得分"
+        print(f"目标半径为画面短边的 {self.scoring.radius_percent:g}%，单手掌心{rule}。"
+              "对准时可按 1 即时、2 轻松、3 标准。", flush=True)
 
     def poll(self):
         """Called during ROS waits as well as when holding. Never dispatch here."""
@@ -172,7 +228,7 @@ class Game:
         now = time.monotonic()
         for sample in samples:
             self._observe(sample, now)
-        if self.sample is not None and not self.sample.fresh(now):
+        if self.sample is not None and not self.sample.fresh(now) and not self._keep_progress(now):
             self._invalid()
         # A raw preview never refreshes the live arm's inference watchdog.
         timeout = self.opened + 20 if self.sample is None else self.last_received + 2.
@@ -236,7 +292,8 @@ class Game:
             time.sleep(.002)
 
     def run(self, driver):
-        print("对准阶段请把单手掌心移入画面中心圆，保持 0.35 秒得分。Q 或 Esc 退出。", flush=True)
+        self._announce_scoring()
+        print("Q 或 Esc 退出。", flush=True)
         while not self.plan or (not self.level and self.sample is None):
             self.poll()
             time.sleep(.004)
@@ -310,7 +367,7 @@ def run(args):
             stack.enter_context(link)
             print("联机模式。等待 PC 发送关卡和点号。原 ROS 停止指令仍可随时退出。", flush=True)
         game = Game(stream, view, signal, plan, link=link, initial=args.resume_at,
-                    display_fps=args.display_fps)
+                    display_fps=args.display_fps, scoring=args.scoring)
         try:
             game.run(driver)
         finally:
@@ -326,6 +383,12 @@ def main(argv=None):
     cli.add_argument("--resume-at", help="从正常退出时的已登记点继续，须与实测一致，不移动到起点")
     cli.add_argument("--orbbec-serial", help="多台相机时指定 Gemini 336L 序列号")
     cli.add_argument("--model", default=MODEL, type=Path)
+    cli.add_argument("--difficulty", choices=PRESETS, default="easy",
+                     help="计分档位，instant 即时、easy 轻松（默认）、standard 标准")
+    cli.add_argument("--hold-seconds", type=float, metavar="S",
+                     help="覆盖计分停留时间，0 至 5 秒，0 表示进圈即得分")
+    cli.add_argument("--radius-percent", type=float, metavar="PCT",
+                     help="覆盖目标半径，占画面短边的百分比，1 至 40，越大越容易")
     cli.add_argument("--display-fps", default=20, type=int, choices=range(10, 31), metavar="FPS",
                      help="预览刷新上限，10 至 30 帧/秒，默认 20，不影响运动监测")
     cli.add_argument("--ws-url", help="连接康复后端，如 ws://192.168.1.10:8000/ws/arm")
@@ -333,6 +396,13 @@ def main(argv=None):
     cli.add_argument("--firmware", default="bayhack-v0", help="握手版本标识")
     cli.add_argument("--state-hz", default=20, type=int, help="实测关节状态上报频率，10 至 50 Hz")
     args = cli.parse_args(argv)
+    preset = PRESETS[args.difficulty]
+    try:
+        args.scoring = Scoring(
+            hold_seconds=preset.hold_seconds if args.hold_seconds is None else args.hold_seconds,
+            radius_percent=preset.radius_percent if args.radius_percent is None else args.radius_percent)
+    except ValueError as exc:
+        cli.error(str(exc))
     try:
         run(args)
         return 0

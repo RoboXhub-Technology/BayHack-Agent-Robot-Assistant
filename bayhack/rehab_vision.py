@@ -17,17 +17,37 @@ MIN_DEPTH_M = float(np.float32(.12))
 
 
 @dataclass(frozen=True)
+class Scoring:
+    """Local game settings. Never used to determine whether the arm can move."""
+    hold_seconds: float = .12
+    radius_percent: float = 10.
+
+    def __post_init__(self):
+        if not 0 <= self.hold_seconds <= 5:
+            raise ValueError("计分停留时间须在 0 至 5 秒之间")
+        if not 1 <= self.radius_percent <= 40:
+            raise ValueError("目标半径须占画面短边的 1% 至 40%")
+
+
+PRESETS = {"instant": Scoring(0, 14), "easy": Scoring(), "standard": Scoring(.35, 6)}
+
+
+@dataclass(frozen=True)
 class Observation:
     palm: tuple[float, float] | None = None
     distance_px: float | None = None
-    hit: bool = False
     palm_depth_mm: float | None = None
     valid: bool = False  # Fresh, usable color image, even if it contains no hand.
 
+    def inside(self, width, height, scoring=Scoring()):
+        _, radius = target_circle(width, height, scoring)
+        return (self.valid and self.palm is not None and self.distance_px is not None
+                and 0 <= self.distance_px <= radius + 1e-6)
 
-def target_circle(width, height):
+
+def target_circle(width, height, scoring=Scoring()):
     """Use exactly the same unmirrored color-pixel target for drawing and scoring."""
-    return ((width - 1) / 2, (height - 1) / 2), min(width, height) * .06
+    return ((width - 1) / 2, (height - 1) / 2), min(width, height) * scoring.radius_percent / 100
 
 
 def _palm_pixels(camera, hands):
@@ -124,8 +144,7 @@ class PalmTracker:
         if points is None:
             return Observation(valid=True)
         palm = tuple(map(float, points.mean(axis=0)))
-        center, radius = target_circle(camera.width, camera.height)
+        center, _ = target_circle(camera.width, camera.height)
         distance = math.dist(palm, center)
-        hit = distance <= radius + 1e-6
         depth = _palm_depth(camera, frame.depth_m, points)
-        return Observation(palm=palm, distance_px=distance, hit=hit, palm_depth_mm=depth, valid=True)
+        return Observation(palm=palm, distance_px=distance, palm_depth_mm=depth, valid=True)

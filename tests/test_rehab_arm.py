@@ -18,7 +18,7 @@ from bayhack.can_diag import Adapter, Link
 from bayhack.rehab_plan import Edge, Plan
 from bayhack.rehab_sensor import Sample
 from bayhack.rehab_stop import StopInput, StopRequested
-from bayhack.rehab_vision import Observation
+from bayhack.rehab_vision import PRESETS, Observation
 from bayhack.rgbd import Frame
 
 
@@ -128,14 +128,14 @@ class ArmTests(unittest.TestCase):
         self.cancel.assert_not_called()
         self.assertFalse(rs_guard.inhibited())
 
-    def game_session(self, *, interrupt=False, link=None, plan=None, near=False):
+    def game_session(self, *, interrupt=False, link=None, plan=None, near=False, scoring=PRESETS["easy"]):
         if plan is None:
             plan = Plan("can2", "fixture", True, "A", {"A": START, "B": END},
                         (Edge("A", "B", 2), Edge("B", "A", 2)))
         stream, view, signal = Mock(), Mock(), StopInput()
         self.clock.sleep = lambda seconds: setattr(self, "ms", self.ms + round(seconds*1000))
         with patch.object(rehab, "time", self.clock), redirect_stdout(StringIO()):
-            game = rehab.Game(stream, view, signal, plan, link=link)
+            game = rehab.Game(stream, view, signal, plan, link=link, scoring=scoring)
             self.clicks = []
             image = np.zeros((64, 64, 3), np.uint8)
             depth = np.full((64, 64), .425, np.float32)
@@ -149,7 +149,7 @@ class ArmTests(unittest.TestCase):
                 frame = Frame(image, None if near and hit else depth, self.ms*1000, self.ms/1000, None)
                 observation = Observation(valid=True, palm=(32., 32.) if hit else None,
                                           palm_depth_mm=425. if hit and not near else None,
-                                          hit=hit, distance_px=.71 if hit else None)
+                                          distance_px=.71 if hit else None)
                 return [Sample(frame, observation, int(hit))], False
 
             def ui():
@@ -198,7 +198,7 @@ class ArmTests(unittest.TestCase):
             return 7, []
 
         link.drain.side_effect = drain
-        game = self.game_session(link=link, plan=plan)
+        game = self.game_session(link=link, plan=plan, scoring=PRESETS["standard"])
         return game, link
 
     def test_level_command_chain_uses_measured_feedback_and_confirmed_return_legs(self):
@@ -238,7 +238,7 @@ class ArmTests(unittest.TestCase):
         self.assertTrue(rs_guard.inhibited())
 
     def test_two_full_rounds_one_click_per_move_with_real_action_adapter(self):
-        game = self.game_session(near=True)
+        game = self.game_session(near=True, scoring=PRESETS["instant"])
         self.assertEqual(game.score, 2)
         self.assertEqual(self.clicks, ["B", "A"])
         self.assertEqual(len(self.sent), 2)

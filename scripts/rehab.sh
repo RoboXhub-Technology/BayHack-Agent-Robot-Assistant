@@ -8,6 +8,9 @@ for arg in "$@"; do
     case "$arg" in
         -h|--help)
             echo "bash scripts/rehab.sh [--orbbec-serial SERIAL]  仅用 Gemini 336L 和语音计分"
+            echo "计分可加 --difficulty instant（即时）、easy（默认轻松）、standard（标准）"
+            echo "对准时点击左下角或按 1/2/3 切档，1 为进圈即得分"
+            echo "自定义示例 --hold-seconds 0.08 --radius-percent 12，停留 0 至 5 秒，半径占短边 1% 至 40%"
             echo "可加 --display-fps 15 限制窗口刷新频率，默认 20，范围 10 至 30 帧/秒"
             echo "bash scripts/rehab.sh --execute --plan FILE     真机每段须操作员点击 NEXT"
             echo "两种模式都可以加 --ws-url ws://PC_IP:8000/ws/arm 接收网页关卡指令"

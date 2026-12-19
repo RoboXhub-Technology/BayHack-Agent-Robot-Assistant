@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 import numpy as np
 
-from bayhack.rehab_vision import PalmTracker, target_circle
+from bayhack.rehab_vision import PRESETS, PalmTracker, Scoring, target_circle
 from bayhack.rgbd import Camera, Frame
 
 
@@ -41,7 +41,7 @@ class VisionTests(unittest.TestCase):
             self.bgr[:] = color
             result = self.observe()
             self.assertTrue(result.valid)
-            self.assertTrue(result.hit)
+            self.assertTrue(result.inside(320, 240))
             np.testing.assert_allclose(result.palm, (159.5, 119.5))
             self.assertAlmostEqual(result.distance_px, 0.)
             self.assertAlmostEqual(result.palm_depth_mm, 500.)
@@ -55,31 +55,60 @@ class VisionTests(unittest.TestCase):
         np.testing.assert_allclose(result.palm, (161.5, 119.5))
         self.assertAlmostEqual(result.distance_px, 2.)
 
+    def test_screenshot_offset_and_preset_sizes(self):
+        self.camera = Camera(1280, 720, self.camera.matrix, self.camera.distortion)
+        self.bgr = np.zeros((720, 1280, 3), np.uint8)
+        result = self.observe([hand(1280, 720, dx=25.1)], depth_m=None)
+        self.assertAlmostEqual(result.distance_px, 25.1)
+        self.assertEqual(Scoring(), PRESETS["easy"])
+        self.assertEqual(target_circle(1280, 720), target_circle(1280, 720, PRESETS["easy"]))
+        for name, seconds, radius in (("instant", 0., 100.8), ("easy", .12, 72.), ("standard", .35, 43.2)):
+            with self.subTest(preset=name):
+                settings = PRESETS[name]
+                self.assertEqual(settings.hold_seconds, seconds)
+                self.assertAlmostEqual(target_circle(1280, 720, settings)[1], radius)
+                self.assertTrue(result.inside(1280, 720, settings))
+
+    def test_settings_validate_ranges_including_nonfinite_numbers(self):
+        for seconds, percent in ((0., 1.), (5., 40.)):
+            settings = Scoring(hold_seconds=seconds, radius_percent=percent)
+            self.assertEqual(settings.hold_seconds, seconds)
+            self.assertAlmostEqual(target_circle(320, 240, settings)[1], 240 * percent / 100)
+        for field, outside in (("hold_seconds", (-.01, 5.01)), ("radius_percent", (.99, 40.01))):
+            for value in (*outside, np.nan, np.inf, -np.inf):
+                with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                    Scoring(**{field: value})
+
     def test_circle_scales_with_short_edge_and_includes_exact_boundary(self):
         for w, h in ((320, 240), (640, 480), (480, 641), (1280, 720), (1920, 1080)):
-            with self.subTest(width=w, height=h):
-                self.camera = Camera(w, h, self.camera.matrix, self.camera.distortion)
-                self.bgr = np.zeros((h, w, 3), np.uint8)
-                center, r = target_circle(w, h)
-                self.assertEqual(center, ((w-1)/2, (h-1)/2))
-                self.assertAlmostEqual(r, min(w, h)*.06)
-                for x, y in ((1., 0.), (0., -1.), (-.6, .8)):
-                    for distance in (r-.1, r, r+.1):
-                        result = self.observe([hand(w, h, x*distance, y*distance)], depth_m=None)
-                        self.assertEqual(result.hit, distance <= r)
-                        self.assertAlmostEqual(result.distance_px, distance)
+            self.camera = Camera(w, h, self.camera.matrix, self.camera.distortion)
+            self.bgr = np.zeros((h, w, 3), np.uint8)
+            for settings in (*PRESETS.values(), Scoring(.08, 8.5)):
+                with self.subTest(width=w, height=h, settings=settings):
+                    center, r = target_circle(w, h, settings)
+                    self.assertEqual(center, ((w-1)/2, (h-1)/2))
+                    self.assertAlmostEqual(r, min(w, h) * settings.radius_percent / 100)
+                    for x, y in ((1., 0.), (0., -1.), (-.6, .8)):
+                        for distance in (r-.1, r, r+.1):
+                            result = self.observe([hand(w, h, x*distance, y*distance)], depth_m=None)
+                            self.assertEqual(result.inside(w, h, settings), distance <= r)
+                            self.assertAlmostEqual(result.distance_px, distance)
 
-    def test_off_center_never_hits_regardless_of_depth(self):
+    def test_same_observation_can_be_scored_at_different_radii_regardless_of_depth(self):
         for depth in (None, self.depth, np.full_like(self.depth, .06)):
             result = self.observe([hand(dx=12., dy=9.)], depth_m=depth)
             self.assertTrue(result.valid)
-            self.assertFalse(result.hit)
+            self.assertFalse(result.inside(320, 240, PRESETS["standard"]))
+            self.assertTrue(result.inside(320, 240))
             self.assertAlmostEqual(result.distance_px, 15.)
+            outside = self.observe([hand(dx=40.)], depth_m=depth)
+            for settings in PRESETS.values():
+                self.assertFalse(outside.inside(320, 240, settings))
 
     def assert_no_depth(self, depth):
         result = self.observe(depth_m=depth)
         self.assertTrue(result.valid)
-        self.assertTrue(result.hit)
+        self.assertTrue(result.inside(320, 240))
         self.assertAlmostEqual(result.distance_px, 0.)
         self.assertIsNone(result.palm_depth_mm)
 
@@ -88,7 +117,7 @@ class VisionTests(unittest.TestCase):
             with self.subTest(z=z):
                 self.depth.fill(z)
                 result = self.observe()
-                self.assertTrue(result.hit)
+                self.assertTrue(result.inside(320, 240))
                 self.assertAlmostEqual(result.palm_depth_mm, z*1000, places=4)
                 self.assert_no_depth(None)
         for z in (0., .05, .119, np.nan, np.inf, -1., 5.):
@@ -126,23 +155,23 @@ class VisionTests(unittest.TestCase):
                       [[None]*21], [[]]):
             result = self.observe(hands)
             self.assertTrue(result.valid)
-            self.assertFalse(result.hit)
+            self.assertFalse(result.inside(320, 240, PRESETS["instant"]))
             self.assertIsNone(result.palm)
             self.assertIsNone(result.distance_px)
             self.assertIsNone(result.palm_depth_mm)
         for value in (float("nan"), -1., 1.01, None, [0.]):
             self.hand[9].x = value
-            self.assertFalse(self.observe().hit)
+            self.assertFalse(self.observe().inside(320, 240, PRESETS["instant"]))
 
     def test_invalid_images_cannot_count_as_empty_or_aligned(self):
         for image in (None, self.bgr[1:], self.bgr[:, :, 0], self.bgr.astype(np.float32)):
             for hands in ([], [self.hand]):
                 result = self.observe(hands, bgr=image)
                 self.assertFalse(result.valid)
-                self.assertFalse(result.hit)
+                self.assertFalse(result.inside(320, 240, PRESETS["instant"]))
 
     def test_stale_repeated_reordered_or_nonfinite_stamps_invalidate_whole_frame(self):
-        self.assertTrue(self.observe().hit)
+        self.assertTrue(self.observe().inside(320, 240))
         for changes in (dict(device_us=1), dict(device_us=0), dict(device_us=np.nan),
                         dict(device_us=None), dict(received_at=None), dict(host_epoch_s=""),
                         dict(device_us=np.inf), dict(received_at=.8), dict(received_at=1.1),
@@ -150,6 +179,6 @@ class VisionTests(unittest.TestCase):
             with self.subTest(changes=changes):
                 result = self.observe(**changes)
                 self.assertFalse(result.valid)
-                self.assertFalse(result.hit)
+                self.assertFalse(result.inside(320, 240, PRESETS["instant"]))
                 self.assertIsNone(result.palm)
-        self.assertTrue(self.observe(host_epoch_s=2.).hit)
+        self.assertTrue(self.observe(host_epoch_s=2.).inside(320, 240))
