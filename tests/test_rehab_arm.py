@@ -136,7 +136,8 @@ class ArmTests(unittest.TestCase):
 
     def test_autonomous_fold_sends_only_legal_waypoints_from_reported_negative_j2(self):
         measured = (0., -.002301, 0., 0., 0., 0., -.001)
-        self.state = replace(HELD, positions=measured)
+        # Encoder feedback stays at the same position while mechVel reports motion.
+        self.state = replace(HELD, positions=measured, velocities=(.12,)*7)
         scene = Mock(side_effect=lambda: self.assertEqual(len(self.sent), scene.call_count - 1))
         with rehab_autonomous.AutonomousArm(self.d, "can2", self.poll, scene) as arm, redirect_stdout(StringIO()):
             self.assertEqual(arm.hold().positions, measured)

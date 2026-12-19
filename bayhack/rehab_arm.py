@@ -37,6 +37,12 @@ class RehabArm:
         self.driver.check_actions()
         return ActionPort(self.driver)
 
+    def _stationary(self, reference):
+        return guard.stationary(self.driver, reference=reference, monitor=self._watch)
+
+    def _check_hold(self):
+        self.driver.check_hold()
+
     def __enter__(self):
         require(not self.closed and self.port is None, "互动会话已开始或结束")
         d = self.driver
@@ -52,8 +58,8 @@ class RehabArm:
             self.last = d.feedback_stamps()
             self.reference = d.state().positions
             self.opening = self.reference[6]
-            start = guard.stationary(d, reference=self.reference, monitor=self._watch)
-            d.check_hold()
+            start = self._stationary(self.reference)
+            self._check_hold()
             self.next_hold = time.monotonic() + .35
             self.reference = start.positions
             self._traffic(initial_bus)
@@ -129,7 +135,7 @@ class RehabArm:
                     if time.monotonic() >= end:
                         break
             if time.monotonic() >= self.next_hold:
-                self.driver.check_hold()
+                self._check_hold()
                 self.next_hold = time.monotonic() + .35
             return state
 
@@ -146,27 +152,27 @@ class RehabArm:
     def _arrival(self, motion):
         d = self.driver
         d.fresh_settled(ENABLED_CODES, motion.end, 2, self._watch, after_status=self.before_action)
-        final = guard.stationary(d, reference=motion.end, monitor=self._watch)
+        final = self._stationary(motion.end)
         require(final.settled(motion.end), "互动动作末次反馈尚未停稳或到位")
         return final
 
     def _move(self, motion, *, verify_travel=True, refresh=None, before_send=None):
         d = self.driver
-        guard.stationary(d, reference=motion.start, monitor=self._watch)
+        self._stationary(motion.start)
         self._prepare_start(motion)
         checked_origin = None
         if refresh is not None:
             checked_origin = self._watch().positions
             motion = refresh(checked_origin)
         d.check_sources()
-        d.check_hold()
+        self._check_hold()
         self._check_start(self._watch(), motion)
         self.poll()
         bus_before = self.bus
 
         def commit():
             # Called immediately before sending the goal.
-            d.check_hold()
+            self._check_hold()
             self.poll()
             state = self._watch()
             self._check_start(state, motion)
@@ -192,7 +198,7 @@ class RehabArm:
         self.poll()
         self._watch()
         final = self._arrival(motion)
-        d.check_hold()
+        self._check_hold()
         self._traffic(bus_before)
         self.poll()
         self._refresh_after_io()
@@ -214,6 +220,6 @@ class RehabArm:
                 self.port.cancel()  # ActionPort addresses only our outstanding UUID.
             elif self.has_moved and self.motion is None:
                 self._watch()
-                self.driver.check_hold()
+                self._check_hold()
         finally:
             self.driver.finish_health()

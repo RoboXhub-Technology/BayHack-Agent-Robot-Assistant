@@ -148,9 +148,11 @@ class State:
         require(self.codes == codes,
                 f"实时电机状态码尚未确认运行模式 {self.codes}（RobStride 运行码为 2；0 也可能是驱动占位值）")
 
+    def at_target(self, target):
+        return all(abs(x - y) <= margin for x, y, margin in zip(self.positions, target, TOLERANCE))
+
     def settled(self, target):
-        return (all(abs(v) <= SETTLED_SPEED_RAD_S for v in self.velocities)
-                and all(abs(x - y) <= margin for x, y, margin in zip(self.positions, target, TOLERANCE)))
+        return self.at_target(target) and all(abs(v) <= SETTLED_SPEED_RAD_S for v in self.velocities)
 
     def check_start(self, motion, codes):
         self.check(codes)

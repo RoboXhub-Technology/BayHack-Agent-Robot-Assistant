@@ -215,7 +215,9 @@ class Driver:
         if self.health is None:
             state = self.state()
             state.check(ENABLED_CODES)
-            require(state.settled(state.positions), "机械臂尚未停稳")
+            high = [f"{name} {v:+.4f} rad/s" for name, v in zip(MOTORS, state.velocities)
+                    if abs(v) > SETTLED_SPEED_RAD_S]
+            require(not high, f"机械臂尚未停稳，超出 {SETTLED_SPEED_RAD_S:g} rad/s：{', '.join(high)}")
         else:
             self.health.check_hold()
 
@@ -366,7 +368,7 @@ class Driver:
         return {**report, **asdict(self.state())}
 
     def fresh_settled(self, codes, target, timeout, monitor=None, *, expected_state="IDLE",
-                      after_status=None):
+                      after_status=None, position_only=False):
         consecutive = 0
         peaks = [0.] * len(MOTORS)
         last = self.feedback_stamps()
@@ -398,7 +400,8 @@ class Driver:
                     consecutive = 0
                     last = current
                     return False
-            if state.state != expected_state or not state.settled(target):
+            arrived = state.at_target(target) if position_only else state.settled(target)
+            if state.state != expected_state or not arrived:
                 for i, velocity in enumerate(state.velocities):
                     peaks[i] = max(peaks[i], abs(velocity))
                 consecutive = 0
@@ -410,14 +413,14 @@ class Driver:
             consecutive += 1
             return consecutive >= 3
 
-        message = "未收到连续三组静止且到位的反馈"
+        message = "未收到连续三组到位反馈" if position_only else "未收到连续三组静止且到位的反馈"
         try:
             self.wait(ready, timeout, message)
         except ValueError as exc:
             if str(exc) == message and waiting_for_status:
                 raise ValueError(f"未收到本次动作后的新 {expected_state} 状态") from exc
             high = [f"{name} {v:.6f}" for name, v in zip(MOTORS, peaks) if v > SETTLED_SPEED_RAD_S]
-            if str(exc) != message or not high:
+            if str(exc) != message or not high or position_only:
                 raise
             raise ValueError(f"{message}。等待期间速度绝对峰值超过 {SETTLED_SPEED_RAD_S:g} rad/s 的轴有 "
                              + "、".join(high)) from exc
