@@ -1,0 +1,21 @@
+{
+  "surgery": "rotator_cuff_repair",
+  "postoperative_day": 42,
+  "phase": "active_assisted",
+  "safe_ranges_deg": {
+    "shoulder_flexion": [0, 45],
+    "shoulder_abduction": [0, 45],
+    "shoulder_external_rotation": [0, 30],
+    "elbow_flexion": [0, 90],
+    "forearm_pronation": [0, 45],
+    "forearm_supination": [0, 45]
+  },
+  "max_speed_deg_s": 5,
+  "max_assist": 0.75,
+  "max_rom_scale": 0.6,
+  "max_pain": 3,
+  "max_fatigue": 7,
+  "allow_active": true,
+  "allow_assisted": true,
+  "clinician_approved": false
+}

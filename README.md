@@ -1,10 +1,12 @@
 # BayHack Agent Robot Assistant
 
-在 **Jetson AGX Orin 64GB + 256GB SSD** 上，用中文询问图片内容、定位桌面物品、预览取放步骤，再让模拟机械臂执行。默认使用 **Qwen3-VL-8B-Instruct Q4_K_M + F16 mmproj**，两文件合计 6.19 GB。普通 Qwen3-8B 只接收文本。
+在 **Jetson AGX Orin 64GB + 256GB SSD** 上，用中文询问图片内容、定位桌面物品并预览取放步骤。默认使用 **Qwen3-VL-8B-Instruct Q4_K_M + F16 mmproj**，两文件合计 6.19 GB。普通 Qwen3-8B 只接收文本。
 
-视觉入口 `python3 -m bayhack plan` 始终只预览或模拟。另有独立的 **Seeed reBot Arm B601-RS 控制 Skill**，通过官方 ROS 2 驱动支持现场空载单步调试。彩色取帧支持普通 USB 相机、Orbbec Gemini 336L 和 Femto Mega。图片和模型请求留在本机。首次安装依赖、源码和模型需要联网。
+视觉智能体用于图像理解和离线或仿真计划。术后康复研究模块在 Jetson 上独立训练受临床协议约束的高层动作策略，并通过外部服务 WebSocket 编排训练流程。机械臂真机控制由专门的 B601-RS 运行入口和官方 ROS 2 控制器承担，视觉智能体不直接通过技能文档控制真机。彩色取帧支持普通 USB 相机、Orbbec Gemini 336L 和 Femto Mega。图片和模型请求留在本机。首次安装依赖、源码和模型需要联网。
 
-- [B601-RS 控制 Skill](skills/rebot-b601-rs/SKILL.md) · [Jetson 现场接入与动作约定](skills/rebot-b601-rs/references/operator.md)
+- [术后上肢康复的受约束离线强化学习](docs/rehab-rl.md)
+- [术后上肢康复策略答辩稿](docs/rehab-rl-defense.md)
+- [远程自主康复接入说明](docs/rehab-remote.md)
 - [模型选择、官方基准、内存和 SSD 预算](docs/models.md)
 - [板端排障、离线搬运、跑分方法和真机接入条件](docs/debug.md)
 - [权重版本和 SHA-256](bayhack/models.lock.json)
